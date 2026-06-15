@@ -19,7 +19,7 @@ or stream one script and immediately browse files from a browser.
 Downloads the Python script from GitHub and runs it immediately, serving the current folder on 127.0.0.1:8000 without saving a file.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/test_file_browser.py | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
+curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
 ```
 
 Open:
@@ -33,7 +33,7 @@ http://127.0.0.1:8000/
 For local-only access through an SSH tunnel, run this on the remote host:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/test_file_browser.py | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
+curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
 ```
 
 Then run this on your local computer:
@@ -49,13 +49,13 @@ Open `http://127.0.0.1:8000/` locally.
 Expose it on all IPv4 interfaces:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/test_file_browser.py | python3 - --root "$PWD" --bind 0.0.0.0 --port 8000
+curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind 0.0.0.0 --port 8000
 ```
 
 Or bind to one specific IP/NIC:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/test_file_browser.py | python3 - --root "$PWD" --bind 192.168.1.25 --port 8000
+curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind 192.168.1.25 --port 8000
 ```
 
 Only expose the server on trusted networks. The app can upload, rename, and
