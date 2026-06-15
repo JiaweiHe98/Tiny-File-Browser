@@ -19,7 +19,7 @@ or stream one script and immediately browse files from a browser.
 Replace `RAW_FILE_BROWSER_PY_URL` with the GitHub raw link for `file_browser.py`.
 
 ```bash
-curl -fsSL "RAW_FILE_BROWSER_PY_URL" | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
+curl -fsSL https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/test_file_browser.py | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
 ```
 
 Open:
