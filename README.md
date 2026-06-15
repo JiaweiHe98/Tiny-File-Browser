@@ -16,7 +16,7 @@ or stream one script and immediately browse files from a browser.
 
 ## Run Without Saving The Script
 
-Replace `RAW_FILE_BROWSER_PY_URL` with the GitHub raw link for `file_browser.py`.
+Downloads the Python script from GitHub and runs it immediately, serving the current folder on 127.0.0.1:8000 without saving a file.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/test_file_browser.py | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
