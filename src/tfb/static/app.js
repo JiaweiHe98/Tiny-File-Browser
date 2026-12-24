@@ -804,6 +804,8 @@
             if (data.truncated) {
                 el.previewHeadBtn.hidden = false;
                 el.previewTailBtn.hidden = false;
+                el.previewHeadBtn.classList.toggle("active", !tail);
+                el.previewTailBtn.classList.toggle("active", tail);
                 el.previewNotice.hidden = false;
                 el.previewNotice.textContent = tail
                     ? `Showing last ${humanSize(state.info.max_preview_bytes || 524288)} of ${humanSize(data.size)}.`
@@ -822,6 +824,8 @@
     }
 
     function renderTextPreviewContent() {
+        el.previewWrapBtn.textContent = state.previewWrap ? "Wrap: On" : "Wrap: Off";
+        el.previewWrapBtn.classList.toggle("active", state.previewWrap);
         el.previewBody.innerHTML = "";
         if (state.previewEditing) {
             const ta = document.createElement("textarea");

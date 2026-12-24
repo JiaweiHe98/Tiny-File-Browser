@@ -260,6 +260,10 @@ h1 {
     white-space: nowrap;
 }
 .button:hover { background: var(--accent-soft); text-decoration: none; }
+.button.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+}
 .button.primary {
     background: var(--accent);
     border-color: var(--accent);

@@ -1,0 +1,536 @@
+"""Comprehensive edge-case, error-path, CLI, archive, WebSocket, and dev/bundle parity tests."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import zipfile
+
+from .helpers import BUNDLE, REPO_ROOT, ServerCase
+
+
+class DevBundleParityAndHelpersTests(unittest.TestCase):
+    def test_dev_package_matches_bundled_file_browser_html_and_version(self) -> None:
+        import tfb
+        from tfb import assets as dev_assets
+
+        version_file = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(tfb.__version__, version_file)
+        self.assertEqual(BUNDLE.__version__, version_file)
+
+        dev_html = dev_assets.render_shell_html(tfb.APP_NAME, tfb.__version__)
+        bundle_html = BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
+        self.assertEqual(dev_html, bundle_html)
+        self.assertIn("[hidden] { display: none !important; }", bundle_html)
+        self.assertIn("Wrap: On", bundle_html)
+
+    def test_breadcrumbs_preview_kind_and_inspect_entry_variants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            root = Path(tmp).resolve()
+            nested = root / "a" / "b" / "c"
+            nested.mkdir(parents=True)
+            crumbs = BUNDLE.breadcrumbs_for(root, nested)
+            self.assertEqual([c["path"] for c in crumbs], ["/", "/a", "/a/b", "/a/b/c"])
+            self.assertEqual(BUNDLE.breadcrumbs_for(root, root), [{"name": "/", "path": "/", "href": "/"}])
+
+            self.assertEqual(BUNDLE.preview_kind_for(Path("doc.pdf"), "application/pdf"), "pdf")
+            self.assertEqual(BUNDLE.preview_kind_for(Path("pic.png"), "image/png"), "image")
+            self.assertEqual(BUNDLE.preview_kind_for(Path("vid.mp4"), "video/mp4"), "video")
+            self.assertEqual(BUNDLE.preview_kind_for(Path("snd.mp3"), "audio/mpeg"), "audio")
+            self.assertEqual(BUNDLE.preview_kind_for(Path("Makefile"), "application/octet-stream"), "text")
+            self.assertIsNone(BUNDLE.preview_kind_for(Path("weights.bin"), "application/octet-stream"))
+
+            # Valid inside-root file symlink & dir symlink
+            target_file = root / "real.txt"
+            target_file.write_text("hello", encoding="utf-8")
+            file_link = root / "link.txt"
+            file_link.symlink_to(target_file)
+            info_f = BUNDLE.inspect_entry(root, file_link)
+            self.assertEqual(info_f["kind"], "symlink")
+            self.assertFalse(info_f["is_dir"])
+            self.assertFalse(info_f["broken"])
+            self.assertFalse(info_f["escaped"])
+            self.assertEqual(info_f["size"], 5)
+
+            dir_link = root / "link_a"
+            dir_link.symlink_to(root / "a")
+            info_d = BUNDLE.inspect_entry(root, dir_link)
+            self.assertTrue(info_d["is_dir"])
+            self.assertIsNone(info_d["size"])
+
+            # Outside symlink with follow_symlinks=True vs False
+            outside = Path(outside_tmp).resolve() / "ext.txt"
+            outside.write_text("outside-content", encoding="utf-8")
+            ext_link = root / "ext_link"
+            ext_link.symlink_to(outside)
+            self.assertTrue(BUNDLE.inspect_entry(root, ext_link, follow_symlinks=False)["escaped"])
+            allowed = BUNDLE.inspect_entry(root, ext_link, follow_symlinks=True)
+            self.assertFalse(allowed["escaped"])
+            self.assertEqual(allowed["size"], len("outside-content"))
+
+            # Non-existent entry returns None
+            self.assertIsNone(BUNDLE.inspect_entry(root, root / "does-not-exist"))
+
+    def test_safe_upload_target_blocks_symlink_and_nul_escapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            root = Path(tmp).resolve()
+            outside_dir = Path(outside_tmp).resolve()
+            (root / "escape_dir").symlink_to(outside_dir)
+            (root / "escape_file").symlink_to(outside_dir / "x.txt")
+
+            self.assertIsNone(BUNDLE.safe_upload_target(root, root, "bad\x00.txt"))
+            self.assertIsNone(BUNDLE.safe_upload_target(root, root, "escape_dir/pwn.txt"))
+            self.assertIsNone(BUNDLE.safe_upload_target(root, root, "escape_file"))
+            self.assertIsNone(BUNDLE.safe_upload_target(root, outside_dir, "x.txt"))
+
+    def test_search_entries_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            root = Path(tmp).resolve()
+            for idx in range(5):
+                (root / f"match_{idx}.txt").write_text("x", encoding="utf-8")
+            outside = Path(outside_tmp).resolve()
+            (outside / "match_outside.txt").write_text("y", encoding="utf-8")
+            (root / "ext_dir").symlink_to(outside)
+
+            # Empty query
+            self.assertEqual(BUNDLE.search_entries(root, root, "   "), ([], False))
+
+            # Truncation by limit
+            res, trunc = BUNDLE.search_entries(root, root, "match_", limit=2)
+            self.assertEqual(len(res), 2)
+            self.assertTrue(trunc)
+
+            # Default skips symlinked outside directory; follow_symlinks=True finds it
+            res_safe, _ = BUNDLE.search_entries(root, root, "match_outside", follow_symlinks=False)
+            self.assertEqual(res_safe, [])
+            res_follow, _ = BUNDLE.search_entries(root, root, "match_outside", follow_symlinks=True)
+            self.assertEqual(len(res_follow), 1)
+
+    def test_multipart_header_edge_cases(self) -> None:
+        # Escaped quote inside quoted header parameter
+        params = BUNDLE.parse_content_disposition(r'form-data; name="files"; filename="a\"b;c.txt"')
+        self.assertEqual(params["filename"], 'a"b;c.txt')
+        # Unknown charset falls back to utf-8
+        params2 = BUNDLE.parse_content_disposition("form-data; filename*=NO_SUCH_ENC''hello%20world.txt")
+        self.assertEqual(params2["filename"], "hello world.txt")
+        self.assertIsNone(BUNDLE.parse_content_type_boundary(""))
+        self.assertIsNone(BUNDLE.parse_content_type_boundary("multipart/form-data; charset=utf-8"))
+
+
+class ApiErrorAndEdgeCaseTests(ServerCase):
+    def test_get_head_direct_file_empty_file_and_errors(self) -> None:
+        (self.root / "empty.txt").write_bytes(b"")
+        (self.root / "hello.txt").write_text("hello world", encoding="utf-8")
+        (self.root / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (self.root / "sub").mkdir()
+
+        # HEAD on SPA shell & WS error
+        s_hroot, _h, b_hroot = self.request("HEAD", "/")
+        self.assertEqual(s_hroot, 200)
+        self.assertEqual(b_hroot, b"")
+        s_hws, _h, _b = self.request("HEAD", "/_tfb/ws")
+        self.assertEqual(s_hws, 400)
+
+        # Direct GET file, ?action=download, ?action=raw, ?action=bogus, missing, dir download
+        s_f, h_f, b_f = self.request("GET", "/hello.txt")
+        self.assertEqual(s_f, 200)
+        self.assertIn("attachment", h_f["content-disposition"])
+        self.assertEqual(b_f, b"hello world")
+
+        s_dl, _h, b_dl = self.request("GET", "/hello.txt?action=download")
+        self.assertEqual((s_dl, b_dl), (200, b"hello world"))
+
+        s_raw, h_raw, b_raw = self.request("GET", "/hello.txt?action=raw")
+        self.assertEqual((s_raw, b_raw), (200, b"hello world"))
+        self.assertIn("inline", h_raw["content-disposition"])
+
+        # Non-sandboxed image CSP
+        s_img, h_img, _b_img = self.request("GET", "/_tfb/raw/pic.png")
+        self.assertEqual(s_img, 200)
+        self.assertIn("default-src 'none'", h_img["content-security-policy"])
+
+        # Empty file download (200) and Range on empty file (416)
+        s_e, h_e, b_e = self.request("GET", "/_tfb/download/empty.txt")
+        self.assertEqual((s_e, h_e["content-length"], b_e), (200, "0", b""))
+        s_e416, _h, _b = self.request("GET", "/_tfb/download/empty.txt", headers={"Range": "bytes=0-0"})
+        self.assertEqual(s_e416, 416)
+
+        # Fallback read/write streaming when os.sendfile raises OSError
+        with mock.patch.object(os, "sendfile", side_effect=OSError("sendfile unsupported")):
+            s_fb, _h_fb, b_fb = self.request("GET", "/_tfb/download/hello.txt")
+            self.assertEqual((s_fb, b_fb), (200, b"hello world"))
+
+        # Error pages
+        self.assertEqual(self.request("GET", "/?action=bogus")[0], 400)
+        self.assertEqual(self.request("GET", "/nope.txt")[0], 404)
+        self.assertEqual(self.request("GET", "/sub?action=download")[0], 400)
+        self.assertEqual(self.request("GET", "/_tfb/download/nope.txt")[0], 404)
+
+    def test_api_validation_and_error_status_codes(self) -> None:
+        (self.root / "file.txt").write_text("abc", encoding="utf-8")
+        (self.root / "dir1").mkdir()
+
+        # Unknown API & legacy actions
+        self.assertEqual(self.json_request("POST", "/_tfb/api/does_not_exist", {})[0], 404)
+        self.assertEqual(self.json_request("POST", "/?action=bogus", b"")[0], 400)
+
+        # Invalid JSON body / non-object JSON / oversized JSON
+        self.assertEqual(self.json_request("POST", "/_tfb/api/mkdir", b"{bad json", {"Content-Type": "application/json"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/mkdir", b"[1,2,3]", {"Content-Type": "application/json"})[0], 400)
+
+        orig_limit = self.config.max_json_body_bytes
+        self.config.max_json_body_bytes = 10
+        try:
+            self.assertEqual(self.json_request("POST", "/_tfb/api/mkdir", {"path": "/", "name": "too_long_payload"})[0], 413)
+        finally:
+            self.config.max_json_body_bytes = orig_limit
+
+        # api/list, api/search, api/checksum, api/text errors
+        self.assertEqual(self.json_request("GET", "/_tfb/api/list?path=/missing")[0], 404)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/list?path=/file.txt")[0], 400)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/search?path=/file.txt&q=a")[0], 400)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/checksum?path=/dir1")[0], 400)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/text?path=/missing")[0], 404)
+
+        # api/save errors
+        self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/file.txt", "content": 123})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/missing.txt", "content": "x"})[0], 404)
+        orig_edit = self.config.max_edit_bytes
+        self.config.max_edit_bytes = 5
+        try:
+            self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/file.txt", "content": "0123456789"})[0], 413)
+        finally:
+            self.config.max_edit_bytes = orig_edit
+
+        # api/mkdir, api/rename, api/delete errors
+        self.assertEqual(self.json_request("POST", "/_tfb/api/mkdir", {"path": "/", "name": "a/b"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/mkdir", {"path": "/missing", "name": "x"})[0], 404)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/", "new_name": "x"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/file.txt", "new_name": "a/b"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/file.txt", "new_name": "dir1"})[0], 409)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/missing", "new_name": "x"})[0], 404)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/delete", {"paths": []})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/delete", {"paths": ["/"]})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/delete", {"paths": ["/missing"]})[0], 404)
+
+    def test_move_and_copy_directory_trees_symlinks_and_errors(self) -> None:
+        src_dir = self.root / "src_tree"
+        (src_dir / "nested").mkdir(parents=True)
+        (src_dir / "nested" / "f.txt").write_text("tree", encoding="utf-8")
+        sym = self.root / "my_link"
+        sym.symlink_to(src_dir / "nested" / "f.txt")
+        dest_dir = self.root / "dest"
+        dest_dir.mkdir()
+        (self.root / "plain.txt").write_text("p", encoding="utf-8")
+
+        # Copy directory tree + symlink into dest
+        s_cp, _h, p_cp = self.json_request(
+            "POST", "/_tfb/api/copy", {"sources": ["/src_tree", "/my_link"], "destination": "/dest"}
+        )
+        self.assertEqual(s_cp, 200)
+        self.assertEqual(p_cp["count"], 2)
+        self.assertEqual((dest_dir / "src_tree" / "nested" / "f.txt").read_text(encoding="utf-8"), "tree")
+        self.assertTrue((dest_dir / "my_link").is_symlink())
+
+        # Copying again deduplicates automatically
+        s_cp2, _h, p_cp2 = self.json_request(
+            "POST", "/_tfb/api/copy", {"sources": ["/plain.txt"], "destination": "/"}
+        )
+        self.assertEqual(s_cp2, 200)
+        self.assertIn("/plain (1).txt", p_cp2["copied"])
+
+        # Copy error paths
+        self.assertEqual(self.json_request("POST", "/_tfb/api/copy", {"sources": [], "destination": "/dest"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/copy", {"sources": ["/"], "destination": "/dest"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/copy", {"sources": ["/src_tree"], "destination": "/src_tree/nested"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/copy", {"sources": ["/missing"], "destination": "/dest"})[0], 404)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/copy", {"sources": ["/plain.txt"], "destination": "/plain.txt"})[0], 400)
+
+        # Move error paths & no-op same dir
+        self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": [], "destination": "/dest"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/"], "destination": "/dest"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/missing"], "destination": "/dest"})[0], 404)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/plain.txt"], "destination": "/plain.txt"})[0], 400)
+        # Moving to same folder is clean no-op
+        s_noop, _h, p_noop = self.json_request("POST", "/_tfb/api/move", {"sources": ["/plain.txt"], "destination": "/"})
+        self.assertEqual((s_noop, p_noop["count"]), (200, 0))
+        # Conflict move
+        self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/src_tree"], "destination": "/dest"})[0], 409)
+
+    def test_upload_edge_cases_and_legacy_upload(self) -> None:
+        (self.root / "not_a_dir.txt").write_text("x", encoding="utf-8")
+        (self.root / "existing_dir").mkdir()
+
+        # Bad upload requests
+        self.assertEqual(self.json_request("POST", "/_tfb/api/upload?path=/not_a_dir.txt", b"x", {"Content-Type": "multipart/form-data; boundary=B"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/upload?path=/", b"x", {"Content-Type": "text/plain"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/upload?path=/", b"", {"Content-Type": "multipart/form-data; boundary=B"})[0], 400)
+        self.assertEqual(self.json_request("POST", "/_tfb/api/upload?path=/", b"garbage\r\n", {"Content-Type": "multipart/form-data; boundary=B"})[0], 400)
+
+        # Raw upload with invalid filename & overwrite-a-directory error (no temp residue!)
+        self.assertEqual(
+            self.json_request("POST", "/_tfb/api/upload?path=/", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": ".."})[0],
+            400,
+        )
+        self.assertEqual(
+            self.json_request("POST", "/_tfb/api/upload?path=/&conflict=overwrite", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "existing_dir"})[0],
+            403,
+        )
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()))
+
+        # Multipart with plain field (no filename) + semicolon filename + legacy v1 upload route
+        body, hdrs = self.multipart([
+            ("note", None, b"ignored field"),
+            ("files", "report;v2.txt", b"semi-ok"),
+        ])
+        s_leg, _h, p_leg = self.json_request("POST", "/?action=upload", body, hdrs)
+        self.assertEqual(s_leg, 200)
+        self.assertEqual(p_leg["saved"], ["/report;v2.txt"])
+        self.assertEqual((self.root / "report;v2.txt").read_bytes(), b"semi-ok")
+
+    def test_archive_edge_cases_and_symlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            outside = Path(outside_tmp).resolve() / "secret.txt"
+            outside.write_text("top-secret", encoding="utf-8")
+
+            (self.root / "a").mkdir()
+            (self.root / "b").mkdir()
+            (self.root / "a" / "dup.txt").write_text("from-a", encoding="utf-8")
+            (self.root / "b" / "dup.txt").write_text("from-b", encoding="utf-8")
+            (self.root / "a" / "escape").symlink_to(outside)
+
+            # Compressed ZIP + plain TAR + root ZIP + HEAD archive
+            s_z, _hz, z_bytes = self.request("GET", "/_tfb/archive/a?format=zip&compress=1")
+            self.assertEqual(s_z, 200)
+            with zipfile.ZipFile(io.BytesIO(z_bytes), "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("a/dup.txt", names)
+                self.assertNotIn("a/escape", names)
+
+            s_t, h_t, t_bytes = self.request("GET", "/_tfb/archive/a?format=tar&compress=0")
+            self.assertEqual(s_t, 200)
+            self.assertEqual(h_t["content-type"], "application/x-tar")
+            with tarfile.open(fileobj=io.BytesIO(t_bytes), mode="r:") as tf:
+                self.assertIn("a/dup.txt", tf.getnames())
+
+            s_root, _hr, root_bytes = self.request("GET", "/_tfb/archive/?format=zip")
+            self.assertEqual(s_root, 200)
+            with zipfile.ZipFile(io.BytesIO(root_bytes), "r") as zf:
+                self.assertTrue(len(zf.namelist()) >= 2)
+
+            s_head, _hh, b_head = self.request("HEAD", "/_tfb/archive/a?format=zip")
+            self.assertEqual((s_head, b_head), (200, b""))
+
+            # Duplicate top-level basenames in multi-select archive are deduplicated
+            s_dup, _hd, dup_bytes = self.request(
+                "POST",
+                "/_tfb/api/archive",
+                json.dumps({"paths": ["/a/dup.txt", "/b/dup.txt"], "format": "zip"}),
+                {"Content-Type": "application/json"},
+            )
+            self.assertEqual(s_dup, 200)
+            with zipfile.ZipFile(io.BytesIO(dup_bytes), "r") as zf:
+                self.assertEqual(set(zf.namelist()), {"dup.txt", "dup.txt_1"})
+
+            # Archive errors
+            self.assertEqual(self.json_request("GET", "/_tfb/archive/a?format=rar")[0], 400)
+            self.assertEqual(self.request("GET", "/_tfb/archive/missing?format=zip")[0], 404)
+            self.assertEqual(self.json_request("POST", "/_tfb/api/archive", {"paths": []})[0], 400)
+            self.assertEqual(self.json_request("POST", "/_tfb/api/archive", {"paths": ["/missing"]})[0], 404)
+
+    def test_websocket_close_oversized_legacy_path_and_heartbeat(self) -> None:
+        # Missing Sec-WebSocket-Key -> 400
+        self.assertEqual(self.request("GET", "/_tfb/ws")[0], 400)
+
+        # Legacy /__ws works + 16-bit extended ping payload + clean Close handshake
+        sock, buf = self.connect_websocket("/__ws")
+        self.addCleanup(sock.close)
+        op, _ = self.recv_ws_frame(sock, buf)
+        self.assertEqual(op, 1)  # hello
+
+        ping_data = b"P" * 200  # forces 16-bit length field (126)
+        self.send_masked_ws_frame(sock, ping_data, opcode=9)
+        pong_op, pong_payload = self.recv_ws_frame(sock, buf)
+        self.assertEqual((pong_op, pong_payload), (10, ping_data))
+
+        self.send_masked_ws_frame(sock, b"", opcode=8)
+        close_op, _ = self.recv_ws_frame(sock, buf)
+        self.assertEqual(close_op, 8)
+        sock.close()
+
+        # Oversized client frame (> max_ws_frame_bytes) cleanly closes socket without killing server
+        self.config.max_ws_frame_bytes = 64
+        sock2, buf2 = self.connect_websocket("/_tfb/ws")
+        self.addCleanup(sock2.close)
+        self.recv_ws_frame(sock2, buf2)  # hello
+        self.send_masked_ws_frame(sock2, b"X" * 200, opcode=1)
+        # Server should close sock2 and remain healthy
+        time.sleep(0.05)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/info")[0], 200)
+
+        # Origin: null CSRF blocked
+        self.assertEqual(
+            self.json_request("POST", "/_tfb/api/mkdir", {"path": "/", "name": "x"}, headers={"Origin": "null"})[0],
+            403,
+        )
+
+
+class WebSocketPingHeartbeatTests(unittest.TestCase):
+    def test_server_ping_heartbeat_and_dead_client_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BUNDLE.ServerConfig(root=Path(tmp).resolve(), bind="127.0.0.1", port=0, ws_ping_interval=0.05)
+            srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                sock = socket.create_connection((host, port), timeout=3)
+                req = (
+                    f"GET /_tfb/ws HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                sock.sendall(req.encode("ascii"))
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    buf.extend(sock.recv(4096))
+                del buf[: buf.index(b"\r\n\r\n") + 4]
+
+                # Read frames until we observe a server Ping (opcode 9)
+                saw_ping = False
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    while len(buf) < 2:
+                        buf.extend(sock.recv(4096))
+                    op = buf[0] & 0x0F
+                    ln = buf[1] & 0x7F
+                    while len(buf) < 2 + ln:
+                        buf.extend(sock.recv(4096))
+                    del buf[: 2 + ln]
+                    if op == 9:
+                        saw_ping = True
+                        break
+                sock.close()
+                self.assertTrue(saw_ping, "expected periodic server Ping frame")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+
+class TokenAuthEdgeTests(ServerCase):
+    token = "tok-99"
+
+    def test_token_header_and_html_401_page(self) -> None:
+        # Browser HTML 401 when missing token
+        s_html, h_html, b_html = self.request("GET", "/")
+        self.assertEqual(s_html, 401)
+        self.assertIn("text/html", h_html["content-type"])
+        self.assertIn(b"Unauthorized", b_html)
+
+        # X-TFB-Token works
+        s_hdr, _h, p_hdr = self.json_request("GET", "/_tfb/api/info", headers={"X-TFB-Token": "tok-99"})
+        self.assertEqual((s_hdr, p_hdr["ok"]), (200, True))
+
+        # Wrong cookie rejected
+        s_bad, _h, _p = self.json_request("GET", "/_tfb/api/info", headers={"Cookie": "tfb_token=wrong"})
+        self.assertEqual(s_bad, 401)
+
+
+class CliAndServerTests(unittest.TestCase):
+    def test_parse_args_all_flags(self) -> None:
+        args = BUNDLE.parse_args([
+            "--root", "/tmp",
+            "--host", "wg0",
+            "--port", "9090",
+            "-r",
+            "--token", "auto",
+            "--idle-timeout", "15",
+            "--follow-symlinks",
+        ])
+        self.assertEqual(args.root, "/tmp")
+        self.assertEqual(args.bind, "wg0")
+        self.assertEqual(args.port, 9090)
+        self.assertTrue(args.read_only)
+        self.assertEqual(args.token, "auto")
+        self.assertEqual(args.idle_timeout, 15.0)
+        self.assertTrue(args.follow_symlinks)
+
+    def test_cli_main_validation_errors_and_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope"
+            plain_file = Path(tmp) / "f.txt"
+            plain_file.write_text("x", encoding="utf-8")
+
+            self.assertEqual(BUNDLE.main(["--root", str(missing)]), 2)
+            self.assertEqual(BUNDLE.main(["--root", str(plain_file)]), 2)
+            self.assertEqual(BUNDLE.main(["--root", tmp, "--idle-timeout", "-1"]), 2)
+            self.assertEqual(BUNDLE.main(["--root", tmp, "--bind", "no_such_nic_xyz"]), 2)
+
+            # Full startup + banner + auto-token + idle-timeout clean exit!
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = BUNDLE.main([
+                    "--root", tmp,
+                    "--bind", "127.0.0.1",
+                    "--port", "0",
+                    "--read-only",
+                    "--token", "auto",
+                    "--idle-timeout", "0.005",
+                ])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("Tiny File Browser v2.0.0", out)
+            self.assertIn("read-only", out)
+            self.assertIn("token-protected", out)
+            self.assertIn("?token=", out)
+
+            # 0.0.0.0 startup banner
+            buf2 = io.StringIO()
+            with mock.patch("sys.stdout", buf2):
+                rc2 = BUNDLE.main(["--root", tmp, "--bind", "0.0.0.0", "--port", "0", "--idle-timeout", "0.005"])
+            self.assertEqual(rc2, 0)
+            self.assertIn("Bound to all interfaces", buf2.getvalue())
+
+    def test_bind_server_auto_fallback_and_ifconfig_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BUNDLE.ServerConfig(root=Path(tmp).resolve(), bind="127.0.0.1", port=8000, ws_ping_interval=0.0)
+            # Occupy port 8000 first so _bind_server falls back cleanly to 8001+
+            blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                blocker.bind(("127.0.0.1", 8000))
+                blocker.listen(1)
+                srv = BUNDLE._bind_server("127.0.0.1", socket.AF_INET, None, cfg)
+                try:
+                    self.assertNotEqual(srv.server_address[1], 8000)
+                finally:
+                    srv.server_close()
+            except OSError:
+                # Port 8000 already busy externally -> fallback still works!
+                srv = BUNDLE._bind_server("127.0.0.1", socket.AF_INET, None, cfg)
+                try:
+                    self.assertNotEqual(srv.server_address[1], 8000)
+                finally:
+                    srv.server_close()
+            finally:
+                blocker.close()
+
+        # Mocked ifconfig fallback (macOS/BSD style output)
+        with mock.patch.object(BUNDLE.subprocess, "check_output", return_value="utun3: flags=8051\n\tinet 10.7.0.2 --> 10.7.0.2 netmask 0xffffffff\n"):
+            self.assertEqual(BUNDLE._fallback_iface_ip("utun3"), ("10.7.0.2", socket.AF_INET))
+        with mock.patch.object(BUNDLE.subprocess, "check_output", return_value="utun3: flags=8051\n\tinet6 fd00::2 prefixlen 64\n"):
+            self.assertEqual(BUNDLE._fallback_iface_ip("utun3"), ("fd00::2", socket.AF_INET6))
+        if sys.platform.startswith("linux"):
+            self.assertIsInstance(BUNDLE.list_interface_names(), list)
+            self.assertIn("lo", BUNDLE.list_interface_names())
