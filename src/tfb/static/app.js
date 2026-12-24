@@ -5,6 +5,7 @@
     const STORAGE_SORT = "tfb_sort_v2";
     const STORAGE_HIDDEN = "tfb_show_hidden_v2";
     const STORAGE_COLS = "tfb_col_widths_v2";
+    const STORAGE_CONFLICT = "tfb_conflict_v2";
 
     const state = {
         info: { read_only: false, hostname: "", version: "" },
@@ -16,6 +17,7 @@
         sortKey: "name",
         sortAsc: true,
         showHidden: false,
+        conflictPolicy: "rename",
         filterText: "",
         recursiveSearch: false,
         searchEntries: null,
@@ -38,6 +40,10 @@
             state.sortAsc = Boolean(savedSort.asc);
         }
         state.showHidden = localStorage.getItem(STORAGE_HIDDEN) === "1";
+        const savedConflict = localStorage.getItem(STORAGE_CONFLICT);
+        if (savedConflict === "rename" || savedConflict === "overwrite" || savedConflict === "skip") {
+            state.conflictPolicy = savedConflict;
+        }
     } catch (_) {}
 
     // DOM elements
@@ -53,8 +59,13 @@
         downloadDirBtn: document.getElementById("download-dir-btn"),
         writeControls: document.getElementById("write-controls"),
         chooseFiles: document.getElementById("choose-files"),
+        uploadMoreBtn: document.getElementById("upload-more-btn"),
+        uploadMorePanel: document.getElementById("upload-more-panel"),
         chooseFolder: document.getElementById("choose-folder"),
-        conflictPolicy: document.getElementById("conflict-policy"),
+        conflictDropdown: document.getElementById("conflict-dropdown"),
+        conflictTrigger: document.getElementById("conflict-trigger"),
+        conflictLabel: document.getElementById("conflict-label"),
+        conflictPanel: document.getElementById("conflict-panel"),
         newFolderBtn: document.getElementById("new-folder-btn"),
         fileInput: document.getElementById("file-input"),
         folderInput: document.getElementById("folder-input"),
@@ -545,6 +556,7 @@
     }
 
     function openRowMenu(entry, anchor) {
+        closeAllDropdowns(el.rowMenu);
         el.rowMenu.innerHTML = "";
         const addButton = (label, onClick, className = "") => {
             const btn = document.createElement("button");
@@ -889,7 +901,7 @@
 
         state.uploadCanceled = false;
         state.activeUploads = [];
-        const conflict = el.conflictPolicy.value || "rename";
+        const conflict = state.conflictPolicy || "rename";
         const targetDir = state.currentPath;
         const startedAt = Date.now();
         const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
@@ -1173,6 +1185,98 @@
         sock.addEventListener("error", schedule);
     }
 
+    // ---- Unified Dropdown Controller ----
+
+    function setDropdownOpen(trigger, panel, isOpen) {
+        if (!trigger || !panel) return;
+        panel.hidden = !isOpen;
+        trigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    }
+
+    function closeAllDropdowns(exceptPanel = null) {
+        if (exceptPanel !== el.rowMenu) closeRowMenu();
+        if (exceptPanel !== el.uploadMorePanel) setDropdownOpen(el.uploadMoreBtn, el.uploadMorePanel, false);
+        if (exceptPanel !== el.conflictPanel) setDropdownOpen(el.conflictTrigger, el.conflictPanel, false);
+    }
+
+    function setConflictPolicy(value) {
+        const labels = { rename: "Rename", overwrite: "Overwrite", skip: "Skip" };
+        if (!labels[value]) return;
+        state.conflictPolicy = value;
+        if (el.conflictDropdown) el.conflictDropdown.dataset.value = value;
+        if (el.conflictLabel) el.conflictLabel.textContent = labels[value];
+        if (el.conflictPanel) {
+            for (const opt of el.conflictPanel.querySelectorAll("[role='option']")) {
+                const selected = opt.dataset.value === value;
+                opt.classList.toggle("is-selected", selected);
+                opt.setAttribute("aria-selected", selected ? "true" : "false");
+            }
+        }
+        try { localStorage.setItem(STORAGE_CONFLICT, value); } catch (_) {}
+    }
+
+    function bindDropdownKeyboard(trigger, panel) {
+        const items = () => Array.from(panel.querySelectorAll(".menu-item:not([hidden])"));
+        trigger.addEventListener("keydown", (ev) => {
+            if (ev.key === "ArrowDown" || ev.key === "Enter" || ev.key === " ") {
+                if (panel.hidden && (ev.key === "ArrowDown")) {
+                    ev.preventDefault();
+                    closeAllDropdowns(panel);
+                    setDropdownOpen(trigger, panel, true);
+                    const first = items()[0];
+                    if (first) first.focus();
+                }
+            }
+        });
+        panel.addEventListener("keydown", (ev) => {
+            const list = items();
+            if (!list.length) return;
+            const idx = list.indexOf(document.activeElement);
+            if (ev.key === "ArrowDown") {
+                ev.preventDefault();
+                list[(idx + 1 + list.length) % list.length].focus();
+            } else if (ev.key === "ArrowUp") {
+                ev.preventDefault();
+                list[(idx - 1 + list.length) % list.length].focus();
+            } else if (ev.key === "Escape") {
+                ev.preventDefault();
+                closeAllDropdowns();
+                trigger.focus();
+            }
+        });
+    }
+
+    function initDropdowns() {
+        setConflictPolicy(state.conflictPolicy);
+
+        if (el.uploadMoreBtn && el.uploadMorePanel) {
+            el.uploadMoreBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                const willOpen = el.uploadMorePanel.hidden;
+                closeAllDropdowns(willOpen ? el.uploadMorePanel : null);
+                setDropdownOpen(el.uploadMoreBtn, el.uploadMorePanel, willOpen);
+            });
+            bindDropdownKeyboard(el.uploadMoreBtn, el.uploadMorePanel);
+        }
+
+        if (el.conflictTrigger && el.conflictPanel) {
+            el.conflictTrigger.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                const willOpen = el.conflictPanel.hidden;
+                closeAllDropdowns(willOpen ? el.conflictPanel : null);
+                setDropdownOpen(el.conflictTrigger, el.conflictPanel, willOpen);
+            });
+            el.conflictPanel.addEventListener("click", (ev) => {
+                const option = ev.target.closest("[role='option']");
+                if (!option) return;
+                setConflictPolicy(option.dataset.value);
+                closeAllDropdowns();
+                el.conflictTrigger.focus();
+            });
+            bindDropdownKeyboard(el.conflictTrigger, el.conflictPanel);
+        }
+    }
+
     // ---- Event Wiring ----
 
     el.backBtn.addEventListener("click", () => {
@@ -1182,10 +1286,12 @@
     el.helpBtn.addEventListener("click", () => el.helpDialog.showModal());
     el.helpCloseBtn.addEventListener("click", () => el.helpDialog.close());
 
-    el.chooseFiles.addEventListener("click", () => el.fileInput.click());
+    el.chooseFiles.addEventListener("click", () => {
+        closeAllDropdowns();
+        el.fileInput.click();
+    });
     el.chooseFolder.addEventListener("click", () => {
-        const menu = el.chooseFolder.closest(".upload-more-menu");
-        if (menu) menu.removeAttribute("open");
+        closeAllDropdowns();
         el.folderInput.click();
     });
     el.fileInput.addEventListener("change", () => {
@@ -1343,21 +1449,19 @@
 
     // Global click & keyboard shortcuts
     document.addEventListener("click", (ev) => {
-        if (!el.rowMenu.hidden && !el.rowMenu.contains(ev.target)) closeRowMenu();
-        const uploadMenu = ev.target.closest(".upload-more-menu");
-        for (const m of document.querySelectorAll(".upload-more-menu[open]")) {
-            if (m !== uploadMenu) m.removeAttribute("open");
+        if (!ev.target.closest(".tfb-dropdown") && !ev.target.closest("#row-menu")) {
+            closeAllDropdowns();
         }
     });
-    el.tableWrap.addEventListener("scroll", closeRowMenu);
-    window.addEventListener("resize", closeRowMenu);
+    el.tableWrap.addEventListener("scroll", () => closeAllDropdowns());
+    window.addEventListener("resize", () => closeAllDropdowns());
     window.addEventListener("popstate", () => {
         loadDirectory(decodePath(window.location.pathname), { pushHistory: false });
     });
 
     document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
-            closeRowMenu();
+            closeAllDropdowns();
             if (!el.previewDialog.open && !el.promptDialog.open && !el.helpDialog.open && state.selected.size) {
                 state.selected.clear();
                 renderTable();
@@ -1391,6 +1495,7 @@
     });
 
     // Bootstrap
+    initDropdowns();
     initResizableColumns();
     loadInfo().then(() => loadDirectory(state.currentPath, { pushHistory: false }));
     connectWebSocket();

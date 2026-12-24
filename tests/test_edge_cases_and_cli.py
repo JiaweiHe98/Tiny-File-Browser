@@ -33,6 +33,9 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         self.assertEqual(dev_html, bundle_html)
         self.assertIn("[hidden] { display: none !important; }", bundle_html)
         self.assertIn("Wrap: On", bundle_html)
+        self.assertNotIn("<select", bundle_html)
+        self.assertIn('id="conflict-dropdown"', bundle_html)
+        self.assertIn("dropdown-panel", bundle_html)
 
     def test_breadcrumbs_preview_kind_and_inspect_entry_variants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:

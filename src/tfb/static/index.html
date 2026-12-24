@@ -43,20 +43,27 @@
         <section class="toolbar-panel">
             <div class="toolbar">
                 <div class="toolbar-left" id="write-controls">
-                    <div class="upload-button-group">
+                    <div class="upload-button-group tfb-dropdown" id="upload-dropdown">
                         <button class="button primary upload-main-button" id="choose-files" type="button">Upload</button>
-                        <details class="upload-more-menu">
-                            <summary aria-label="More upload options"><span class="down-arrow" aria-hidden="true"></span></summary>
-                            <div class="upload-more-popover">
-                                <button class="menu-item" id="choose-folder" type="button">Upload folder</button>
-                            </div>
-                        </details>
+                        <button class="upload-more-trigger" id="upload-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="More upload options">
+                            <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        </button>
+                        <div class="dropdown-panel" id="upload-more-panel" role="menu" hidden>
+                            <button class="menu-item" id="choose-folder" type="button" role="menuitem"><span>Upload folder</span></button>
+                        </div>
                     </div>
-                    <select id="conflict-policy" class="select-input" title="Upload conflict policy" aria-label="Upload conflict policy">
-                        <option value="rename">On conflict: Rename</option>
-                        <option value="overwrite">On conflict: Overwrite</option>
-                        <option value="skip">On conflict: Skip</option>
-                    </select>
+                    <div class="tfb-dropdown" id="conflict-dropdown" data-value="rename">
+                        <button class="dropdown-trigger" id="conflict-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" title="Upload conflict policy">
+                            <span class="dropdown-prefix">On conflict:</span>
+                            <span class="dropdown-value" id="conflict-label">Rename</span>
+                            <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        </button>
+                        <div class="dropdown-panel" id="conflict-panel" role="listbox" aria-label="Upload conflict policy" hidden>
+                            <button class="menu-item is-selected" type="button" role="option" data-value="rename" aria-selected="true"><span>Rename</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                            <button class="menu-item" type="button" role="option" data-value="overwrite" aria-selected="false"><span>Overwrite</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                            <button class="menu-item" type="button" role="option" data-value="skip" aria-selected="false"><span>Skip</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        </div>
+                    </div>
                     <button class="button" id="new-folder-btn" type="button">New folder</button>
                     <input id="file-input" type="file" multiple hidden>
                     <input id="folder-input" type="file" multiple webkitdirectory directory hidden>
@@ -202,7 +209,7 @@
     </dialog>
 
     <!-- Floating Row Action Menu -->
-    <div id="row-menu" class="menu-popover" hidden></div>
+    <div id="row-menu" class="dropdown-panel menu-popover" role="menu" hidden></div>
 
     <!-- Toast Container -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
