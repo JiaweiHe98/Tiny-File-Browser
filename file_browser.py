@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 
 APP_NAME = "Tiny File Browser"
+__version__ = "1.0.0"
 
 
 def human_size(size: int) -> str:
@@ -1849,6 +1850,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="IP/address to listen on; use 127.0.0.1 for local-only, 0.0.0.0 for all IPv4 interfaces, or a NIC's IP",
     )
     parser.add_argument("--port", type=int, default=8000, help="port to listen on; defaults to 8000")
+    parser.add_argument("-V", "--version", action="version", version=f"{APP_NAME} {__version__}")
     return parser.parse_args(argv)
 
 
@@ -1864,7 +1866,7 @@ def main(argv: list[str] | None = None) -> int:
     address = (args.bind, args.port)
     try:
         with ReusableTCPServer(address, FileBrowserHandler) as server:
-            print(f"{APP_NAME} serving {root}")
+            print(f"{APP_NAME} v{__version__} serving {root}")
             print(f"Listening on {args.bind}:{args.port}")
             if args.bind == "0.0.0.0":
                 print(f"Open http://127.0.0.1:{args.port}/ locally, or use this machine's LAN IP from another device.")

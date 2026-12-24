@@ -149,6 +149,10 @@ class HelperTests(unittest.TestCase):
         alias_args = file_browser.parse_args(["--host", "127.0.0.2"])
         self.assertEqual(alias_args.bind, "127.0.0.2")
 
+    def test_version_matches_version_file(self) -> None:
+        version_file = Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(file_browser.__version__, version_file)
+
 
 class HttpFeatureTests(ServerCase):
     def test_directory_listing_contains_navigation_upload_sync_and_no_kind_column(self) -> None:
