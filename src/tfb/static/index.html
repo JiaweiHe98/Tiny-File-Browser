@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>__APP_TITLE__</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath fill='%233974d8' d='M16 6h24l12 12v40H16z'/%3E%3Cpath fill='%23d9e6ff' d='M40 6v14h12z'/%3E%3Cpath fill='%23fff' d='M24 32h20v4H24zm0 10h20v4H24z' opacity='.9'/%3E%3C/svg%3E">
+    <style>
+/*__APP_CSS__*/
+    </style>
+</head>
+<body>
+    <div id="drop-zone" class="drop-zone" aria-hidden="true">
+        <strong>Drop files or folders here</strong>
+        <span>Release to upload into the current folder.</span>
+    </div>
+
+    <header class="app-header">
+        <div class="title-row">
+            <div class="brand-group">
+                <h1>__APP_TITLE__</h1>
+                <span class="version-badge">v__APP_VERSION__</span>
+                <span id="host-badge" class="meta-badge" hidden></span>
+                <span id="readonly-badge" class="meta-badge readonly" hidden>Read-Only</span>
+            </div>
+            <div class="header-actions">
+                <button class="icon-button" id="refresh-btn" type="button" title="Refresh (r)" aria-label="Refresh">&#8635;</button>
+                <button class="icon-button" id="help-btn" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+                <div id="sync-status" class="sync-status offline" title="Sync offline">
+                    <span class="sync-light"></span>
+                    <span class="sync-label">Offline</span>
+                </div>
+            </div>
+        </div>
+        <div class="header-row">
+            <button class="back-button" id="back-btn" type="button" disabled aria-label="Up one folder">&larr;</button>
+            <nav class="path" id="breadcrumbs" aria-label="Current folder"><a href="/">/</a></nav>
+            <a class="button compact-btn" id="download-dir-btn" href="/_tfb/archive/?format=zip" title="Download current folder as ZIP">ZIP</a>
+        </div>
+    </header>
+
+    <main class="app-main">
+        <section class="toolbar-panel">
+            <div class="toolbar">
+                <div class="toolbar-left" id="write-controls">
+                    <div class="upload-button-group">
+                        <button class="button primary upload-main-button" id="choose-files" type="button">Upload</button>
+                        <details class="upload-more-menu">
+                            <summary aria-label="More upload options"><span class="down-arrow" aria-hidden="true"></span></summary>
+                            <div class="upload-more-popover">
+                                <button class="menu-item" id="choose-folder" type="button">Upload folder</button>
+                            </div>
+                        </details>
+                    </div>
+                    <select id="conflict-policy" class="select-input" title="Upload conflict policy" aria-label="Upload conflict policy">
+                        <option value="rename">On conflict: Rename</option>
+                        <option value="overwrite">On conflict: Overwrite</option>
+                        <option value="skip">On conflict: Skip</option>
+                    </select>
+                    <button class="button" id="new-folder-btn" type="button">New folder</button>
+                    <input id="file-input" type="file" multiple hidden>
+                    <input id="folder-input" type="file" multiple webkitdirectory directory hidden>
+                </div>
+                <div class="toolbar-right">
+                    <div class="search-box">
+                        <input id="filter-input" type="search" placeholder="Filter or search... (/)" autocomplete="off">
+                        <label class="toggle-chip" title="Search recursively in subfolders">
+                            <input id="recursive-toggle" type="checkbox">
+                            <span>Recursive</span>
+                        </label>
+                    </div>
+                    <label class="toggle-chip" title="Show dotfiles">
+                        <input id="hidden-toggle" type="checkbox">
+                        <span>Hidden</span>
+                    </label>
+                </div>
+            </div>
+
+            <div id="bulk-bar" class="bulk-bar" hidden>
+                <span id="bulk-summary" class="bulk-summary">0 selected</span>
+                <div class="bulk-actions">
+                    <button class="button compact-btn" id="bulk-zip-btn" type="button">Download ZIP</button>
+                    <button class="button compact-btn write-only" id="bulk-move-btn" type="button">Move</button>
+                    <button class="button compact-btn write-only" id="bulk-copy-btn" type="button">Copy</button>
+                    <button class="button compact-btn danger write-only" id="bulk-delete-btn" type="button">Delete</button>
+                    <button class="button compact-btn" id="bulk-clear-btn" type="button">Clear</button>
+                </div>
+            </div>
+
+            <div id="upload-status" class="upload-status" hidden>
+                <div class="status-line">
+                    <span id="upload-label">Preparing upload</span>
+                    <span id="upload-speed" class="upload-speed"></span>
+                    <div class="upload-status-actions">
+                        <button class="button compact-btn danger" id="cancel-upload-btn" type="button" hidden>Cancel</button>
+                        <button class="icon-button" id="close-upload-status" type="button" aria-label="Close upload status">&times;</button>
+                    </div>
+                </div>
+                <progress id="upload-progress" value="0" max="100"></progress>
+                <ul id="upload-results" class="upload-results"></ul>
+            </div>
+        </section>
+
+        <div class="table-wrap" id="table-wrap">
+            <table class="file-table" id="file-table">
+                <colgroup>
+                    <col class="col-check" style="width: 38px">
+                    <col class="col-name" style="width: 54%">
+                    <col class="col-size" style="width: 14%">
+                    <col class="col-modified" style="width: 22%">
+                    <col class="col-actions" style="width: 112px">
+                </colgroup>
+                <thead>
+                    <tr>
+                        <th class="check-cell"><input id="select-all" type="checkbox" aria-label="Select all items"></th>
+                        <th class="resizable-header sortable" data-sort="name" data-min-width="240">
+                            <button class="sort-btn" type="button"><span>Name</span><span class="sort-arrow"></span></button>
+                            <button class="column-resizer" type="button" aria-label="Resize Name and Size"></button>
+                        </th>
+                        <th class="resizable-header sortable" data-sort="size" data-min-width="96">
+                            <button class="sort-btn" type="button"><span>Size</span><span class="sort-arrow"></span></button>
+                            <button class="column-resizer" type="button" aria-label="Resize Size and Modified"></button>
+                        </th>
+                        <th class="sortable" data-sort="mtime" data-min-width="150">
+                            <button class="sort-btn" type="button"><span>Modified</span><span class="sort-arrow"></span></button>
+                        </th>
+                        <th class="actions-header" data-min-width="112"><span>Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody id="file-tbody">
+                    <tr><td colspan="5" class="empty">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </main>
+
+    <footer class="app-footer">
+        <span id="footer-stats">Loading...</span>
+        <span id="footer-disk"></span>
+    </footer>
+
+    <!-- Preview / Text Editor Modal -->
+    <dialog id="preview-dialog" class="modal preview-modal">
+        <div class="modal-header">
+            <div class="modal-title-group">
+                <strong id="preview-title">Preview</strong>
+                <span id="preview-meta" class="muted-meta"></span>
+            </div>
+            <div class="modal-actions">
+                <button class="button compact-btn" id="preview-head-btn" type="button" hidden>Head</button>
+                <button class="button compact-btn" id="preview-tail-btn" type="button" hidden>Tail</button>
+                <button class="button compact-btn" id="preview-wrap-btn" type="button" hidden>Wrap</button>
+                <button class="button compact-btn" id="preview-copy-btn" type="button" hidden>Copy</button>
+                <button class="button compact-btn" id="preview-edit-btn" type="button" hidden>Edit</button>
+                <button class="button compact-btn primary" id="preview-save-btn" type="button" hidden>Save</button>
+                <button class="button compact-btn" id="preview-sha-btn" type="button">SHA-256</button>
+                <a class="button compact-btn primary" id="preview-download-link" href="#">Download</a>
+                <button class="icon-button" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
+            </div>
+        </div>
+        <div id="preview-notice" class="preview-notice" hidden></div>
+        <div id="preview-body" class="preview-body"></div>
+    </dialog>
+
+    <!-- Text Prompt Dialog (New Folder / Rename / Move / Copy) -->
+    <dialog id="prompt-dialog" class="modal compact-modal">
+        <form id="prompt-form" method="dialog">
+            <div class="modal-header">
+                <strong id="prompt-title">Input</strong>
+                <button class="icon-button" id="prompt-cancel-x" type="button" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <label id="prompt-label" for="prompt-input"></label>
+                <input id="prompt-input" class="text-input" type="text" required autocomplete="off">
+                <p id="prompt-hint" class="muted-meta" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button class="button" id="prompt-cancel-btn" type="button">Cancel</button>
+                <button class="button primary" id="prompt-submit-btn" type="submit">Confirm</button>
+            </div>
+        </form>
+    </dialog>
+
+    <!-- Shortcuts Dialog -->
+    <dialog id="help-dialog" class="modal compact-modal">
+        <div class="modal-header">
+            <strong>Keyboard Shortcuts</strong>
+            <button class="icon-button" id="help-close-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+            <dl class="shortcuts-list">
+                <div><dt><kbd>/</kbd></dt><dd>Focus filter / search</dd></div>
+                <div><dt><kbd>Backspace</kbd></dt><dd>Go to parent folder</dd></div>
+                <div><dt><kbd>r</kbd></dt><dd>Refresh current folder</dd></div>
+                <div><dt><kbd>u</kbd></dt><dd>Upload files</dd></div>
+                <div><dt><kbd>n</kbd></dt><dd>Create new folder</dd></div>
+                <div><dt><kbd>Ctrl+V</kbd></dt><dd>Paste file / image from clipboard to upload</dd></div>
+                <div><dt><kbd>Shift+Click</kbd></dt><dd>Select range of rows</dd></div>
+                <div><dt><kbd>Esc</kbd></dt><dd>Close modal, menus, or clear selection</dd></div>
+            </dl>
+        </div>
+    </dialog>
+
+    <!-- Floating Row Action Menu -->
+    <div id="row-menu" class="menu-popover" hidden></div>
+
+    <!-- Toast Container -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <script>
+/*__APP_JS__*/
+    </script>
+</body>
+</html>
