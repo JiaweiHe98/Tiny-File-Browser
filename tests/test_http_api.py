@@ -139,6 +139,11 @@ class HttpApiFeatureTests(ServerCase):
         self.assertTrue(p_save["ok"])
         self.assertEqual(note.read_text(encoding="utf-8"), "key=new\n")
 
+        # Percent-encoded %2F query paths (exact format browser encodeURIComponent sends)
+        s_enc, _h_enc, p_enc = self.json_request("GET", "/_tfb/api/text?path=%2Fconfig.ini&tail=0")
+        self.assertEqual(s_enc, 200)
+        self.assertEqual(p_enc["content"], "key=new\n")
+
         # Large log file -> head vs tail truncation
         big = self.root / "huge.log"
         self.config.max_preview_bytes = 64
