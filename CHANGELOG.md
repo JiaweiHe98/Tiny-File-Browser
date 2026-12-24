@@ -22,11 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Stream any folder or multi-selected files/folders as `.zip` (`ZIP_STORED` by default for wire-speed VPN transfer) or `.tar`/`.tar.gz` over HTTP/1.1 chunked encoding via `GET /_tfb/archive/<path>` and `POST /_tfb/api/archive`.
 - **Full SFTP-replacement file manager & SPA UI:**
   - Decoupled HTML shell + `/_tfb/api/*` JSON API (`info`, `list`, `search`, `checksum`, `text`, `save`, `mkdir`, `rename`, `move`, `copy`, `delete`, `upload`, `archive`).
-  - In-browser Quick Preview modal for text/code/logs (with Head/Tail toggle for huge files, wrap toggle, and inline atomic editor), images, PDFs, and range-seekable audio/video.
+  - In-browser Quick Preview modal for text/code/logs (with active `Head`/`Tail` toggles for huge files, `Wrap: On`/`Wrap: Off` line-wrap toggle, and inline atomic editor), images, PDFs, and range-seekable audio/video.
+  - Unified custom dropdown system across the entire UI (`Upload` split dropdown, `On conflict` selector persisted in `localStorage`, and floating `···` row menus—zero OS-native `<select>` controls) with keyboard navigation and mutual exclusion.
   - Sortable and resizable columns (persisted in `localStorage`), instant filter + recursive filename search, dotfiles toggle, multi-select (`Shift+Click`) bulk bar, keyboard shortcuts (`?`), disk free space footer, copyable `curl -C -` download command, and on-demand SHA-256 checksums.
   - Queued per-file raw streaming uploads (2x concurrency, speed + ETA, cancel button, `rename`/`overwrite`/`skip` conflict policy, empty folder preservation, and `Ctrl+V` clipboard paste upload).
 - **Modular source & single-file bundler:**
   - Organized development codebase under `src/tfb/` with real `.html`, `.css`, and `.js` assets and a zero-dependency stdlib bundler (`scripts/build.py`) that emits standalone `./file_browser.py` (`--check` verified in tests).
+  - Updated `README.md` with real UI screenshots (`docs/screenshots/`) and synchronized `docs/design.md`.
 
 ### Fixed
 - **Atomic uploads:** Stream uploads to sibling `.tfb-tmp-*` files and commit with `os.replace()`; aborted or malformed uploads leave zero partial files on disk.
@@ -36,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WebSocket concurrency & reliability:** Per-client write locks with timeouts, asynchronous broadcaster thread (never blocks HTTP `POST`), exact header reads, 64 KB client frame cap, server Ping heartbeat, and scoped refresh events with `client_id` deduplication.
 - **CSRF protection:** Reject cross-origin/cross-site browser `POST` requests via `Origin` and `Sec-Fetch-Site` validation while preserving CLI `curl` ergonomics.
 - **HTTP/1.1 keep-alive error safety:** Send `Connection: close` when rejecting `POST` requests early so unread bodies never desynchronize keep-alive sockets.
-- **Test suite:** Fixed the flaky loopback TCP framing bug in WebSocket tests and cut runtime from ~15.6s to ~2.0s.
+- **UI `[hidden]` specificity:** Added global `[hidden] { display: none !important; }` so flex buttons/containers never reveal hidden modal or read-only controls.
+- **Test suite:** Fixed the flaky loopback TCP framing bug in WebSocket tests and expanded coverage to 44 tests (~86.3% function-body line coverage) running in ~3.5s.
 
 ### Changed
 - Moved server state off `FileBrowserHandler` class attributes onto per-instance `ServerConfig`.

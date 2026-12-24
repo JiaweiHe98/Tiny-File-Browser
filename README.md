@@ -1,17 +1,38 @@
 # Tiny File Browser
 
-Tiny File Browser (`v2.0.0`) is a zero-dependency, single-file Python 3 web file manager built exclusively on the Python standard library. It is designed to replace slow/clunky SFTP workflows on remote machines over trusted VPN tunnels (such as WireGuard, Tailscale, or SSH port forwarding) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.0.0`)** is a zero-dependency, single-file Python 3 web file manager built exclusively on the Python standard library. It is designed to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+
+## Screenshots
+
+### Main Interface & Unified Custom Dropdowns
+Browse folders, inspect symlinks and broken links safely, toggle conflict policy (`Rename` / `Overwrite` / `Skip`), filter or search recursively, and monitor live WebSocket sync and remote disk usage.
+
+![Main file browser view with unified custom dropdown](docs/screenshots/main-view.png)
+
+### Multi-Select Bulk Actions & Row Action Menu
+Select individual items or ranges (`Shift+Click`) for bulk streaming ZIP downloads, move, copy, or delete, and access per-item tools (`Preview`, `Download`, `Copy curl command`, `SHA-256 checksum`, `Rename`, `Move`, `Copy`, `Delete`).
+
+![Multi-select bulk action bar and row action menu](docs/screenshots/bulk-and-actions.png)
+
+### Keyboard-First Navigation
+Built-in shortcuts (`?`), clipboard paste upload (`Ctrl+V`), and an in-browser quick preview/editor modal (supporting `Head`/`Tail` slicing for large logs, `Wrap: On/Off`, inline atomic editing, images, PDFs, and range-seekable media).
+
+![Keyboard shortcuts modal](docs/screenshots/shortcuts-modal.png)
+
+---
 
 ## Highlights
 
 - **Zero dependencies & instant one-liner launch:** Stream `file_browser.py` directly into `python3 -`—nothing to install on the remote host.
-- **WireGuard / VPN ready:** Bind directly by interface name (`--bind wg0`, `--bind tailscale0`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback and optional `--idle-timeout`.
-- **Fast resumable transfers:** HTTP/1.1 with `HEAD`, `Range` / `206 Partial Content`, `ETag` / `304`, and zero-copy `os.sendfile()`.
-- **Streaming folder & multi-select downloads:** Download any folder or selection as `.zip` or `.tar.gz` streamed on the fly (zero temporary disk usage).
-- **Safe atomic uploads:** Per-file upload queue with progress, speed, ETA, cancel, conflict policy (`Rename` / `Overwrite` / `Skip`), empty-folder support, and `Ctrl+V` clipboard paste upload. Aborted uploads leave zero partial files.
-- **In-browser quick preview & editor:** View text/code/logs (with `Head` / `Tail` toggle for huge logs), edit small configs atomically, preview images/PDFs/range-seekable video & audio (with strict CSP sandboxing).
-- **Daily-driver file manager:** `New folder`, `Rename`, `Move`, `Copy`, `Delete` (symlink-safe), sortable/resizable columns, recursive search, hidden-file toggle, SHA-256 checksums, copyable `curl -C -` download command, and scoped WebSocket live sync.
-- **Safety guardrails over plain HTTP:** Same-origin CSRF protection on all mutations, `--read-only` mode, and optional one-click `--token auto` URL authentication.
+- **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
+- **Fast resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, `If-Range`, and POSIX zero-copy `os.sendfile()` support (`curl -C -`, `wget -c`, `aria2c`, browser resume).
+- **Zero-temp-disk streaming archives:** Stream any folder or multi-selection as `.zip` (`ZIP_STORED` default for wire-speed VPN transfer, or `ZIP_DEFLATED`) or `.tar`/`.tar.gz` over HTTP chunked encoding without writing temporary archives to remote disk.
+- **Safe atomic uploads:** Concurrent per-file streaming upload queue with progress bar, speed, ETA, cancel button, persistent conflict policy (`Rename` / `Overwrite` / `Skip`), empty-folder support, and `Ctrl+V` clipboard upload. Interrupted uploads clean up sibling `.tfb-tmp-*` files automatically—zero partial files left behind.
+- **In-browser quick preview & inline editor:** View text/code/logs (with `Head`/`Tail` toggles for files >512 KB and `Wrap: On/Off`), edit small files atomically (up to 2 MB), and preview images, PDFs, and range-seekable audio/video under strict CSP sandboxing.
+- **Symlink-safe & plain-HTTP hardened:** Deleting or renaming a symlink only touches the symlink itself (never its target directory); broken and outside-root symlinks are rendered safely without leaking external metadata; mutating `POST` endpoints enforce `Origin`/`Sec-Fetch-Site` CSRF checks, optional `--read-only` mode, and optional `--token auto` one-click URL login.
+- **Scoped WebSocket live sync:** Thread-safe RFC 6455 hub with async broadcaster, Ping/Pong heartbeat, and per-directory refresh deduplicated by `client_id`.
+
+---
 
 ## Quick Start (No Installation)
 
@@ -21,7 +42,7 @@ Tiny File Browser (`v2.0.0`) is a zero-dependency, single-file Python 3 web file
 curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0
 ```
 
-Read-only with a one-click random token and 30-minute idle auto-exit:
+Read-only with a one-click auto-generated access token and 30-minute idle auto-exit:
 
 ```bash
 curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0 --read-only --token auto --idle-timeout 30
@@ -43,43 +64,55 @@ ssh -L 8000:127.0.0.1:8000 user@server
 
 Open `http://127.0.0.1:8000/`.
 
-> **Security note:** Tiny File Browser serves plain HTTP intentionally—transport encryption is delegated to WireGuard, Tailscale, or SSH tunneling. Avoid binding `0.0.0.0` on untrusted public networks.
+### Local Copy
 
-## CLI Options
+```bash
+python3 file_browser.py --root . --bind 127.0.0.1 --port 8000
+```
+
+> **Trust Model Note:** Tiny File Browser intentionally serves plain HTTP—transport encryption is delegated to WireGuard, Tailscale, or SSH tunneling. Do not bind `0.0.0.0` on untrusted public networks.
+
+---
+
+## CLI Reference
 
 ```text
 python3 file_browser.py [options]
 
   --root DIR               Folder to browse (default: current directory)
-  --bind, --host TARGET    IPv4, IPv6, or interface name like wg0 / tailscale0 (default: 127.0.0.1)
+  --bind, --host TARGET    IPv4, IPv6, localhost, or NIC name like wg0 / tailscale0 (default: 127.0.0.1)
   --port PORT              TCP port (default: 8000 with auto-fallback; 0 picks any free port)
-  -r, --read-only          Disable all write/mutating operations
+  -r, --read-only          Disable upload, mkdir, rename, move, copy, edit, and delete operations
   --token VALUE            Require access token ('auto' generates a random token + one-click URL)
   --idle-timeout MINUTES   Auto-exit after N idle minutes (paused during active transfers)
-  --follow-symlinks        Allow traversing symlinks resolving outside --root (off by default)
+  --follow-symlinks        Allow traversing symlinks resolving outside --root (disabled by default)
   -V, --version            Show version and exit
 ```
 
-## Development & Building
+---
 
-Source code is organized cleanly under `src/tfb/` (including standalone `index.html`, `app.css`, and `app.js`), and bundled into the single-file distribution `file_browser.py` using only the Python standard library:
+## Development, Building & Testing
+
+Development code lives in clean modules under `src/tfb/` (with real `.html`, `.css`, and `.js` assets), and a zero-dependency stdlib AST bundler (`scripts/build.py`) emits the standalone single-file `./file_browser.py`:
 
 ```bash
 # Run directly from modular source during development
 PYTHONPATH=src python3 -m tfb --root . --bind 127.0.0.1 --port 8000
 
-# Rebuild standalone file_browser.py
+# Rebuild standalone single-file file_browser.py
 python3 scripts/build.py
 
 # Verify file_browser.py matches src/tfb/ and VERSION
 python3 scripts/build.py --check
 
-# Run full test suite (tests the bundled file_browser.py + stdin execution)
+# Run full test suite (44 tests covering the bundled file_browser.py + stdin execution)
 python3 -m unittest test_file_browser.py
 ```
 
+---
+
 ## Documentation
 
-- [Design Document](docs/design.md)
-- [v2.0.0 Audit & Improvement Plan](docs/improvement-plan.md)
-- [Changelog](CHANGELOG.md)
+- [Design Document](docs/design.md) — architecture, protocols, security model, and bundler pipeline
+- [Audit & Improvement Plan](docs/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`)

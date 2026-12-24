@@ -53,7 +53,8 @@ Tiny-File-Browser/
 ├── CHANGELOG.md                 # Keep a Changelog history
 ├── docs/
 │   ├── design.md                # This document
-│   └── improvement-plan.md      # v1.0.0 -> v2.0.0 audit & roadmap
+│   ├── improvement-plan.md      # v1.0.0 -> v2.0.0 audit & roadmap
+│   └── screenshots/             # Real UI screenshots referenced by README.md
 ├── src/tfb/
 │   ├── config.py                # APP_NAME, __version__, ServerConfig dataclass
 │   ├── fs.py                    # Path confinement, lstat inspection, search, Range parser, SHA-256
@@ -65,12 +66,12 @@ Tiny-File-Browser/
 │   ├── server.py                # Dual-stack IPv4/IPv6 server, NIC resolution, idle watchdog
 │   ├── cli.py                   # CLI parser, auto-port fallback, startup banner
 │   └── static/
-│       ├── index.html           # SPA HTML shell
-│       ├── app.css              # Light/dark responsive stylesheet
-│       └── app.js               # Vanilla JS SPA (preview/editor, sort/search, upload queue, WS)
+│       ├── index.html           # SPA HTML shell (unified custom dropdowns, modals, no native <select>)
+│       ├── app.css              # Light/dark responsive stylesheet with unified dropdown system & [hidden] guard
+│       └── app.js               # Vanilla JS SPA (preview/editor with Wrap & Head/Tail toggles, sort/search, upload queue, WS)
 ├── scripts/
 │   └── build.py                 # Stdlib AST bundler -> generates ./file_browser.py (--check supported)
-├── tests/                       # Modular unittest suites running against the generated bundle
+├── tests/                       # Modular unittest suites (44 tests, ~86% coverage) running against generated bundle
 ├── test_file_browser.py         # Unittest discovery entrypoint
 └── file_browser.py              # Auto-generated standalone single-file distribution
 ```
