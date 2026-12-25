@@ -1,0 +1,12 @@
+{
+  "name": "tiny-file-browser-build",
+  "private": true,
+  "scripts": {
+    "build": "python3 scripts/build.py",
+    "check": "python3 scripts/build.py --check",
+    "stats": "python3 scripts/build.py --stats"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

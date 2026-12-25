@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 
-from .helpers import ServerCase
+from .helpers import BUNDLE, ServerCase
 
 
 class HttpApiFeatureTests(ServerCase):
@@ -16,14 +16,14 @@ class HttpApiFeatureTests(ServerCase):
         self.assertEqual(status, 200)
         self.assertIn("text/html", headers["content-type"])
         self.assertIn("Tiny File Browser", html)
-        self.assertIn("v2.0.0", html)
+        self.assertIn(f"v{BUNDLE.__version__}", html)
         self.assertNotIn("__APP_CSS__", html)
         self.assertNotIn("__APP_JS__", html)
 
         info_status, _h, info = self.json_request("GET", "/_tfb/api/info")
         self.assertEqual(info_status, 200)
         self.assertTrue(info["ok"])
-        self.assertEqual(info["version"], "2.0.0")
+        self.assertEqual(info["version"], BUNDLE.__version__)
         self.assertFalse(info["read_only"])
 
     def test_api_list_reports_broken_and_escaped_symlinks_safely(self) -> None:

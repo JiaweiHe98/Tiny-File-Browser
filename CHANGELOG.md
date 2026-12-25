@@ -5,6 +5,36 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-24
+
+### Added
+- **Build-time frontend compilation (`package.json`, `package-lock.json`, `scripts/build.py`):**
+  - Pinned build-time `esbuild@0.28.2` (`devDependencies` only; zero runtime dependencies) compiles and minifies `app.js` (`63,189 B` → `33,955 B`, `-46.3%`) and `app.css` (`21,470 B` → `16,736 B`, `-22.0%`), paired with a stdlib `minify_html()` preserving `<pre>`, `<textarea>`, `<script>`, `<style>`, inline `<svg>`, and quoted attributes (`13,470 B` → `10,016 B`, `-25.6%`).
+  - Deterministic `gzip -9 (mtime=0)` + wrapped `base85` embedding (`_EMBEDDED_SHELL_GZIP_B85`) for zero runtime shell-compression CPU in `file_browser.py`.
+  - Added `scripts/build.py --stats` to inspect per-module, frontend raw/compiled, shell gzip, and bundle wire sizes.
+  - Added `docs/upgrade-v2.1.0.md` documenting design trade-offs, benchmarks, test plan, and the permanent `dev` branch workflow.
+- **Asset abstraction & dev caching (`src/tfb/assets.py`):**
+  - Introduced immutable `ShellAsset(plain, gzip, etag_plain, etag_gzip)` and `get_shell_asset()` while preserving `render_shell_html()`.
+  - Dev mode continues serving unminified `src/tfb/static/*` assets, cached in memory by `(mtime_ns, size)` for instant reload on edits without redundant disk reads or compression.
+- **HTTP shell caching & content negotiation (`src/tfb/http_handler.py`):**
+  - Added `send_shell_response()` with RFC 9110 `Accept-Encoding: gzip` quality parsing (`q=0` safe), representation-specific ETags (`"<hash>-gz"` vs `"<hash>"`), `If-None-Match` (`exact`, `W/`, comma-separated list, `*`) → `304 Not Modified`, `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, enforced strictly after `--token` auth.
+  - Added dynamic gzip compression in `send_json()` for responses `>= 1,024 B` when accepted and strictly smaller.
+- **Single-request SPA bootstrap:**
+  - Added optional `?include_info=1` query parameter to `GET /_tfb/api/list` reusing the single `disk_usage_info(self.root)` call; kept `GET /_tfb/api/info` and default `GET /_tfb/api/list` schemas unchanged.
+
+### Changed
+- Enabled `TCP_NODELAY` (`disable_nagle_algorithm = True`) on `FileBrowserHandler` to eliminate HTTP/1.1 keep-alive Nagle / Delayed ACK stalls.
+- Updated `src/tfb/static/app.js` bootstrap from serialized `loadInfo().then(() => loadDirectory(...))` to single-call `loadDirectory(..., { includeInfo: true })` with `loadInfo()` fallback.
+- Enhanced `scripts/build.py` `_extract_module()` to safely strip function/class docstrings (multi-statement bodies only) and full-line comments from bundled output while keeping `src/tfb/*.py`, top-level bundle header, and readable Python identifiers intact.
+- Updated `README.md` Quick Start commands to use `curl --compressed -fsSL` and clarified that zero third-party dependencies applies to runtime only (`docs/design.md`).
+- Adopted a unified permanent `dev` branch workflow (`dev` → PR/merge `main` → annotated SemVer tag).
+
+### Performance
+- `file_browser.py` disk size: `205.9 KB` (`210,834 B`) → **`126.3 KB` (`129,367 B`, `-38.6%`)**.
+- `curl --compressed` bootstrap transfer: `205.9 KB` (unflagged `v2.0.0` README) / `43.6 KB` (`gzip -9`) → **`40.1 KB` (`41,027 B`, `-80.5%` vs unflagged / `-8.1%` vs `v2.0.0` gzip)**.
+- Cold-load `GET /` browser wire size: `95.5 KB` → **`15.9 KB` (`16,315 B`, `-83.3%`)**; warm reload: **`0 B` (`304 Not Modified`)**.
+- Critical initial SPA boot sequence reduced from **3 sequential RTTs** (2 `disk_usage_info()` calls) to **2 sequential RTTs** (1 `disk_usage_info()` call).
+
 ## [2.0.0] - 2026-12-24
 
 ### Added

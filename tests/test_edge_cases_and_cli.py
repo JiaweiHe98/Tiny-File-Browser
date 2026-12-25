@@ -21,6 +21,7 @@ from .helpers import BUNDLE, REPO_ROOT, ServerCase
 
 class DevBundleParityAndHelpersTests(unittest.TestCase):
     def test_dev_package_matches_bundled_file_browser_html_and_version(self) -> None:
+        import importlib.util
         import tfb
         from tfb import assets as dev_assets
 
@@ -30,8 +31,23 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
 
         dev_html = dev_assets.render_shell_html(tfb.APP_NAME, tfb.__version__)
         bundle_html = BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
-        self.assertEqual(dev_html, bundle_html)
-        self.assertIn("[hidden] { display: none !important; }", bundle_html)
+
+        # Dev shell stays unminified and readable; bundle shell is compiled and significantly smaller.
+        self.assertIn("[hidden] { display: none !important; }", dev_html)
+        self.assertLess(len(bundle_html), int(len(dev_html) * 0.75))
+
+        # Compiling the dev static files through scripts/build.py must match the bundle byte-for-byte.
+        build_spec = importlib.util.spec_from_file_location("tfb_build_mod", REPO_ROOT / "scripts" / "build.py")
+        assert build_spec and build_spec.loader
+        build_mod = importlib.util.module_from_spec(build_spec)
+        build_spec.loader.exec_module(build_mod)
+        index_raw = (REPO_ROOT / "src" / "tfb" / "static" / "index.html").read_text(encoding="utf-8")
+        css_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.css").read_text(encoding="utf-8")
+        js_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.js").read_text(encoding="utf-8")
+        compiled_dev_html = build_mod.compile_shell_html(index_raw, css_raw, js_raw, tfb.APP_NAME, tfb.__version__)
+        self.assertEqual(compiled_dev_html, bundle_html)
+
+        self.assertIn("[hidden]{display:none!important}", bundle_html)
         self.assertIn("Wrap: On", bundle_html)
         self.assertNotIn("<select", bundle_html)
         self.assertIn('id="conflict-dropdown"', bundle_html)
@@ -493,7 +509,7 @@ class CliAndServerTests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
             out = buf.getvalue()
-            self.assertIn("Tiny File Browser v2.0.0", out)
+            self.assertIn(f"Tiny File Browser v{BUNDLE.__version__}", out)
             self.assertIn("read-only", out)
             self.assertIn("token-protected", out)
             self.assertIn("?token=", out)
