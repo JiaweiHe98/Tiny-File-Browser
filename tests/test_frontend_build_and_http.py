@@ -101,7 +101,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         # Regression ceilings from docs/upgrade-v2.1.0.md
         self.assertLess(len(bundle_bytes), 135 * 1024, f"bundle exceeded 135 KB: {len(bundle_bytes)} B")
         self.assertLess(len(bundle_gz), 43 * 1024, f"gzip wire exceeded 43 KB: {len(bundle_gz)} B")
-        self.assertLess(len(asset.gzip), 17 * 1024, f"shell gzip exceeded 17 KB: {len(asset.gzip)} B")
+        self.assertLess(len(asset.gzip), 20 * 1024, f"shell gzip exceeded 20 KB: {len(asset.gzip)} B")
 
         stats_proc = subprocess.run(
             [sys.executable, "-B", str(REPO_ROOT / "scripts" / "build.py"), "--stats"],
@@ -126,8 +126,8 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
             dev_assets._DEV_CACHE.clear()
             try:
                 with mock.patch.object(dev_assets, "_STATIC_DIR", tmp_dir):
-                    a1 = dev_assets.get_shell_asset("Tiny File Browser", "2.1.0")
-                    a2 = dev_assets.get_shell_asset("Tiny File Browser", "2.1.0")
+                    a1 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
+                    a2 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
                     self.assertIs(a1, a2)
 
                     app_js = tmp_dir / "app.js"
@@ -136,7 +136,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     time.sleep(0.01)
                     app_js.write_text(original_js + "\n/* live-reload-marker */\n", encoding="utf-8")
 
-                    a3 = dev_assets.get_shell_asset("Tiny File Browser", "2.1.0")
+                    a3 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
                     self.assertIsNot(a1, a3)
                     self.assertNotEqual(a1.etag_plain, a3.etag_plain)
                     self.assertNotEqual(a1.etag_gzip, a3.etag_gzip)

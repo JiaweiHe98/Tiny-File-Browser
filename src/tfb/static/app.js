@@ -31,6 +31,7 @@
         previewTail: false,
         previewEditing: false,
         previewWrap: true,
+        pathEditing: false,
     };
 
     try {
@@ -54,8 +55,13 @@
         refreshBtn: document.getElementById("refresh-btn"),
         helpBtn: document.getElementById("help-btn"),
         syncStatus: document.getElementById("sync-status"),
+        addressBar: document.getElementById("address-bar"),
         backBtn: document.getElementById("back-btn"),
+        pathRegion: document.getElementById("path-region"),
         breadcrumbs: document.getElementById("breadcrumbs"),
+        pathEditForm: document.getElementById("path-edit-form"),
+        pathEditInput: document.getElementById("path-edit-input"),
+        copyPathBtn: document.getElementById("copy-path-btn"),
         downloadDirBtn: document.getElementById("download-dir-btn"),
         writeControls: document.getElementById("write-controls"),
         chooseFiles: document.getElementById("choose-files"),
@@ -93,6 +99,7 @@
         footerStats: document.getElementById("footer-stats"),
         footerDisk: document.getElementById("footer-disk"),
         rowMenu: document.getElementById("row-menu"),
+        crumbMenu: document.getElementById("crumb-menu"),
         toastContainer: document.getElementById("toast-container"),
         previewDialog: document.getElementById("preview-dialog"),
         previewTitle: document.getElementById("preview-title"),
@@ -242,6 +249,9 @@
                 node.hidden = true;
             }
         }
+        if (state.breadcrumbs.length && !state.pathEditing) {
+            renderHeader();
+        }
     }
 
     async function loadInfo() {
@@ -343,27 +353,213 @@
         return items;
     }
 
+    let activeCrumbAnchor = null;
+
+    function createSvgIcon(viewBox, className, pathData, strokeWidth = "1.5") {
+        const svgNS = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("viewBox", viewBox);
+        svg.setAttribute("class", className);
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", strokeWidth);
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        svg.setAttribute("aria-hidden", "true");
+        const path = document.createElementNS(svgNS, "path");
+        path.setAttribute("d", pathData);
+        svg.appendChild(path);
+        return svg;
+    }
+
+    function createCrumbSep() {
+        return createSvgIcon("0 0 12 12", "crumb-sep", "M4.25 2.5L7.75 6L4.25 9.5");
+    }
+
+    function closeCrumbMenu() {
+        if (activeCrumbAnchor) {
+            activeCrumbAnchor.setAttribute("aria-expanded", "false");
+            activeCrumbAnchor = null;
+        }
+        if (el.crumbMenu) {
+            el.crumbMenu.hidden = true;
+            el.crumbMenu.innerHTML = "";
+        }
+    }
+
+    function openCrumbMenu(hiddenCrumbs, anchor) {
+        if (!el.crumbMenu) return;
+        const wasSame = activeCrumbAnchor === anchor && !el.crumbMenu.hidden;
+        if (wasSame) {
+            closeCrumbMenu();
+            return;
+        }
+        closeAllDropdowns(el.crumbMenu);
+        el.crumbMenu.innerHTML = "";
+        for (const crumb of hiddenCrumbs) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "menu-item";
+            btn.setAttribute("role", "menuitem");
+            btn.title = crumb.path;
+            const span = document.createElement("span");
+            span.className = "crumb-label";
+            span.textContent = crumb.name;
+            btn.appendChild(span);
+            btn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                closeCrumbMenu();
+                loadDirectory(crumb.path, { pushHistory: true });
+            });
+            el.crumbMenu.appendChild(btn);
+        }
+        activeCrumbAnchor = anchor;
+        anchor.setAttribute("aria-expanded", "true");
+        el.crumbMenu.hidden = false;
+        const rect = anchor.getBoundingClientRect();
+        const menuW = Math.max(156, el.crumbMenu.offsetWidth);
+        const menuH = el.crumbMenu.offsetHeight;
+        let left = rect.left;
+        if (left + menuW > window.innerWidth - 8) left = window.innerWidth - menuW - 8;
+        left = Math.max(8, left);
+        let top = rect.bottom + 5;
+        if (top + menuH > window.innerHeight - 8) top = Math.max(8, rect.top - menuH - 5);
+        el.crumbMenu.style.left = left + "px";
+        el.crumbMenu.style.top = top + "px";
+    }
+
+    function buildCrumbNode(crumb, { isRoot, isCurrent }) {
+        const displayName = isRoot
+            ? ((state.info && state.info.root_name && state.info.root_name !== "/") ? state.info.root_name : "/")
+            : crumb.name;
+        const node = document.createElement(isCurrent ? "span" : "a");
+        node.className = isCurrent ? "crumb-current" : "crumb-item";
+        if (isRoot) node.classList.add("crumb-root");
+        node.title = isRoot ? (displayName === "/" ? "Root (/)" : `${displayName} (/)`) : crumb.path;
+        if (isCurrent) {
+            node.setAttribute("aria-current", "page");
+        } else {
+            node.href = crumb.href;
+            node.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                closeCrumbMenu();
+                loadDirectory(crumb.path, { pushHistory: true });
+            });
+        }
+        if (isRoot) {
+            node.appendChild(
+                createSvgIcon(
+                    "0 0 16 16",
+                    "crumb-root-icon",
+                    "M2.25 7.25L8 2.5l5.75 4.75M4 6.5v6.25a.75.75 0 0 0 .75.75h6.5a.75.75 0 0 0 .75-.75V6.5",
+                )
+            );
+        }
+        const label = document.createElement("span");
+        label.className = "crumb-label";
+        label.textContent = displayName;
+        node.appendChild(label);
+        return node;
+    }
+
+    function renderBreadcrumbs(collapsedCount) {
+        const crumbs = state.breadcrumbs;
+        el.breadcrumbs.innerHTML = "";
+        if (!crumbs.length) return;
+
+        el.breadcrumbs.appendChild(
+            buildCrumbNode(crumbs[0], { isRoot: true, isCurrent: crumbs.length === 1 })
+        );
+        if (crumbs.length === 1) return;
+
+        let startIdx = 1;
+        if (collapsedCount > 0) {
+            const hidden = crumbs.slice(1, 1 + collapsedCount);
+            el.breadcrumbs.appendChild(createCrumbSep());
+            const moreBtn = document.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "crumb-ellipsis";
+            moreBtn.textContent = "\u00b7\u00b7\u00b7";
+            moreBtn.setAttribute("aria-haspopup", "menu");
+            moreBtn.setAttribute("aria-expanded", "false");
+            moreBtn.setAttribute("aria-label", "Show hidden parent folders");
+            moreBtn.title = `Show ${hidden.length} hidden parent folder${hidden.length === 1 ? "" : "s"}`;
+            moreBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                openCrumbMenu(hidden, moreBtn);
+            });
+            el.breadcrumbs.appendChild(moreBtn);
+            startIdx = 1 + collapsedCount;
+        }
+
+        for (let idx = startIdx; idx < crumbs.length; idx++) {
+            el.breadcrumbs.appendChild(createCrumbSep());
+            el.breadcrumbs.appendChild(
+                buildCrumbNode(crumbs[idx], { isRoot: false, isCurrent: idx === crumbs.length - 1 })
+            );
+        }
+    }
+
+    function fitBreadcrumbs() {
+        const crumbs = state.breadcrumbs;
+        el.breadcrumbs.classList.remove("is-tight");
+        if (!crumbs.length) {
+            el.breadcrumbs.innerHTML = "";
+            return;
+        }
+        const maxCollapse = Math.max(0, crumbs.length - 2);
+        let collapsed = 0;
+        renderBreadcrumbs(0);
+        while (el.breadcrumbs.scrollWidth > el.breadcrumbs.clientWidth + 1 && collapsed < maxCollapse) {
+            collapsed += 1;
+            renderBreadcrumbs(collapsed);
+        }
+        if (el.breadcrumbs.scrollWidth > el.breadcrumbs.clientWidth + 1) {
+            el.breadcrumbs.classList.add("is-tight");
+        }
+    }
+
+    function normalizeInputPath(raw) {
+        let p = String(raw || "").trim().replace(/\\/g, "/");
+        if (!p) return "/";
+        if (!p.startsWith("/")) p = "/" + p;
+        p = p.replace(/\/+/g, "/");
+        if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+        return p;
+    }
+
+    function enterPathEditMode() {
+        if (state.pathEditing || !el.pathEditForm || !el.pathEditInput) return;
+        closeAllDropdowns();
+        state.pathEditing = true;
+        if (el.addressBar) el.addressBar.classList.add("is-editing");
+        el.breadcrumbs.hidden = true;
+        el.pathEditForm.hidden = false;
+        el.pathEditInput.value = state.currentPath || "/";
+        el.pathEditInput.focus();
+        el.pathEditInput.select();
+    }
+
+    function exitPathEditMode() {
+        if (!state.pathEditing) return;
+        state.pathEditing = false;
+        if (el.addressBar) el.addressBar.classList.remove("is-editing");
+        if (el.pathEditForm) el.pathEditForm.hidden = true;
+        el.breadcrumbs.hidden = false;
+        fitBreadcrumbs();
+    }
+
     function renderHeader() {
         el.backBtn.disabled = state.parentPath === null;
         el.downloadDirBtn.href = "/_tfb/archive" + encodePathSegments(state.currentPath) + "?format=zip";
-
-        el.breadcrumbs.innerHTML = "";
-        state.breadcrumbs.forEach((crumb, idx) => {
-            if (idx > 1) {
-                const sep = document.createElement("span");
-                sep.className = "crumb-separator";
-                sep.textContent = "/";
-                el.breadcrumbs.appendChild(sep);
-            }
-            const a = document.createElement("a");
-            a.href = crumb.href;
-            a.textContent = crumb.name;
-            a.addEventListener("click", (ev) => {
-                ev.preventDefault();
-                loadDirectory(crumb.path, { pushHistory: true });
-            });
-            el.breadcrumbs.appendChild(a);
-        });
+        if (el.copyPathBtn) {
+            el.copyPathBtn.title = "Copy path: " + (state.currentPath || "/");
+        }
+        closeCrumbMenu();
+        if (!state.pathEditing) {
+            fitBreadcrumbs();
+        }
     }
 
     function renderSortIndicators() {
@@ -1206,6 +1402,7 @@
 
     function closeAllDropdowns(exceptPanel = null) {
         if (exceptPanel !== el.rowMenu) closeRowMenu();
+        if (exceptPanel !== el.crumbMenu) closeCrumbMenu();
         if (exceptPanel !== el.uploadMorePanel) setDropdownOpen(el.uploadMoreBtn, el.uploadMorePanel, false);
         if (exceptPanel !== el.conflictPanel) setDropdownOpen(el.conflictTrigger, el.conflictPanel, false);
     }
@@ -1293,6 +1490,42 @@
     el.backBtn.addEventListener("click", () => {
         if (state.parentPath !== null) loadDirectory(state.parentPath, { pushHistory: true });
     });
+    if (el.copyPathBtn) {
+        el.copyPathBtn.addEventListener("click", () => {
+            const p = state.currentPath || "/";
+            copyText(p, "Copied path: " + p);
+        });
+    }
+    if (el.pathRegion) {
+        el.pathRegion.addEventListener("click", (ev) => {
+            if (ev.target === el.pathRegion || ev.target === el.breadcrumbs) {
+                enterPathEditMode();
+            }
+        });
+        if (typeof ResizeObserver === "function") {
+            new ResizeObserver(() => {
+                if (!state.pathEditing && state.breadcrumbs.length) {
+                    fitBreadcrumbs();
+                }
+            }).observe(el.pathRegion);
+        }
+    }
+    if (el.pathEditForm && el.pathEditInput) {
+        el.pathEditForm.addEventListener("submit", (ev) => {
+            ev.preventDefault();
+            const target = normalizeInputPath(el.pathEditInput.value);
+            exitPathEditMode();
+            loadDirectory(target, { pushHistory: true });
+        });
+        el.pathEditInput.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                exitPathEditMode();
+            }
+        });
+        el.pathEditInput.addEventListener("blur", () => exitPathEditMode());
+    }
     el.refreshBtn.addEventListener("click", () => loadDirectory(state.currentPath, { preserveScroll: true }));
     el.helpBtn.addEventListener("click", () => el.helpDialog.showModal());
     el.helpCloseBtn.addEventListener("click", () => el.helpDialog.close());
@@ -1460,17 +1693,34 @@
 
     // Global click & keyboard shortcuts
     document.addEventListener("click", (ev) => {
-        if (!ev.target.closest(".tfb-dropdown") && !ev.target.closest("#row-menu")) {
+        if (
+            !ev.target.closest(".tfb-dropdown") &&
+            !ev.target.closest("#row-menu") &&
+            !ev.target.closest(".crumb-ellipsis") &&
+            !ev.target.closest("#crumb-menu")
+        ) {
             closeAllDropdowns();
         }
     });
     el.tableWrap.addEventListener("scroll", () => closeAllDropdowns());
-    window.addEventListener("resize", () => closeAllDropdowns());
+    window.addEventListener("resize", () => {
+        closeAllDropdowns();
+        if (!state.pathEditing && state.breadcrumbs.length) {
+            fitBreadcrumbs();
+        }
+    });
     window.addEventListener("popstate", () => {
         loadDirectory(decodePath(window.location.pathname), { pushHistory: false });
     });
 
     document.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
+            if (!el.previewDialog.open && !el.promptDialog.open && !el.helpDialog.open) {
+                ev.preventDefault();
+                enterPathEditMode();
+            }
+            return;
+        }
         if (ev.key === "Escape") {
             closeAllDropdowns();
             if (!el.previewDialog.open && !el.promptDialog.open && !el.helpDialog.open && state.selected.size) {

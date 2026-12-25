@@ -5,6 +5,26 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-12-24
+
+### Added
+- **Unified directory address bar (`src/tfb/static/index.html`, `app.css`, `app.js`):**
+  - Replaced the standalone Unicode `←` back button and plain `/` path with a unified `32px`-tall address bar aligned with the `ZIP` button.
+  - Added crisp inline SVG icons for **Up one folder** (`↑`), **Refresh** (`↻`), **Copy current path**, root home indicator, and breadcrumb chevron separators (`›`).
+  - Displayed `root_name` as the root breadcrumb with distinct parent (subtle hover pill) vs. current folder (bold text, `aria-current="page"`) styling.
+  - Added smart single-line overflow folding via `ResizeObserver`: collapses intermediate ancestor folders into a `···` floating dropdown (`#crumb-menu`, integrated with `closeAllDropdowns()`) with per-segment ellipsis and `.path.is-tight` fallback for ultra-narrow mobile screens.
+  - Added click-empty-space / `Ctrl+L` (`Cmd+L`) inline path edit mode with normalization and Enter-to-jump navigation (documented in the `?` Keyboard Shortcuts modal).
+
+### Fixed
+- Eliminated Windows/Segoe UI vertical baseline misalignment on the navigation back arrow and refresh button by switching from Unicode glyphs to `display: block` inline SVGs.
+- Prevented breadcrumb flex-shrink slivers at narrow desktop widths by keeping crumbs `flex: 0 0 auto` until intermediate ancestors fold into `···`.
+- Clamped `#crumb-menu` to `max-width: calc(100vw - 16px)` with inner item truncation so long folder names stay within `360px` mobile viewports.
+
+### Changed / Documentation
+- Refreshed all three `1280×800` screenshots in `docs/screenshots/` (`main-view.png`, `bulk-and-actions.png`, `shortcuts-modal.png`) to showcase `v2.1.1`, the unified address bar, SVG icons, and the `Ctrl+L` shortcut.
+- Synchronized `docs/design.md`, `README.md`, and `docs/upgrade-v2.1.0.md` to `v2.1.1` with exact bundle metrics (`file_browser.py`: `129.0 KB` / `132,062 B` disk, `42.0 KB` / `43,037 B` `gzip -9` wire; cold shell: `17.9 KB` / `18,311 B` gzipped).
+- Adjusted the `ShellAsset.gzip` regression guard in `tests/test_frontend_build_and_http.py` from `17 KB` to `20 KB` to accommodate the new address bar UI while keeping `file_browser.py` disk (`< 135 KB`) and gzip wire (`< 43 KB`) guards intact.
+
 ## [2.1.0] - 2026-12-24
 
 ### Added
