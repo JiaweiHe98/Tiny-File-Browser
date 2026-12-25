@@ -6,6 +6,7 @@
     const STORAGE_HIDDEN = "tfb_show_hidden_v2";
     const STORAGE_COLS = "tfb_col_widths_v2";
     const STORAGE_CONFLICT = "tfb_conflict_v2";
+    const STORAGE_THEME = "tfb_theme_v2";
 
     const state = {
         info: { read_only: false, hostname: "", version: "" },
@@ -53,6 +54,7 @@
         hostBadge: document.getElementById("host-badge"),
         readonlyBadge: document.getElementById("readonly-badge"),
         refreshBtn: document.getElementById("refresh-btn"),
+        themeBtn: document.getElementById("theme-btn"),
         helpBtn: document.getElementById("help-btn"),
         syncStatus: document.getElementById("sync-status"),
         addressBar: document.getElementById("address-bar"),
@@ -1036,7 +1038,10 @@
         state.previewEditing = false;
 
         el.previewTitle.textContent = entry.name;
-        el.previewMeta.textContent = [entry.size_human, entry.mime].filter(Boolean).join(" · ");
+        el.previewTitle.title = entry.name;
+        const metaText = [entry.size_human, entry.mime].filter(Boolean).join(" · ");
+        el.previewMeta.textContent = metaText;
+        el.previewMeta.title = metaText;
         el.previewDownloadLink.href = "/_tfb/download" + entry.href;
         el.previewNotice.hidden = true;
         el.previewHeadBtn.hidden = true;
@@ -1833,7 +1838,43 @@
         }
     });
 
+    const themeMedia = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+
+    function applyTheme(theme) {
+        const dark = theme === "dark";
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        if (el.themeBtn) {
+            const label = dark ? "Switch to light theme" : "Switch to dark theme";
+            el.themeBtn.title = label;
+            el.themeBtn.setAttribute("aria-label", label);
+        }
+    }
+
+    function initTheme() {
+        let saved = null;
+        try { saved = localStorage.getItem(STORAGE_THEME); } catch (_) {}
+        const initial = saved === "dark" || saved === "light"
+            ? saved
+            : (themeMedia && themeMedia.matches ? "dark" : "light");
+        applyTheme(initial);
+        if (el.themeBtn) {
+            el.themeBtn.addEventListener("click", () => {
+                const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+                applyTheme(next);
+                try { localStorage.setItem(STORAGE_THEME, next); } catch (_) {}
+            });
+        }
+        if (themeMedia && themeMedia.addEventListener) {
+            themeMedia.addEventListener("change", (ev) => {
+                let cur = null;
+                try { cur = localStorage.getItem(STORAGE_THEME); } catch (_) {}
+                if (cur !== "dark" && cur !== "light") applyTheme(ev.matches ? "dark" : "light");
+            });
+        }
+    }
+
     // Bootstrap
+    initTheme();
     initDropdowns();
     initResizableColumns();
     loadDirectory(state.currentPath, { pushHistory: false, includeInfo: true }).then((data) => {
