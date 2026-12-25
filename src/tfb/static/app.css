@@ -1038,9 +1038,14 @@ kbd {
 @media (max-width: 680px) {
     table { min-width: 0; width: 100%; }
     .col-modified, th:nth-child(4), td:nth-child(4) { display: none; }
+    .col-name { width: auto !important; }
     .column-resizer { display: none; }
-    #filter-input { width: 140px; }
-    .dropdown-prefix { display: none; }
+    .toolbar { flex-direction: column; align-items: stretch; }
     .crumb-item { max-width: 110px; }
     .crumb-current { max-width: 160px; }
+}
+
+@media (max-width: 480px) {
+    #filter-input { width: 140px; }
+    .dropdown-prefix { display: none; }
 }
