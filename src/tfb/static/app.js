@@ -92,6 +92,7 @@
         closeUploadStatus: document.getElementById("close-upload-status"),
         uploadProgress: document.getElementById("upload-progress"),
         uploadResults: document.getElementById("upload-results"),
+        tableShell: document.getElementById("table-shell"),
         tableWrap: document.getElementById("table-wrap"),
         fileTable: document.getElementById("file-table"),
         selectAll: document.getElementById("select-all"),
@@ -301,6 +302,7 @@
             } else {
                 el.tableWrap.scrollTop = 0;
             }
+            scheduleScrollIndicatorUpdate();
             return data;
         } catch (err) {
             toast(err.message, "error");
@@ -730,21 +732,88 @@
         renderFooter(visible);
     }
 
+    let footerBaseText = "";
+    let footerTotalCount = 0;
+    let scrollIndicatorRaf = 0;
+    let lastShellMetrics = "";
+
+    function scheduleScrollIndicatorUpdate() {
+        if (!scrollIndicatorRaf) {
+            scrollIndicatorRaf = requestAnimationFrame(() => {
+                scrollIndicatorRaf = 0;
+                updateTableScrollIndicators();
+            });
+        }
+    }
+
+    function updateTableScrollIndicators() {
+        const shell = el.tableShell;
+        const wrap = el.tableWrap;
+        if (!shell || !wrap) return;
+        const st = wrap.scrollTop;
+        const ch = wrap.clientHeight;
+        const sh = wrap.scrollHeight;
+        const theadH = el.fileTable.tHead ? Math.round(el.fileTable.tHead.getBoundingClientRect().height) : 0;
+        const vw = Math.max(0, wrap.offsetWidth - wrap.clientWidth);
+        const hh = Math.max(0, wrap.offsetHeight - ch);
+        const key = `${theadH}|${vw}|${hh}`;
+        if (key !== lastShellMetrics) {
+            lastShellMetrics = key;
+            shell.style.setProperty("--thead-h", theadH + "px");
+            shell.style.setProperty("--vscroll-w", vw + "px");
+            shell.style.setProperty("--hscroll-h", hh + "px");
+        }
+        const canUp = st > 2;
+        const canDown = st + ch < sh - 2;
+        shell.classList.toggle("can-scroll-up", canUp);
+        shell.classList.toggle("can-scroll-down", canDown);
+
+        const rows = el.tbody.rows;
+        if ((canUp || canDown) && footerTotalCount > 0 && rows.length === footerTotalCount) {
+            const n = rows.length;
+            const mid = (i) => rows[i].offsetTop + rows[i].offsetHeight / 2;
+            const search = (lo, target, wantFirst) => {
+                let hi = n - 1, ans = wantFirst ? hi : lo;
+                while (lo <= hi) {
+                    const m = (lo + hi) >> 1;
+                    if (wantFirst ? mid(m) >= target : mid(m) <= target) {
+                        ans = m;
+                        if (wantFirst) hi = m - 1; else lo = m + 1;
+                    } else {
+                        if (wantFirst) lo = m + 1; else hi = m - 1;
+                    }
+                }
+                return ans;
+            };
+            const firstIdx = search(0, st + theadH, true);
+            const lastIdx = Math.max(firstIdx, search(firstIdx, st + ch, false));
+            if (firstIdx > 0 || lastIdx < n - 1) {
+                el.footerStats.textContent = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
+                return;
+            }
+        }
+        if (footerBaseText) el.footerStats.textContent = footerBaseText;
+    }
+
     function renderFooter(visible) {
         const dirs = visible.filter((e) => e.is_dir).length;
         const files = visible.length - dirs;
         const totalBytes = visible.reduce((sum, e) => sum + (e.size || 0), 0);
         let text = `${visible.length} item${visible.length === 1 ? "" : "s"} (${dirs} folder${dirs === 1 ? "" : "s"}, ${files} file${files === 1 ? "" : "s"}, ${humanSize(totalBytes)})`;
         if (state.searchTruncated) text += " — search truncated";
+        footerBaseText = text;
+        footerTotalCount = visible.length;
         el.footerStats.textContent = text;
         if (state.disk && state.disk.free_human) {
             el.footerDisk.textContent = `Disk free: ${state.disk.free_human} / ${state.disk.total_human}`;
         }
+        scheduleScrollIndicatorUpdate();
     }
 
     function updateBulkBar() {
         const count = state.selected.size;
         el.bulkBar.hidden = count === 0;
+        scheduleScrollIndicatorUpdate();
         if (!count) return;
         const byPath = new Map((state.searchEntries || state.entries).map((e) => [e.path, e]));
         let bytes = 0;
@@ -1510,6 +1579,11 @@
             }).observe(el.pathRegion);
         }
     }
+    if (el.tableWrap && typeof ResizeObserver === "function") {
+        new ResizeObserver(() => {
+            scheduleScrollIndicatorUpdate();
+        }).observe(el.tableWrap);
+    }
     if (el.pathEditForm && el.pathEditInput) {
         el.pathEditForm.addEventListener("submit", (ev) => {
             ev.preventDefault();
@@ -1702,12 +1776,16 @@
             closeAllDropdowns();
         }
     });
-    el.tableWrap.addEventListener("scroll", () => closeAllDropdowns());
+    el.tableWrap.addEventListener("scroll", () => {
+        closeAllDropdowns();
+        scheduleScrollIndicatorUpdate();
+    }, { passive: true });
     window.addEventListener("resize", () => {
         closeAllDropdowns();
         if (!state.pathEditing && state.breadcrumbs.length) {
             fitBreadcrumbs();
         }
+        scheduleScrollIndicatorUpdate();
     });
     window.addEventListener("popstate", () => {
         loadDirectory(decodePath(window.location.pathname), { pushHistory: false });
