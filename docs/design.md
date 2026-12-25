@@ -1,7 +1,7 @@
 # Tiny File Browser — Design Document
 
-> **Version:** `v2.1.1`  
-> **Scope:** Architecture, protocols, security model, build pipeline, and branching workflow for `Tiny-File-Browser` v2.1.1.
+> **Version:** `v2.1.2`  
+> **Scope:** Architecture, protocols, security model, UI/UX requirements, build pipeline, and branching workflow for `Tiny-File-Browser` v2.1.2.
 
 ---
 
@@ -27,7 +27,7 @@
 ```mermaid
 flowchart LR
     Browser["Browser (Client)"] <-->|"Plain HTTP/1.1 + WS inside tunnel"| VPN["WireGuard VPN / SSH Tunnel"]
-    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.1.1"]
+    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.1.2"]
     Server <-->|"Confined to --root"| FS["Remote Filesystem"]
 ```
 
@@ -50,7 +50,7 @@ flowchart LR
 
 ```text
 Tiny-File-Browser/
-├── VERSION                      # Single source of truth for SemVer (2.1.1)
+├── VERSION                      # Single source of truth for SemVer (2.1.2)
 ├── CHANGELOG.md                 # Keep a Changelog history
 ├── package.json                 # Private build manifest pinning esbuild@0.28.2 (devDependency only)
 ├── package-lock.json            # Deterministic npm lockfile for build-time esbuild
@@ -70,14 +70,14 @@ Tiny-File-Browser/
 │   ├── server.py                # Dual-stack IPv4/IPv6 server, NIC resolution, idle watchdog
 │   ├── cli.py                   # CLI parser, auto-port fallback, startup banner
 │   └── static/
-│       ├── index.html           # Unminified SPA HTML shell (unified address bar, inline SVGs, #crumb-menu, modals)
-│       ├── app.css              # Unminified light/dark stylesheet (address bar, tight mobile fallback, [hidden] guard)
-│       └── app.js               # Unminified Vanilla JS SPA (2-RTT boot, overflow breadcrumbs, Ctrl+L path editor)
+│       ├── index.html           # Unminified SPA HTML shell (zero-FOUC theme init, #theme-btn, address bar, #table-shell)
+│       ├── app.css              # Unminified light/dark CSS (data-theme, 680px/480px layout, scroll shadows & thin scrollbar)
+│       └── app.js               # Unminified Vanilla JS SPA (2-RTT boot, breadcrumbs, scroll range, theme persistence)
 ├── scripts/
 │   └── build.py                 # AST bundler + esbuild compiler + pre-gzip emitter (--check, --stats)
-├── tests/                       # Modular unittest suites running against bundle, dev & compiler
+├── tests/                       # Modular unit, subprocess integration & Playwright E2E suites (incl. test_e2e_browser.py)
 ├── test_file_browser.py         # Unittest discovery entrypoint
-└── file_browser.py              # Auto-generated standalone single-file distribution (~129 KB, ~42 KB gzip)
+└── file_browser.py              # Auto-generated standalone single-file distribution (~131.0 KB, ~43.4 KB gzip)
 ```
 
 ### Bundling Pipeline (`scripts/build.py`)
@@ -116,7 +116,7 @@ flowchart TD
 
 ### 5.1 Transport & Caching Optimizations
 - **`TCP_NODELAY`:** `FileBrowserHandler.disable_nagle_algorithm = True` avoids Nagle / Delayed ACK pauses on HTTP/1.1 keep-alive connections.
-- **SPA shell negotiation:** `send_shell_response()` serves pre-gzipped bytes (`~17.9 KB`) when `Accept-Encoding` allows `gzip` (RFC 9110 `q=0` respected), sets representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and replies `304 Not Modified` (`0 B`) on matching `If-None-Match` (`exact`, weak `W/`, comma list, or `*`).
+- **SPA shell negotiation:** `send_shell_response()` serves pre-gzipped bytes (`~19.4 KB`) when `Accept-Encoding` allows `gzip` (RFC 9110 `q=0` respected), sets representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and replies `304 Not Modified` (`0 B`) on matching `If-None-Match` (`exact`, weak `W/`, comma list, or `*`).
 - **Dynamic JSON gzip:** `send_json()` gzips JSON payloads `>= 1,024 B` (`compresslevel=6, mtime=0`) when accepted and strictly smaller, setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`.
 - **2-RTT boot sequence:** SPA bootstrap calls `GET /_tfb/api/list?path=...&include_info=1` once (reusing a single `disk_usage_info()` call) instead of serializing `/_tfb/api/info` before `/_tfb/api/list`.
 
@@ -149,12 +149,44 @@ flowchart TD
 
 ---
 
-## 6. Versioning & Branching Policy
+## 6. Frontend UI & Responsive Design
+
+Each UI requirement is tagged with the version in which it was introduced or revised.
+
+### 6.1 Unified Address Bar & Breadcrumbs (`v2.1.1`)
+- Single `32px`-tall unified address bar aligned with the `ZIP` button, replacing standalone Unicode glyphs with crisp `display: block` inline SVGs (`↑`, `↻`, Copy Path, home root icon, and `›` separators).
+- Displays `root_name` as the root breadcrumb with distinct parent (hover pill) vs. current folder (bold text, `aria-current="page"`) styling and descender-safe line height (`1.45` / `22px`, including inside `#crumb-menu`).
+- `ResizeObserver`-driven single-line overflow folding collapses intermediate ancestor folders into a `···` floating dropdown (`#crumb-menu`, clamped to `max-width: calc(100vw - 16px)` with inner item truncation for `360px` mobile viewports) plus `.path.is-tight` fallback.
+- Clicking empty space in the address bar or pressing `Ctrl+L` (`Cmd+L`) opens inline path editing with normalization and Enter-to-jump navigation.
+
+### 6.2 Monotonic Responsive Toolbar & Fixed Table Columns (`v2.1.2`)
+- **Two-stage narrow breakpoints (`src/tfb/static/app.css`):**
+  - At `<= 680px`, `.toolbar` locks to `flex-direction: column; align-items: stretch;`, eliminating the `680px–677px` **2-row → 1-row → 2-row** height bounce previously triggered across OS fonts and conflict-policy labels (`Rename` / `Overwrite` / `Skip`). `.col-modified` hides and `.col-name { width: auto !important; }` absorbs the freed column width so `.col-check` (`38px`) and `.col-actions` (`112px`) never inflate under `table-layout: fixed; width: 100%`.
+  - At `<= 480px`, `.dropdown-prefix` (`On conflict:`) hides and `#filter-input` narrows (`220px` → `140px`) right before individual toolbar rows would wrap on narrow mobile viewports (`360px`).
+- Read-only mode hides `#write-controls`, keeping the remaining toolbar row cleanly single-line across all tested widths (`920px` → `360px`).
+
+### 6.3 Table Scroll-Overflow Cues & Visible Range (`v2.1.2`)
+- **Zero-overlay edge shadows (`src/tfb/static/index.html`, `app.css`):** An outer `.table-shell` (`#table-shell`) frames `.table-wrap` and renders `pointer-events: none` top/bottom edge fade shadows (`.table-shell::before` / `::after`, toggled via `.can-scroll-up` / `.can-scroll-down`). CSS custom properties `--thead-h`, `--vscroll-w`, and `--hscroll-h` keep the top shadow flush beneath the sticky `<thead>` and ensure both shadows stop cleanly before vertical/horizontal scrollbars with zero floating pills obstructing file rows.
+- **Cross-browser thin scrollbar (`app.css`):** Always-visible `10px` rounded scrollbar styled for both light and dark themes (`::-webkit-scrollbar` with `@supports not selector(::-webkit-scrollbar)` Firefox `scrollbar-width: thin` fallback) so vertical/horizontal overflow stays discoverable on systems that otherwise hide overlay scrollbars.
+- **Conditional footer range (`app.js`):** A `requestAnimationFrame`-throttled `O(log N)` binary-search tracker (`updateTableScrollIndicators()`, triggered on passive `scroll`, `ResizeObserver`, `renderTable()`, `loadDirectory()`, `updateBulkBar()`, and `window.resize`) updates `#footer-stats` to `Showing X–Y of N items (...)` only when vertically overflowing, keeping the plain `N items (...)` summary unchanged when all entries fit on screen.
+
+### 6.4 Light / Dark Theme Toggle (`v2.1.2`)
+- Manual `#theme-btn` (inline Sun/Moon SVG icons) in `.header-actions` toggles `:root` (`color-scheme: light`) and `:root[data-theme="dark"]` (`color-scheme: dark`) so both custom properties and native form controls update together.
+- Defaults to OS `prefers-color-scheme`, persists explicit user selection in `localStorage` (`tfb_theme_v2`), initializes pre-paint via an inline `<head>` script for zero FOUC, and follows live OS `matchMedia` changes when no explicit override is saved.
+
+### 6.5 Preview Modal Header Layout (`v2.1.2`)
+- **Consistent close-button placement (`src/tfb/static/index.html`, `app.css`):** `#preview-close-btn` (`×`) sits directly under `.modal-header` (matching `#prompt-dialog` and `#help-dialog`) rather than inside `.modal-actions`.
+- **Single-row desktop header (`> 680px`):** `.modal-title-group` (`flex: 1 1 0; min-width: 0`) stacks `#preview-title` above `#preview-meta` with single-line ellipsis truncation, descender-safe `line-height: 1.35` (`1.25` for meta), and hover `title` tooltips (`src/tfb/static/app.js`), while `.modal-actions` and `×` stay `flex: 0 0 auto; flex-wrap: nowrap;` on a single horizontal row regardless of filename length.
+- **Mobile header (`<= 680px`):** Uses CSS flex `order` to keep `#preview-title`/`#preview-meta` and `×` pinned on Row 1 top-right while `.modal-actions` wraps cleanly onto Row 2 with zero horizontal overflow.
+
+---
+
+## 7. Versioning & Branching Policy
 
 - Follows [Semantic Versioning](https://semver.org/):
   - `VERSION` file is the single source of truth.
   - `scripts/build.py` enforces parity between `VERSION`, `src/tfb/config.py:__version__`, and bundled `file_browser.py:__version__`.
-  - Releases are documented in `CHANGELOG.md` and tagged with annotated SemVer tags on `main` (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, ...).
+  - Releases are documented in `CHANGELOG.md` and tagged with annotated SemVer tags on `main` (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, ...).
 - Uses a **unified permanent `dev` branch** workflow (no per-version branch proliferation):
   - All development and verification occurs on `dev`.
   - Once verified, `dev` is merged into `main` via Pull Request.

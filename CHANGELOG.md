@@ -5,6 +5,28 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.2] - 2026-12-24
+
+### Added
+- **Table scroll-overflow cues & visible range (`src/tfb/static/index.html`, `app.css`, `app.js`):**
+  - Wrapped `#table-wrap` in `.table-shell` (`#table-shell`) to anchor `pointer-events: none` top/bottom edge fade shadows (`.table-shell::before` / `::after`, toggled via `.can-scroll-up` / `.can-scroll-down`) flush beneath the sticky `<thead>` and clear of vertical/horizontal scrollbars (`--thead-h`, `--vscroll-w`, `--hscroll-h`) with zero overlay obstruction over file rows.
+  - Added a `10px` rounded, light/dark-themed thin scrollbar (`::-webkit-scrollbar` with `@supports not selector(::-webkit-scrollbar)` Firefox `scrollbar-width: thin` fallback) so overflow remains clearly discoverable.
+  - Added a `requestAnimationFrame`-throttled `O(log N)` binary-search visible-row tracker (`updateTableScrollIndicators()`) displaying `Showing X–Y of N items (...)` in `#footer-stats` only when vertically overflowing (preserving the clean `N items (...)` summary when all entries fit).
+- **Manual Light / Dark theme toggle (`src/tfb/static/index.html`, `app.css`, `app.js`):**
+  - Added `#theme-btn` with inline Sun/Moon SVG icons in `.header-actions`, switching `:root` (`color-scheme: light`) and `:root[data-theme="dark"]` (`color-scheme: dark`) across custom properties and native controls.
+  - Added a lightweight inline `<head>` pre-paint script to eliminate FOUC, persisted explicit selection in `localStorage` (`tfb_theme_v2`), defaulted to OS `prefers-color-scheme`, and listened for live OS `matchMedia` changes when no override is stored.
+
+### Fixed
+- **Responsive toolbar bounce at `680px–677px` (`src/tfb/static/app.css`):** Locked `.toolbar` to `flex-direction: column; align-items: stretch;` at `<= 680px` and deferred hiding `.dropdown-prefix` and shrinking `#filter-input` (`220px` → `140px`) to `<= 480px`, eliminating the 2-row → 1-row → 2-row jump across OS fonts and conflict-policy labels.
+- **Fixed table column inflation at `<= 680px` (`src/tfb/static/app.css`):** Added `.col-name { width: auto !important; }` alongside hiding `.col-modified` so freed width flows into `Name` while `.col-check` (`38px`) and `.col-actions` (`112px`) remain fixed.
+- **Preview modal header wrapping on long filenames (`src/tfb/static/index.html`, `app.css`, `app.js`):** Moved `#preview-close-btn` (`×`) out of `.modal-actions` directly under `.modal-header` (matching `#prompt-dialog` and `#help-dialog`), stacked `#preview-title` above `#preview-meta` inside a `flex: 1 1 0; min-width: 0` container with single-line ellipsis truncation, hover `title` tooltips, and descender-safe `line-height: 1.35`, kept actions and `×` strictly single-row on desktop (`> 680px`), and pinned `×` top-right on Row 1 at `<= 680px` mobile while actions wrap onto Row 2.
+
+### Changed / Documentation
+- Refreshed all `1280×800` screenshots in `docs/screenshots/` (`main-view.png`, `bulk-and-actions.png`, `shortcuts-modal.png`) and added `dark-mode.png` showcasing `v2.1.2`, `#theme-btn` (Sun/Moon icons), table scroll-overflow shadows, thin scrollbar, and `Showing X–Y of N` footer range.
+- Added `tests/test_e2e_browser.py` covering real-browser Playwright E2E flows and subprocess integration tests (stdin CLI, dev-mode parity, 2-RTT gzip boot, theme toggle & OS override, `680px`/`480px`/`360px` responsive monotonicity, scroll cues & bidirectional scrollbars, breadcrumb folding & `Ctrl+L` jump, preview modal long-filename header alignment, CRUD/upload/preview/edit/bulk ZIP/filters/sorting/shortcuts, two-tab WebSocket live sync, `--read-only`, and `--token` auth).
+- Synchronized `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py`, `tests/__init__.py`, `tests/test_fs_multipart.py`, `docs/design.md`, `README.md`, and `CHANGELOG.md` to `v2.1.2` with exact bundle metrics (`file_browser.py`: `131.0 KB` / `134,114 B` disk, `43.4 KB` / `44,449 B` `gzip -9` wire; cold shell: `19.4 KB` / `19,831 B` gzipped).
+- Adjusted the `bundle_gz` regression guard in `tests/test_frontend_build_and_http.py` from `43 KB` to `45 KB` while keeping `file_browser.py` disk (`< 135 KB`) and shell gzip (`< 20 KB`) guards intact.
+
 ## [2.1.1] - 2026-12-24
 
 ### Added

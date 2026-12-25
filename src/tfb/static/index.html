@@ -8,6 +8,7 @@
     <style>
 /*__APP_CSS__*/
     </style>
+    <script>(function(){try{var t=localStorage.getItem("tfb_theme_v2");document.documentElement.dataset.theme=t==="dark"||t==="light"?t:(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light")}catch(_){}})()</script>
 </head>
 <body>
     <div id="drop-zone" class="drop-zone" aria-hidden="true">
@@ -26,6 +27,10 @@
             <div class="header-actions">
                 <button class="icon-button" id="refresh-btn" type="button" title="Refresh (r)" aria-label="Refresh">
                     <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 2.5v2.75h-2.75"/></svg>
+                </button>
+                <button class="icon-button" id="theme-btn" type="button" title="Toggle theme" aria-label="Toggle theme">
+                    <svg class="ui-icon icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35L3.6 12.4"/></svg>
+                    <svg class="ui-icon icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.25 9.8A5.5 5.5 0 0 1 6.2 2.75a5.5 5.5 0 1 0 7.05 7.05Z"/></svg>
                 </button>
                 <button class="icon-button" id="help-btn" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
                 <div id="sync-status" class="sync-status offline" title="Sync offline">
@@ -178,8 +183,8 @@
                 <button class="button compact-btn primary" id="preview-save-btn" type="button" hidden>Save</button>
                 <button class="button compact-btn" id="preview-sha-btn" type="button">SHA-256</button>
                 <a class="button compact-btn primary" id="preview-download-link" href="#">Download</a>
-                <button class="icon-button" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
             </div>
+            <button class="icon-button modal-close-btn" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
         </div>
         <div id="preview-notice" class="preview-notice" hidden></div>
         <div id="preview-body" class="preview-body"></div>

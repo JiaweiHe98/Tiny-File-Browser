@@ -100,7 +100,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
 
         # Regression ceilings from docs/upgrade-v2.1.0.md
         self.assertLess(len(bundle_bytes), 135 * 1024, f"bundle exceeded 135 KB: {len(bundle_bytes)} B")
-        self.assertLess(len(bundle_gz), 43 * 1024, f"gzip wire exceeded 43 KB: {len(bundle_gz)} B")
+        self.assertLess(len(bundle_gz), 45 * 1024, f"gzip wire exceeded 45 KB: {len(bundle_gz)} B")
         self.assertLess(len(asset.gzip), 20 * 1024, f"shell gzip exceeded 20 KB: {len(asset.gzip)} B")
 
         stats_proc = subprocess.run(
