@@ -10,7 +10,7 @@
 **Tiny File Browser** is a zero-dependency Python 3 web file manager engineered as a fast, ergonomic **SFTP replacement** for remote hosts accessed over trusted VPN tunnels (e.g., WireGuard, Tailscale) or SSH port forwarding.
 
 ### Design Principles
-1. **Zero third-party dependencies:** 100% Python standard library on both runtime and build tooling.
+1. **Zero runtime dependencies:** 100% Python standard library at runtime (both bundled `file_browser.py` and dev execution require zero third-party packages on the host; build-time tooling is not restricted to stdlib-only).
 2. **Single-file remote launch:** Preserves `curl -fsSL <url> | python3 - ...` execution with zero remote installation.
 3. **Plain HTTP over VPN:** Transport encryption is delegated to WireGuard/VPN or SSH; the server focuses on HTTP/1.1 transfer speed, resumability, and browser-side safety.
 4. **Maintainable source, portable artifact:** Developed as clean modules under `src/tfb/` (with real `.html`, `.css`, `.js` files) and bundled deterministically into `./file_browser.py` via `scripts/build.py`.
