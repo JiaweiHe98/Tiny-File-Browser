@@ -1,6 +1,6 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.0.0`)** is a zero-dependency, single-file Python 3 web file manager built exclusively on the Python standard library. It is designed to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.1.0`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. It is designed to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 ## Screenshots
 
@@ -23,7 +23,8 @@ Built-in shortcuts (`?`), clipboard paste upload (`Ctrl+V`), and an in-browser q
 
 ## Highlights
 
-- **Zero dependencies & instant one-liner launch:** Stream `file_browser.py` directly into `python3 -`—nothing to install on the remote host.
+- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~126 KB` on disk, `~40 KB` with `curl --compressed`) directly into `python3 -`—nothing to install on the remote host.
+- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~15.9 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs instead of 3), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY` (`disable_nagle_algorithm = True`).
 - **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
 - **Fast resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, `If-Range`, and POSIX zero-copy `os.sendfile()` support (`curl -C -`, `wget -c`, `aria2c`, browser resume).
 - **Zero-temp-disk streaming archives:** Stream any folder or multi-selection as `.zip` (`ZIP_STORED` default for wire-speed VPN transfer, or `ZIP_DEFLATED`) or `.tar`/`.tar.gz` over HTTP chunked encoding without writing temporary archives to remote disk.
@@ -39,13 +40,13 @@ Built-in shortcuts (`?`), clipboard paste upload (`Ctrl+V`), and an in-browser q
 ### Over WireGuard / Tailscale VPN (Bind Directly to VPN Interface)
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0
 ```
 
 Read-only with a one-click auto-generated access token and 30-minute idle auto-exit:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0 --read-only --token auto --idle-timeout 30
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0 --read-only --token auto --idle-timeout 30
 ```
 
 ### Over an SSH Tunnel (Localhost Only)
@@ -53,7 +54,7 @@ curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/
 On the remote host:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
 ```
 
 On your local computer:
@@ -93,11 +94,14 @@ python3 file_browser.py [options]
 
 ## Development, Building & Testing
 
-Development code lives in clean modules under `src/tfb/` (with real `.html`, `.css`, and `.js` assets), and a zero-dependency stdlib AST bundler (`scripts/build.py`) emits the standalone single-file `./file_browser.py`:
+Development code lives in clean modules under `src/tfb/` (with real, unminified `.html`, `.css`, and `.js` assets). Running from source (`python3 -m tfb`) and running the bundled `file_browser.py` both require **zero third-party runtime dependencies**. Rebuilding `./file_browser.py` uses pinned build-time `esbuild` (`devDependencies` in `package.json`) together with `scripts/build.py`:
 
 ```bash
-# Run directly from modular source during development
+# Run directly from modular source during development (100% stdlib, unminified assets)
 PYTHONPATH=src python3 -m tfb --root . --bind 127.0.0.1 --port 8000
+
+# One-time install of pinned build-time esbuild (only needed to rebuild file_browser.py)
+npm ci
 
 # Rebuild standalone single-file file_browser.py
 python3 scripts/build.py
@@ -105,7 +109,10 @@ python3 scripts/build.py
 # Verify file_browser.py matches src/tfb/ and VERSION
 python3 scripts/build.py --check
 
-# Run full test suite (44 tests covering the bundled file_browser.py + stdin execution)
+# Print per-module and frontend compression breakdown
+python3 scripts/build.py --stats
+
+# Run full test suite (covering bundled file_browser.py, dev parity, HTTP gzip/ETag, and stdin execution)
 python3 -m unittest test_file_browser.py
 ```
 
@@ -113,6 +120,7 @@ python3 -m unittest test_file_browser.py
 
 ## Documentation
 
-- [Design Document](docs/design.md) — architecture, protocols, security model, and bundler pipeline
+- [Design Document](docs/design.md) — architecture, protocols, security model, bundler pipeline, and branching workflow
+- [v2.1.0 Upgrade Plan & Design Note](docs/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan](docs/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`)

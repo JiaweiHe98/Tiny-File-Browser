@@ -1,0 +1,295 @@
+"""Tests for frontend compilation, build determinism/sizes, shell gzip/ETag/304, JSON gzip, include_info, TCP_NODELAY, and dev asset cache."""
+
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from .helpers import BUNDLE, REPO_ROOT, ServerCase
+
+
+def _load_build_module():
+    spec = importlib.util.spec_from_file_location("tfb_build_script", REPO_ROOT / "scripts" / "build.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BUILD = _load_build_module()
+
+
+class FrontendCompilerAndBuildTests(unittest.TestCase):
+    def test_minify_html_preserves_raw_blocks_svg_and_data_uris(self) -> None:
+        sample = (
+            "<!doctype html>\n"
+            "<!-- drop this comment -->\n"
+            "<html lang='en'>\n"
+            "  <head>\n"
+            "    <link rel='icon' href='data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0h10\"/></svg>'>\n"
+            "    <style>\n/*__APP_CSS__*/\n    </style>\n"
+            "  </head>\n"
+            "  <body>\n"
+            "    <p>Hello <strong>world</strong></p>\n"
+            "    <pre>  keep\n    indentation  </pre>\n"
+            "    <textarea>line 1\n  line 2</textarea>\n"
+            "    <svg viewBox='0 0 12 12'><path d='M1 2L3 4'/></svg>\n"
+            "    <a href='data:text/plain,a  b'>link</a>\n"
+            "    <script>\n/*__APP_JS__*/\n    </script>\n"
+            "  </body>\n"
+            "</html>\n"
+        )
+        out = BUILD.minify_html(sample)
+        self.assertNotIn("drop this comment", out)
+        self.assertIn("<style>/*__APP_CSS__*/</style>", out)
+        self.assertIn("<script>/*__APP_JS__*/</script>", out)
+        self.assertIn("<pre>  keep\n    indentation  </pre>", out)
+        self.assertIn("<textarea>line 1\n  line 2</textarea>", out)
+        self.assertIn("data:text/plain,a  b", out)
+        self.assertIn("<svg viewBox='0 0 12 12'><path d='M1 2L3 4'/></svg>", out)
+        self.assertIn("<p>Hello <strong>world</strong></p>", out)
+        self.assertNotIn("\n  <head>", out)
+
+    def test_esbuild_compiles_assets_and_passes_node_syntax_check(self) -> None:
+        js_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.js").read_text(encoding="utf-8")
+        css_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.css").read_text(encoding="utf-8")
+
+        js_min = BUILD.compile_with_esbuild(js_raw, "js")
+        css_min = BUILD.compile_with_esbuild(css_raw, "css")
+
+        self.assertLess(len(js_min), len(js_raw) * 0.65)
+        self.assertLess(len(css_min), len(css_raw) * 0.85)
+        self.assertIn("[hidden]{display:none!important}", css_min)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            chk = subprocess.run([node_bin, "--check"], input=js_min.encode("utf-8"), capture_output=True, check=False)
+            self.assertEqual(chk.returncode, 0, chk.stderr.decode("utf-8", "replace"))
+
+    def test_resolve_esbuild_error_messages_mention_npm_ci(self) -> None:
+        with mock.patch.object(Path, "is_file", return_value=False), mock.patch.object(shutil, "which", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                BUILD.resolve_esbuild_binary()
+            self.assertIn("npm ci", str(ctx.exception))
+
+        fake_proc = subprocess.CompletedProcess(args=["esbuild", "--version"], returncode=0, stdout="0.0.1\n", stderr="")
+        with mock.patch.object(subprocess, "run", return_value=fake_proc):
+            with self.assertRaises(RuntimeError) as ctx2:
+                BUILD.resolve_esbuild_binary()
+            self.assertIn("npm ci", str(ctx2.exception))
+            self.assertIn("0.0.1", str(ctx2.exception))
+
+    def test_build_determinism_stats_and_size_ceilings(self) -> None:
+        first = BUILD.build_bundle()
+        second = BUILD.build_bundle()
+        self.assertEqual(first, second)
+
+        bundle_bytes = (REPO_ROOT / "file_browser.py").read_bytes()
+        bundle_gz = gzip.compress(bundle_bytes, compresslevel=9, mtime=0)
+        asset = BUNDLE.get_shell_asset(BUNDLE.APP_NAME, BUNDLE.__version__)
+
+        # Regression ceilings from docs/upgrade-v2.1.0.md
+        self.assertLess(len(bundle_bytes), 135 * 1024, f"bundle exceeded 135 KB: {len(bundle_bytes)} B")
+        self.assertLess(len(bundle_gz), 43 * 1024, f"gzip wire exceeded 43 KB: {len(bundle_gz)} B")
+        self.assertLess(len(asset.gzip), 17 * 1024, f"shell gzip exceeded 17 KB: {len(asset.gzip)} B")
+
+        stats_proc = subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "scripts" / "build.py"), "--stats"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(stats_proc.returncode, 0, stats_proc.stderr)
+        self.assertIn("Python modules", stats_proc.stdout)
+        self.assertIn("Frontend assets", stats_proc.stdout)
+        self.assertIn("gzip -9 wire", stats_proc.stdout)
+
+    def test_dev_assets_cache_and_live_reload(self) -> None:
+        from tfb import assets as dev_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for name in ("index.html", "app.css", "app.js"):
+                shutil.copy2(REPO_ROOT / "src" / "tfb" / "static" / name, tmp_dir / name)
+
+            saved_cache = dict(dev_assets._DEV_CACHE)
+            dev_assets._DEV_CACHE.clear()
+            try:
+                with mock.patch.object(dev_assets, "_STATIC_DIR", tmp_dir):
+                    a1 = dev_assets.get_shell_asset("Tiny File Browser", "2.1.0")
+                    a2 = dev_assets.get_shell_asset("Tiny File Browser", "2.1.0")
+                    self.assertIs(a1, a2)
+
+                    app_js = tmp_dir / "app.js"
+                    original_js = app_js.read_text(encoding="utf-8")
+                    # Ensure distinct mtime_ns and size for cache invalidation.
+                    time.sleep(0.01)
+                    app_js.write_text(original_js + "\n/* live-reload-marker */\n", encoding="utf-8")
+
+                    a3 = dev_assets.get_shell_asset("Tiny File Browser", "2.1.0")
+                    self.assertIsNot(a1, a3)
+                    self.assertNotEqual(a1.etag_plain, a3.etag_plain)
+                    self.assertNotEqual(a1.etag_gzip, a3.etag_gzip)
+                    self.assertIn(b"live-reload-marker", a3.plain)
+                    self.assertIn(b"live-reload-marker", gzip.decompress(a3.gzip))
+            finally:
+                dev_assets._DEV_CACHE.clear()
+                dev_assets._DEV_CACHE.update(saved_cache)
+
+
+class HttpNegotiationCachingAndBootTests(ServerCase):
+    def test_shell_gzip_identity_q0_head_and_etag_304(self) -> None:
+        # Gzip negotiation
+        s_gz, h_gz, b_gz = self.request("GET", "/", headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual(s_gz, 200)
+        self.assertEqual(h_gz.get("content-encoding"), "gzip")
+        self.assertEqual(h_gz.get("vary"), "Accept-Encoding")
+        self.assertEqual(h_gz.get("cache-control"), "no-cache, private")
+        self.assertEqual(int(h_gz["content-length"]), len(b_gz))
+        etag_gz = h_gz["etag"]
+        self.assertTrue(etag_gz.endswith('-gz"'))
+        self.assertEqual(
+            gzip.decompress(b_gz).decode("utf-8"),
+            BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__),
+        )
+
+        # Plain fallback: no header, identity, gzip;q=0, explicit gzip;q=0 overriding *
+        for ae in (None, "identity", "gzip;q=0", "gzip;q=0.0, *;q=0.8"):
+            hdrs = {} if ae is None else {"Accept-Encoding": ae}
+            s_p, h_p, b_p = self.request("GET", "/", headers=hdrs)
+            self.assertEqual(s_p, 200, f"failed for AE={ae!r}")
+            self.assertNotIn("content-encoding", h_p, f"unexpected gzip for AE={ae!r}")
+            etag_plain = h_p["etag"]
+            self.assertFalse(etag_plain.endswith('-gz"'))
+            self.assertEqual(b_p.decode("utf-8"), BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__))
+
+        # HEAD Content-Length parity
+        s_h_gz, h_h_gz, b_h_gz = self.request("HEAD", "/", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(s_h_gz, 200)
+        self.assertEqual(b_h_gz, b"")
+        self.assertEqual(int(h_h_gz["content-length"]), len(b_gz))
+
+        s_h_p, h_h_p, b_h_p = self.request("HEAD", "/", headers={"Accept-Encoding": "identity"})
+        self.assertEqual(s_h_p, 200)
+        self.assertEqual(b_h_p, b"")
+        self.assertEqual(int(h_h_p["content-length"]), len(b_p))
+
+        # If-None-Match -> 304 (exact, weak W/, comma list, *)
+        for inm in (etag_gz, f"W/{etag_gz}", f'"stale", W/{etag_gz}', "*"):
+            s_304, h_304, b_304 = self.request(
+                "GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": inm}
+            )
+            self.assertEqual(s_304, 304, f"expected 304 for INM={inm!r}")
+            self.assertEqual(b_304, b"")
+            self.assertEqual(h_304.get("content-length"), "0")
+
+        # Cross-encoding ETag mismatch must return 200, not 304
+        s_mismatch, h_mismatch, _b_mismatch = self.request(
+            "GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": etag_plain}
+        )
+        self.assertEqual(s_mismatch, 200)
+        self.assertEqual(h_mismatch.get("content-encoding"), "gzip")
+
+    def test_dynamic_json_gzip_threshold_and_include_info(self) -> None:
+        # Small JSON (< 1,024 B) stays uncompressed
+        s_info, h_info, b_info = self.request("GET", "/_tfb/api/info", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(s_info, 200)
+        self.assertNotIn("content-encoding", h_info)
+        info_payload = json.loads(b_info.decode("utf-8"))
+
+        # Populate enough files so api/list JSON exceeds 1,024 B
+        for idx in range(60):
+            (self.root / f"sample_file_{idx:03d}.txt").write_text("data", encoding="utf-8")
+
+        s_plain, h_plain, b_plain = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip;q=0"})
+        self.assertEqual(s_plain, 200)
+        self.assertNotIn("content-encoding", h_plain)
+        self.assertGreaterEqual(len(b_plain), 1024)
+        plain_obj = json.loads(b_plain.decode("utf-8"))
+        self.assertNotIn("info", plain_obj)
+
+        s_gz, h_gz, b_gz = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(s_gz, 200)
+        self.assertEqual(h_gz.get("content-encoding"), "gzip")
+        self.assertEqual(h_gz.get("vary"), "Accept-Encoding")
+        self.assertLess(len(b_gz), len(b_plain))
+        self.assertEqual(json.loads(gzip.decompress(b_gz).decode("utf-8")), plain_obj)
+
+        # ?include_info=1 embeds info and calls disk_usage_info exactly once
+        with mock.patch.object(BUNDLE, "disk_usage_info", wraps=BUNDLE.disk_usage_info) as disk_spy:
+            s_inc, h_inc, b_inc = self.request(
+                "GET", "/_tfb/api/list?path=/&include_info=1", headers={"Accept-Encoding": "gzip"}
+            )
+            self.assertEqual(s_inc, 200)
+            self.assertEqual(disk_spy.call_count, 1)
+        inc_obj = json.loads(gzip.decompress(b_inc).decode("utf-8"))
+        self.assertIn("info", inc_obj)
+        self.assertEqual(inc_obj["info"]["version"], info_payload["version"])
+        self.assertEqual(inc_obj["info"]["hostname"], info_payload["hostname"])
+        self.assertEqual(inc_obj["info"]["read_only"], info_payload["read_only"])
+        self.assertEqual(inc_obj["info"]["follow_symlinks"], info_payload["follow_symlinks"])
+        self.assertEqual(inc_obj["info"]["max_preview_bytes"], info_payload["max_preview_bytes"])
+        self.assertEqual(inc_obj["info"]["max_edit_bytes"], info_payload["max_edit_bytes"])
+        self.assertEqual(set(inc_obj["info"]["disk"].keys()), set(info_payload["disk"].keys()))
+
+    def test_tcp_nodelay_enabled_on_handler_and_socket(self) -> None:
+        self.assertTrue(BUNDLE.FileBrowserHandler.disable_nagle_algorithm)
+        observed: list[int] = []
+        orig_setup = BUNDLE.FileBrowserHandler.setup
+
+        def spy_setup(handler_self) -> None:
+            orig_setup(handler_self)
+            observed.append(handler_self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+        with mock.patch.object(BUNDLE.FileBrowserHandler, "setup", spy_setup):
+            status, _h, _b = self.request("GET", "/_tfb/api/info")
+        self.assertEqual(status, 200)
+        self.assertTrue(observed)
+        self.assertNotEqual(observed[0], 0)
+
+
+class TokenAuthPrecedenceAndReadOnlyInfoTests(ServerCase):
+    token = "secret-v210-token"
+    read_only = True
+
+    def test_token_auth_runs_before_304_and_include_info_reflects_readonly(self) -> None:
+        # Obtain valid ETag when authorized
+        s_ok, h_ok, _b_ok = self.request(
+            "GET", "/", headers={"Accept-Encoding": "gzip", "X-TFB-Token": self.token}
+        )
+        self.assertEqual(s_ok, 200)
+        valid_etag = h_ok["etag"]
+
+        # Unauthenticated request with matching If-None-Match MUST get 401, never 304
+        s_unauth, _h_unauth, _b_unauth = self.request(
+            "GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": valid_etag}
+        )
+        self.assertEqual(s_unauth, 401)
+
+        s_wrong, _h_wrong, _b_wrong = self.request(
+            "GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": valid_etag, "X-TFB-Token": "wrong"}
+        )
+        self.assertEqual(s_wrong, 401)
+
+        # Authorized matching ETag gets 304
+        s_304, _h_304, _b_304 = self.request(
+            "GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": valid_etag, "X-TFB-Token": self.token}
+        )
+        self.assertEqual(s_304, 304)
+
+        # Coalesced info reflects read_only=True
+        s_list, _h_list, list_obj = self.json_request(
+            "GET", "/_tfb/api/list?path=/&include_info=1", headers={"X-TFB-Token": self.token}
+        )
+        self.assertEqual(s_list, 200)
+        self.assertTrue(list_obj["info"]["read_only"])

@@ -12,7 +12,7 @@ from .helpers import BUNDLE, REPO_ROOT
 class FilesystemAndMultipartTests(unittest.TestCase):
     def test_version_matches_version_file(self) -> None:
         version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "2.0.0")
+        self.assertEqual(version, "2.1.0")
         self.assertEqual(BUNDLE.__version__, version)
 
     def test_human_size_formats_common_units(self) -> None:

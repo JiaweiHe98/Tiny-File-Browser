@@ -1,19 +1,19 @@
 # Tiny File Browser — Design Document
 
-> **Version:** `v2.0.0`  
-> **Scope:** Architecture, protocols, security model, and build pipeline for `Tiny-File-Browser` v2.0.0.
+> **Version:** `v2.1.0`  
+> **Scope:** Architecture, protocols, security model, build pipeline, and branching workflow for `Tiny-File-Browser` v2.1.0.
 
 ---
 
 ## 1. Overview & Goals
 
-**Tiny File Browser** is a zero-dependency Python 3 web file manager engineered as a fast, ergonomic **SFTP replacement** for remote hosts accessed over trusted VPN tunnels (e.g., WireGuard, Tailscale) or SSH port forwarding.
+**Tiny File Browser** is a zero-runtime-dependency Python 3 web file manager engineered as a fast, ergonomic **SFTP replacement** for remote hosts accessed over trusted VPN tunnels (e.g., WireGuard, Tailscale) or SSH port forwarding.
 
 ### Design Principles
 1. **Zero runtime dependencies:** 100% Python standard library at runtime (both bundled `file_browser.py` and dev execution require zero third-party packages on the host; build-time tooling is not restricted to stdlib-only).
-2. **Single-file remote launch:** Preserves `curl -fsSL <url> | python3 - ...` execution with zero remote installation.
+2. **Single-file remote launch:** Preserves `curl --compressed -fsSL <url> | python3 - ...` execution with zero remote installation.
 3. **Plain HTTP over VPN:** Transport encryption is delegated to WireGuard/VPN or SSH; the server focuses on HTTP/1.1 transfer speed, resumability, and browser-side safety.
-4. **Maintainable source, portable artifact:** Developed as clean modules under `src/tfb/` (with real `.html`, `.css`, `.js` files) and bundled deterministically into `./file_browser.py` via `scripts/build.py`.
+4. **Maintainable source, portable artifact:** Developed as clean modules under `src/tfb/` (with real, unminified `.html`, `.css`, `.js` files) and bundled deterministically into `./file_browser.py` via `scripts/build.py` + pinned `esbuild`.
 
 ### Explicit Non-Goals
 - Native TLS/HTTPS termination or ACME certificate management.
@@ -27,7 +27,7 @@
 ```mermaid
 flowchart LR
     Browser["Browser (Client)"] <-->|"Plain HTTP/1.1 + WS inside tunnel"| VPN["WireGuard VPN / SSH Tunnel"]
-    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.0.0"]
+    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.1.0"]
     Server <-->|"Confined to --root"| FS["Remote Filesystem"]
 ```
 
@@ -38,10 +38,11 @@ flowchart LR
    - `resolve_entry_path()` resolves **only the parent directory** inside `root` while keeping the leaf un-dereferenced—so deleting or renaming a symlink acts on the symlink itself (`unlink()`/`rename()`), never the target directory.
    - `inspect_entry()` uses `lstat()` so broken symlinks remain visible/deletable and outside-root symlinks never leak external file sizes.
 3. **CSRF protection on mutating `POST` endpoints:** Validates `Sec-Fetch-Site` (`same-origin`/`none`) and `Origin` (must match `Host`), blocking cross-site browser attacks even over plain HTTP while keeping CLI `curl` usable.
-4. **Optional lightweight access token (`--token`):** Constant-time `hmac.compare_digest` check supporting `?token=...` (sets `HttpOnly; SameSite=Lax` cookie and 302-redirects to strip token from URL), `Authorization: Bearer`, and `X-TFB-Token`.
+4. **Optional lightweight access token (`--token`):** Constant-time `hmac.compare_digest` check supporting `?token=...` (sets `HttpOnly; SameSite=Lax` cookie and 302-redirects to strip token from URL), `Authorization: Bearer`, and `X-TFB-Token`. Auth checks always execute before shell `ETag`/`304` revalidation.
 5. **Read-only mode (`--read-only`):** Hard-blocks all mutating endpoints (`403`) and hides write controls in the UI.
 6. **Sandboxed inline previews (`/_tfb/raw/*`):** Sends `X-Content-Type-Options: nosniff` and strict `Content-Security-Policy` (`sandbox` for `.html`/`.htm`/`.svg`/`.xml`) so uploaded files cannot execute scripts in the app origin.
 7. **Atomic writes:** Uploads and inline text saves write to hidden `.tfb-tmp-<rand>` siblings and commit via `os.replace()`, unlinking temp files on abort or error.
+8. **Auditable plaintext backend:** Python runtime code stays unmangled and readable in `file_browser.py` (only docstrings and full-line comments are stripped at build time).
 
 ---
 
@@ -49,10 +50,13 @@ flowchart LR
 
 ```text
 Tiny-File-Browser/
-├── VERSION                      # Single source of truth for SemVer (2.0.0)
+├── VERSION                      # Single source of truth for SemVer (2.1.0)
 ├── CHANGELOG.md                 # Keep a Changelog history
+├── package.json                 # Private build manifest pinning esbuild@0.28.2 (devDependency only)
+├── package-lock.json            # Deterministic npm lockfile for build-time esbuild
 ├── docs/
 │   ├── design.md                # This document
+│   ├── upgrade-v2.1.0.md        # v2.0.0 -> v2.1.0 upgrade plan, benchmarks & acceptance criteria
 │   ├── improvement-plan.md      # v1.0.0 -> v2.0.0 audit & roadmap
 │   └── screenshots/             # Real UI screenshots referenced by README.md
 ├── src/tfb/
@@ -61,26 +65,27 @@ Tiny-File-Browser/
 │   ├── multipart.py             # Streaming multipart parser + RFC 5987 Content-Disposition
 │   ├── archive.py               # Chunked streaming ZIP & TAR/TAR.GZ (zero temp disk)
 │   ├── ws.py                    # Thread-safe RFC 6455 WebSocketHub (per-client lock, async queue, ping)
-│   ├── assets.py                # Dev-mode loader for src/tfb/static/*
-│   ├── http_handler.py          # HTTP/1.1 routing, HEAD/Range/sendfile, APIs, CSRF/token guards
+│   ├── assets.py                # Dev-mode unminified loader with (mtime_ns, size)-keyed ShellAsset cache
+│   ├── http_handler.py          # HTTP/1.1 (TCP_NODELAY), shell gzip/ETag/304, JSON gzip, Range/sendfile, APIs
 │   ├── server.py                # Dual-stack IPv4/IPv6 server, NIC resolution, idle watchdog
 │   ├── cli.py                   # CLI parser, auto-port fallback, startup banner
 │   └── static/
-│       ├── index.html           # SPA HTML shell (unified custom dropdowns, modals, no native <select>)
-│       ├── app.css              # Light/dark responsive stylesheet with unified dropdown system & [hidden] guard
-│       └── app.js               # Vanilla JS SPA (preview/editor with Wrap & Head/Tail toggles, sort/search, upload queue, WS)
+│       ├── index.html           # Unminified SPA HTML shell (unified custom dropdowns, modals)
+│       ├── app.css              # Unminified light/dark responsive stylesheet with [hidden] guard
+│       └── app.js               # Unminified Vanilla JS SPA (single-call ?include_info=1 bootstrap)
 ├── scripts/
-│   └── build.py                 # Stdlib AST bundler -> generates ./file_browser.py (--check supported)
-├── tests/                       # Modular unittest suites (44 tests, ~86% coverage) running against generated bundle
+│   └── build.py                 # AST bundler + esbuild compiler + pre-gzip emitter (--check, --stats)
+├── tests/                       # Modular unittest suites running against bundle, dev & compiler
 ├── test_file_browser.py         # Unittest discovery entrypoint
-└── file_browser.py              # Auto-generated standalone single-file distribution
+└── file_browser.py              # Auto-generated standalone single-file distribution (~126 KB, ~40 KB gzip)
 ```
 
 ### Bundling Pipeline (`scripts/build.py`)
-1. Verifies `VERSION` matches `__version__` in `src/tfb/config.py`.
-2. Parses each module in topological order using Python's `ast` module, strips relative imports and module docstrings, and hoists deduplicated stdlib imports to the top.
-3. Embeds `index.html`, `app.css`, and `app.js` as lossless string literals with placeholder replacement (no f-string brace escaping).
-4. Syntax-checks the generated bundle via `ast.parse()` before writing `./file_browser.py`.
+1. Verifies `VERSION` matches `__version__` in `src/tfb/config.py`, and verifies installed `esbuild --version` matches the exact pin in `package.json` (`0.28.2`).
+2. Parses each Python module in topological order using `ast`, strips module docstrings, relative imports, multi-statement function/class docstrings, and full-line comments (via `tokenize`, safe against `#` inside multiline strings), keeps all identifiers readable, and hoists deduplicated stdlib imports to the top.
+3. Compiles `src/tfb/static/app.js` (`--loader=js --minify --target=es2020`) and `app.css` (`--loader=css --minify`) via `esbuild` (stdin/stdout, zero temp files), minifies `index.html` via stdlib `minify_html()` (preserving `<pre>`, `<textarea>`, `<script>`, `<style>`, inline `<svg>`, and quoted attributes), and inlines all assets into the SPA shell.
+4. Pre-compresses the compiled shell with `gzip.compress(..., compresslevel=9, mtime=0)`, wraps `base85` bytes into 100-char ASCII literal lines (`_EMBEDDED_SHELL_GZIP_B85`), and emits a thread-safe `ShellAsset` cache (`get_shell_asset()` + backwards-compatible `render_shell_html()`).
+5. Syntax-checks the generated bundle via `ast.parse()` before writing `./file_browser.py`. Supports `--check` (byte-exact determinism) and `--stats` (size breakdown).
 
 ---
 
@@ -91,11 +96,11 @@ flowchart TD
     CLI["cli.py (parse_args, NIC resolve, auto-port)"] --> Server["ReusableTCPServer (IPv4/IPv6 + ServerConfig)"]
     Server --> Watchdog["Idle Timeout Watchdog (paused during transfers)"]
     Server --> Hub["WebSocketHub (async broadcast queue + ping heartbeat)"]
-    Server -->|"1 thread / conn (HTTP/1.1)"| Handler["FileBrowserHandler"]
+    Server -->|"1 thread / conn (HTTP/1.1, TCP_NODELAY)"| Handler["FileBrowserHandler"]
 
     Handler --> Guards["Auth Token + CSRF + Read-Only Guards"]
-    Guards --> Shell["GET /dir -> SPA Shell"]
-    Guards --> API["/_tfb/api/* (JSON endpoints)"]
+    Guards --> Shell["GET /dir -> ShellAsset (pre-gzipped, ETag/304, Vary)"]
+    Guards --> API["/_tfb/api/* (JSON gzip >= 1 KB, ?include_info=1)"]
     Guards --> Download["/_tfb/download/* & /_tfb/raw/* (HEAD, Range/206, sendfile)"]
     Guards --> Archive["/_tfb/archive/* & POST /_tfb/api/archive (Chunked ZIP/TAR)"]
     Guards --> Upload["POST /_tfb/api/upload (Raw stream & Multipart -> atomic os.replace)"]
@@ -109,12 +114,18 @@ flowchart TD
 
 ## 5. HTTP/1.1 & WebSocket Protocol Specification
 
-### 5.1 Internal API & Streaming Endpoints (`/_tfb/*`)
+### 5.1 Transport & Caching Optimizations
+- **`TCP_NODELAY`:** `FileBrowserHandler.disable_nagle_algorithm = True` avoids Nagle / Delayed ACK pauses on HTTP/1.1 keep-alive connections.
+- **SPA shell negotiation:** `send_shell_response()` serves pre-gzipped bytes (`~15.9 KB`) when `Accept-Encoding` allows `gzip` (RFC 9110 `q=0` respected), sets representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and replies `304 Not Modified` (`0 B`) on matching `If-None-Match` (`exact`, weak `W/`, comma list, or `*`).
+- **Dynamic JSON gzip:** `send_json()` gzips JSON payloads `>= 1,024 B` (`compresslevel=6, mtime=0`) when accepted and strictly smaller, setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`.
+- **2-RTT boot sequence:** SPA bootstrap calls `GET /_tfb/api/list?path=...&include_info=1` once (reusing a single `disk_usage_info()` call) instead of serializing `/_tfb/api/info` before `/_tfb/api/list`.
+
+### 5.2 Internal API & Streaming Endpoints (`/_tfb/*`)
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/_tfb/api/info` | Server metadata (`version`, `hostname`, `read_only`, limits, disk usage) |
-| `GET` | `/_tfb/api/list?path=/...` | Directory entries (`lstat`-safe), breadcrumbs, parent, disk usage |
+| `GET` | `/_tfb/api/list?path=/...&include_info=0\|1` | Directory entries (`lstat`-safe), breadcrumbs, parent, disk usage, optional coalesced `info` |
 | `GET` | `/_tfb/api/search?path=/...&q=...` | Bounded recursive case-insensitive filename search |
 | `GET` | `/_tfb/api/checksum?path=/...` | On-demand SHA-256 hex digest |
 | `GET` | `/_tfb/api/text?path=/...&tail=0\|1` | Safe UTF-8 head/tail preview with truncation & binary detection |
@@ -131,16 +142,20 @@ flowchart TD
 | `POST` | `/_tfb/api/archive` | Streaming archive for multi-selected `paths` |
 | `GET` | `/_tfb/ws` | Scoped live-sync WebSocket (`hello`, `changed` with `path` & `client_id`, Ping/Pong) |
 
-### 5.2 Direct & Backward-Compatible Routes
+### 5.3 Direct & Backward-Compatible Routes
 - `GET /<dir>` serves the SPA shell hydrated for that directory; `GET /<file>` downloads the file directly (`wget`/`curl` friendly).
 - Legacy v1 `GET /__ws` and `POST /<path>?action=upload|rename|delete` remain routed through the hardened v2 handlers.
 - Early-rejected `POST` responses send `Connection: close` so unread request bodies never corrupt HTTP/1.1 keep-alive sockets.
 
 ---
 
-## 6. Versioning Policy
+## 6. Versioning & Branching Policy
 
 - Follows [Semantic Versioning](https://semver.org/):
   - `VERSION` file is the single source of truth.
   - `scripts/build.py` enforces parity between `VERSION`, `src/tfb/config.py:__version__`, and bundled `file_browser.py:__version__`.
-  - Releases are tagged in Git (`v1.0.0`, `v2.0.0`, ...) and documented in `CHANGELOG.md`.
+  - Releases are documented in `CHANGELOG.md` and tagged with annotated SemVer tags on `main` (`v1.0.0`, `v2.1.0`, ...).
+- Uses a **unified permanent `dev` branch** workflow (no per-version branch proliferation):
+  - All development and verification occurs on `dev`.
+  - Once verified, `dev` is merged into `main` via Pull Request.
+  - `dev` is never deleted after merge; it is synced/fast-forwarded with `main` and reused for subsequent releases.

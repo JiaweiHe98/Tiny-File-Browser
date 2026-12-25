@@ -24,7 +24,7 @@ class WebSocketAndCsrfTests(ServerCase):
         self.assertEqual(op, 1)
         hello = json.loads(payload.decode("utf-8"))
         self.assertEqual(hello["type"], "hello")
-        self.assertEqual(hello["version"], "2.0.0")
+        self.assertEqual(hello["version"], BUNDLE.__version__)
 
         # Client Ping -> Server Pong
         self.send_masked_ws_frame(sock, b"heartbeat", opcode=9)
@@ -177,7 +177,7 @@ class NetworkCliAndBundleTests(unittest.TestCase):
                 data = json.loads(resp.read().decode("utf-8"))
                 conn.close()
                 self.assertEqual(resp.status, 200)
-                self.assertEqual(data["version"], "2.0.0")
+                self.assertEqual(data["version"], BUNDLE.__version__)
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -212,4 +212,4 @@ class NetworkCliAndBundleTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(stdin_run.returncode, 0)
-        self.assertIn(b"Tiny File Browser 2.0.0", stdin_run.stdout)
+        self.assertIn(f"Tiny File Browser {BUNDLE.__version__}".encode("utf-8"), stdin_run.stdout)
