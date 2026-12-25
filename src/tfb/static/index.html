@@ -122,36 +122,38 @@
             </div>
         </section>
 
-        <div class="table-wrap" id="table-wrap">
-            <table class="file-table" id="file-table">
-                <colgroup>
-                    <col class="col-check" style="width: 38px">
-                    <col class="col-name" style="width: 54%">
-                    <col class="col-size" style="width: 14%">
-                    <col class="col-modified" style="width: 22%">
-                    <col class="col-actions" style="width: 112px">
-                </colgroup>
-                <thead>
-                    <tr>
-                        <th class="check-cell"><input id="select-all" type="checkbox" aria-label="Select all items"></th>
-                        <th class="resizable-header sortable" data-sort="name" data-min-width="240">
-                            <button class="sort-btn" type="button"><span>Name</span><span class="sort-arrow"></span></button>
-                            <button class="column-resizer" type="button" aria-label="Resize Name and Size"></button>
-                        </th>
-                        <th class="resizable-header sortable" data-sort="size" data-min-width="96">
-                            <button class="sort-btn" type="button"><span>Size</span><span class="sort-arrow"></span></button>
-                            <button class="column-resizer" type="button" aria-label="Resize Size and Modified"></button>
-                        </th>
-                        <th class="sortable" data-sort="mtime" data-min-width="150">
-                            <button class="sort-btn" type="button"><span>Modified</span><span class="sort-arrow"></span></button>
-                        </th>
-                        <th class="actions-header" data-min-width="112"><span>Actions</span></th>
-                    </tr>
-                </thead>
-                <tbody id="file-tbody">
-                    <tr><td colspan="5" class="empty">Loading...</td></tr>
-                </tbody>
-            </table>
+        <div class="table-shell" id="table-shell">
+            <div class="table-wrap" id="table-wrap">
+                <table class="file-table" id="file-table">
+                    <colgroup>
+                        <col class="col-check" style="width: 38px">
+                        <col class="col-name" style="width: 54%">
+                        <col class="col-size" style="width: 14%">
+                        <col class="col-modified" style="width: 22%">
+                        <col class="col-actions" style="width: 112px">
+                    </colgroup>
+                    <thead>
+                        <tr>
+                            <th class="check-cell"><input id="select-all" type="checkbox" aria-label="Select all items"></th>
+                            <th class="resizable-header sortable" data-sort="name" data-min-width="240">
+                                <button class="sort-btn" type="button"><span>Name</span><span class="sort-arrow"></span></button>
+                                <button class="column-resizer" type="button" aria-label="Resize Name and Size"></button>
+                            </th>
+                            <th class="resizable-header sortable" data-sort="size" data-min-width="96">
+                                <button class="sort-btn" type="button"><span>Size</span><span class="sort-arrow"></span></button>
+                                <button class="column-resizer" type="button" aria-label="Resize Size and Modified"></button>
+                            </th>
+                            <th class="sortable" data-sort="mtime" data-min-width="150">
+                                <button class="sort-btn" type="button"><span>Modified</span><span class="sort-arrow"></span></button>
+                            </th>
+                            <th class="actions-header" data-min-width="112"><span>Actions</span></th>
+                        </tr>
+                    </thead>
+                    <tbody id="file-tbody">
+                        <tr><td colspan="5" class="empty">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
     </main>
 
