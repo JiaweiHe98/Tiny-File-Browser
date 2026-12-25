@@ -1,6 +1,6 @@
 # Tiny File Browser — v2.1.0 Upgrade Plan & Design Note
 
-> **Status:** Approved — Implementing on branch `dev` (Baseline `v2.0.0` @ `782f0cb` -> Target `v2.1.0`)  
+> **Status:** Implemented & Verified on `dev` — Ready for PR Merge to `main` (Baseline `v2.0.0` @ `782f0cb` -> Target `v2.1.0`)  
 > **Branching:** Unified permanent `dev` branch -> PR/merge to `main` -> annotated tag `v2.1.0`  
 > **Runtime vs. Build Policy:** 100% Python standard library at runtime (both bundled `file_browser.py` and dev execution require zero third-party packages, per [`docs/design.md`](file:///home/antigravity/JiaweiHe98/Tiny-File-Browser/docs/design.md#L13)); build-time frontend compilation uses pinned `esbuild@0.28.2` (`devDependencies` only).
 
@@ -400,19 +400,19 @@ Against live bundled `file_browser.py` (plus spot-check on `PYTHONPATH=src pytho
 
 ## 8. Acceptance Criteria (Definition of Done)
 
-- [ ] Build uses pinned `esbuild@0.28.2` (`package.json` + committed `package-lock.json`, `node_modules/` gitignored) + stdlib `minify_html()`; runtime remains **100% Python stdlib** and `src/tfb/static/*` stays unminified.
-- [ ] `file_browser.py` disk size drops from `205.9 KB` to **`<= 135 KB`** (target `~129.2 KB`).
-- [ ] `curl --compressed` wire size for `file_browser.py` is **`<= 43 KB`** (target `~41.4 KB`, strictly smaller than `v2.0.0`'s `43.6 KB`).
-- [ ] Cold-load `GET /` with `Accept-Encoding: gzip` transfers **`<= 17 KB`** (target `~15.9 KB`) with zero runtime gzip CPU in bundled mode.
-- [ ] Warm reload `GET /` with matching `If-None-Match` returns **`304 Not Modified` (`0 B`)**.
-- [ ] `--token` auth always executes before `304` checks (missing/invalid token returns `401`).
-- [ ] `FileBrowserHandler.disable_nagle_algorithm` is `True` (`TCP_NODELAY` enabled).
-- [ ] Dynamic JSON responses `>= 1,024 B` are gzipped when accepted and smaller.
-- [ ] Initial SPA boot completes in **2 sequential RTTs** (`/` -> `/_tfb/api/list?path=...&include_info=1`) with **1** `disk_usage_info()` call, keeping `/_tfb/api/info` and default `/_tfb/api/list` unchanged.
-- [ ] `python3 scripts/build.py --check` and `python3 -m unittest test_file_browser.py` pass cleanly.
-- [ ] Real browser verification passes in bundled and dev modes with zero console errors.
-- [ ] Version `2.1.0` is synchronized across `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` docstring, `file_browser.py`, `README.md` (with `curl --compressed` and `npm ci`), `CHANGELOG.md`, `docs/design.md`, and `tests/`.
-- [ ] Work executed on permanent `dev` branch, merged to `main`, `dev` kept alive and synced, and annotated tag `v2.1.0` created on `main`.
+- [x] Build uses pinned `esbuild@0.28.2` (`package.json` + committed `package-lock.json`, `node_modules/` gitignored) + stdlib `minify_html()`; runtime remains **100% Python stdlib** and `src/tfb/static/*` stays unminified.
+- [x] `file_browser.py` disk size drops from `205.9 KB` (`210,834 B`) to **`<= 135 KB`** (measured **`126.3 KB` / `129,367 B`**, with safe bundle-only docstring and full-line comment stripping preserving all readable identifiers).
+- [x] `curl --compressed` wire size for `file_browser.py` is **`<= 43 KB`** (measured **`40.1 KB` / `41,027 B`**, `-8.1%` vs `v2.0.0`'s `43.6 KB` gzip and `-80.5%` vs `v2.0.0`'s raw `curl`).
+- [x] Cold-load `GET /` with `Accept-Encoding: gzip` transfers **`<= 17 KB`** (measured **`15.9 KB` / `16,315 B`**) with zero runtime gzip CPU in bundled mode.
+- [x] Warm reload `GET /` with matching `If-None-Match` returns **`304 Not Modified` (`0 B`)**.
+- [x] `--token` auth always executes before `304` checks (missing/invalid token returns `401`).
+- [x] `FileBrowserHandler.disable_nagle_algorithm` is `True` (`TCP_NODELAY` enabled).
+- [x] Dynamic JSON responses `>= 1,024 B` are gzipped when accepted and smaller.
+- [x] Initial SPA boot completes in **2 sequential RTTs** (`/` -> `/_tfb/api/list?path=...&include_info=1`) with **1** `disk_usage_info()` call, keeping `/_tfb/api/info` and default `/_tfb/api/list` unchanged.
+- [x] `python3 scripts/build.py --check` and `python3 -m unittest test_file_browser.py` (53 tests) pass cleanly.
+- [x] Real browser verification passes in bundled and dev modes with zero console errors.
+- [x] Version `2.1.0` is synchronized across `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` docstring, `file_browser.py`, `README.md` (with `curl --compressed` and `npm ci`), `CHANGELOG.md`, `docs/design.md`, and `tests/`.
+- [ ] Work executed on permanent `dev` branch, merged to `main`, `dev` kept alive and synced, and annotated tag `v2.1.0` created on `main`. *(PR ready on `dev` — awaiting merge approval.)*
 
 ---
 

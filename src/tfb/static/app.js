@@ -228,30 +228,39 @@
 
     // ---- Server info & directory loading ----
 
+    function applyInfo(info) {
+        if (!info) return;
+        state.info = info;
+        if (info.hostname) {
+            el.hostBadge.textContent = info.hostname;
+            el.hostBadge.hidden = false;
+        }
+        if (info.read_only) {
+            el.readonlyBadge.hidden = false;
+            el.writeControls.hidden = true;
+            for (const node of document.querySelectorAll(".write-only")) {
+                node.hidden = true;
+            }
+        }
+    }
+
     async function loadInfo() {
         try {
             const info = await apiGet("/_tfb/api/info");
-            state.info = info;
-            if (info.hostname) {
-                el.hostBadge.textContent = info.hostname;
-                el.hostBadge.hidden = false;
-            }
-            if (info.read_only) {
-                el.readonlyBadge.hidden = false;
-                el.writeControls.hidden = true;
-                for (const node of document.querySelectorAll(".write-only")) {
-                    node.hidden = true;
-                }
-            }
+            applyInfo(info);
         } catch (err) {
             toast(err.message, "error");
         }
     }
 
-    async function loadDirectory(path, { pushHistory = false, preserveScroll = false } = {}) {
+    async function loadDirectory(path, { pushHistory = false, preserveScroll = false, includeInfo = false } = {}) {
         const scrollTop = preserveScroll ? el.tableWrap.scrollTop : 0;
         try {
-            const data = await apiGet("/_tfb/api/list?path=" + encodeURIComponent(path));
+            const qs = "/_tfb/api/list?path=" + encodeURIComponent(path) + (includeInfo ? "&include_info=1" : "");
+            const data = await apiGet(qs);
+            if (data.info) {
+                applyInfo(data.info);
+            }
             state.currentPath = data.path;
             state.parentPath = data.parent;
             state.breadcrumbs = data.breadcrumbs || [];
@@ -282,8 +291,10 @@
             } else {
                 el.tableWrap.scrollTop = 0;
             }
+            return data;
         } catch (err) {
             toast(err.message, "error");
+            return null;
         }
     }
 
@@ -1497,6 +1508,10 @@
     // Bootstrap
     initDropdowns();
     initResizableColumns();
-    loadInfo().then(() => loadDirectory(state.currentPath, { pushHistory: false }));
+    loadDirectory(state.currentPath, { pushHistory: false, includeInfo: true }).then((data) => {
+        if (!data || !data.info) {
+            loadInfo();
+        }
+    });
     connectWebSocket();
 }());

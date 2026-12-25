@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from email.utils import formatdate
+import gzip
 import hmac
 import html
 from http import HTTPStatus
@@ -18,7 +19,7 @@ import sys
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from .archive import stream_tar_archive, stream_zip_archive
-from .assets import render_shell_html
+from .assets import get_shell_asset
 from .config import APP_NAME, INTERNAL_PREFIX, ServerConfig, __version__
 from .fs import (
     breadcrumbs_for,
@@ -47,12 +48,67 @@ from .ws import WebSocketClient, read_ws_frame, ws_accept_key
 
 
 SANDBOXED_INLINE_EXTENSIONS = frozenset({".html", ".htm", ".xhtml", ".svg", ".xml"})
+JSON_GZIP_MIN_BYTES = 1024
+
+
+def _client_accepts_gzip(header: str) -> bool:
+    """Return True if Accept-Encoding allows gzip per RFC 9110 quality rules."""
+    if not header:
+        return False
+    explicit_gzip: float | None = None
+    wildcard_q: float | None = None
+    for part in header.split(","):
+        item = part.strip().lower()
+        if not item:
+            continue
+        pieces = [p.strip() for p in item.split(";")]
+        token = pieces[0]
+        q_val = 1.0
+        valid = True
+        for param in pieces[1:]:
+            if param.startswith("q="):
+                try:
+                    q_val = float(param[2:].strip())
+                except ValueError:
+                    valid = False
+                    break
+        if not valid:
+            continue
+        if token in ("gzip", "x-gzip"):
+            if explicit_gzip is None or q_val > explicit_gzip:
+                explicit_gzip = q_val
+        elif token == "*":
+            wildcard_q = q_val
+    if explicit_gzip is not None:
+        return explicit_gzip > 0.0
+    if wildcard_q is not None:
+        return wildcard_q > 0.0
+    return False
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    """Match If-None-Match (exact, weak W/, comma-separated list, or *) against etag."""
+    raw = if_none_match.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+
+    def _norm(tag: str) -> str:
+        t = tag.strip()
+        if t.startswith("W/") or t.startswith("w/"):
+            t = t[2:].strip()
+        return t
+
+    target = _norm(etag)
+    return any(_norm(candidate) == target for candidate in raw.split(",") if candidate.strip())
 
 
 class FileBrowserHandler(BaseHTTPRequestHandler):
-    """HTTP/1.1 handler for Tiny File Browser v2.0.0."""
+    """HTTP/1.1 handler for Tiny File Browser v2.1.0."""
 
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     server_version = f"TinyFileBrowser/{__version__}"
 
     @property
@@ -272,8 +328,7 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             self.send_error_page(HTTPStatus.BAD_REQUEST, "Unsupported", "This path is not a regular file or folder.", head_only=head_only)
             return
 
-        shell = render_shell_html(APP_NAME, __version__)
-        self.send_html(shell, head_only=head_only)
+        self.send_shell_response(head_only=head_only)
 
     def _route_post(self) -> None:
         parsed = urlsplit(self.path)
@@ -364,22 +419,22 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
 
     # ---- JSON API endpoints ----
 
+    def _build_info_payload(self, disk: dict[str, object] | None = None) -> dict[str, object]:
+        return {
+            "ok": True,
+            "app_name": APP_NAME,
+            "version": __version__,
+            "hostname": socket.gethostname(),
+            "root_name": self.root.name or "/",
+            "read_only": self.cfg.read_only,
+            "follow_symlinks": self.cfg.follow_symlinks,
+            "max_preview_bytes": self.cfg.max_preview_bytes,
+            "max_edit_bytes": self.cfg.max_edit_bytes,
+            "disk": disk if disk is not None else disk_usage_info(self.root),
+        }
+
     def api_info(self, head_only: bool = False) -> None:
-        self.send_json(
-            {
-                "ok": True,
-                "app_name": APP_NAME,
-                "version": __version__,
-                "hostname": socket.gethostname(),
-                "root_name": self.root.name or "/",
-                "read_only": self.cfg.read_only,
-                "follow_symlinks": self.cfg.follow_symlinks,
-                "max_preview_bytes": self.cfg.max_preview_bytes,
-                "max_edit_bytes": self.cfg.max_edit_bytes,
-                "disk": disk_usage_info(self.root),
-            },
-            head_only=head_only,
-        )
+        self.send_json(self._build_info_payload(), head_only=head_only)
 
     def api_list(self, query: dict[str, list[str]], head_only: bool = False) -> None:
         raw_path = query.get("path", ["/"])[0]
@@ -400,19 +455,21 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             return
 
         parent = target.parent if target != self.root else None
-        self.send_json(
-            {
-                "ok": True,
-                "path": display_path_for(self.root, target),
-                "href": web_path_for(self.root, target),
-                "parent": display_path_for(self.root, parent) if parent is not None else None,
-                "parent_href": web_path_for(self.root, parent) if parent is not None else None,
-                "breadcrumbs": breadcrumbs_for(self.root, target),
-                "entries": entries,
-                "disk": disk_usage_info(self.root),
-            },
-            head_only=head_only,
-        )
+        disk = disk_usage_info(self.root)
+        payload: dict[str, object] = {
+            "ok": True,
+            "path": display_path_for(self.root, target),
+            "href": web_path_for(self.root, target),
+            "parent": display_path_for(self.root, parent) if parent is not None else None,
+            "parent_href": web_path_for(self.root, parent) if parent is not None else None,
+            "breadcrumbs": breadcrumbs_for(self.root, target),
+            "entries": entries,
+            "disk": disk,
+        }
+        include_info = query.get("include_info", ["0"])[0].lower() in ("1", "true", "yes")
+        if include_info:
+            payload["info"] = self._build_info_payload(disk=disk)
+        self.send_json(payload, head_only=head_only)
 
     def api_search(self, query: dict[str, list[str]], head_only: bool = False) -> None:
         raw_path = query.get("path", ["/"])[0]
@@ -1301,15 +1358,55 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
         if int(status) >= 400 and self.command == "POST":
             self.close_connection = True
         encoded = json.dumps(data).encode("utf-8")
+        body = encoded
+        eligible = len(encoded) >= JSON_GZIP_MIN_BYTES
+        use_gzip = False
+        if eligible and _client_accepts_gzip(self.headers.get("Accept-Encoding", "")):
+            compressed = gzip.compress(encoded, compresslevel=6, mtime=0)
+            if len(compressed) < len(encoded):
+                body = compressed
+                use_gzip = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if eligible:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
         if not head_only:
-            self.wfile.write(encoded)
+            self.wfile.write(body)
+
+    def send_shell_response(self, head_only: bool = False) -> None:
+        """Serve the SPA shell with pre-gzipped bytes, distinct ETags, and 304 revalidation."""
+        asset = get_shell_asset(APP_NAME, __version__)
+        use_gzip = _client_accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        body = asset.gzip if use_gzip else asset.plain
+        etag = asset.etag_gzip if use_gzip else asset.etag_plain
+
+        if _etag_matches(self.headers.get("If-None-Match", ""), etag):
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache, private")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, private")
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
 
     def send_html(self, body: str, status: HTTPStatus = HTTPStatus.OK, head_only: bool = False) -> None:
         if int(status) >= 400 and self.command == "POST":
