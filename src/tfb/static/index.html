@@ -8,6 +8,7 @@
     <style>
 /*__APP_CSS__*/
     </style>
+    <script>(function(){try{var t=localStorage.getItem("tfb_theme_v2");document.documentElement.dataset.theme=t==="dark"||t==="light"?t:(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light")}catch(_){}})()</script>
 </head>
 <body>
     <div id="drop-zone" class="drop-zone" aria-hidden="true">
@@ -26,6 +27,10 @@
             <div class="header-actions">
                 <button class="icon-button" id="refresh-btn" type="button" title="Refresh (r)" aria-label="Refresh">
                     <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 2.5v2.75h-2.75"/></svg>
+                </button>
+                <button class="icon-button" id="theme-btn" type="button" title="Toggle theme" aria-label="Toggle theme">
+                    <svg class="ui-icon icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35L3.6 12.4"/></svg>
+                    <svg class="ui-icon icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.25 9.8A5.5 5.5 0 0 1 6.2 2.75a5.5 5.5 0 1 0 7.05 7.05Z"/></svg>
                 </button>
                 <button class="icon-button" id="help-btn" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
                 <div id="sync-status" class="sync-status offline" title="Sync offline">
@@ -122,36 +127,38 @@
             </div>
         </section>
 
-        <div class="table-wrap" id="table-wrap">
-            <table class="file-table" id="file-table">
-                <colgroup>
-                    <col class="col-check" style="width: 38px">
-                    <col class="col-name" style="width: 54%">
-                    <col class="col-size" style="width: 14%">
-                    <col class="col-modified" style="width: 22%">
-                    <col class="col-actions" style="width: 112px">
-                </colgroup>
-                <thead>
-                    <tr>
-                        <th class="check-cell"><input id="select-all" type="checkbox" aria-label="Select all items"></th>
-                        <th class="resizable-header sortable" data-sort="name" data-min-width="240">
-                            <button class="sort-btn" type="button"><span>Name</span><span class="sort-arrow"></span></button>
-                            <button class="column-resizer" type="button" aria-label="Resize Name and Size"></button>
-                        </th>
-                        <th class="resizable-header sortable" data-sort="size" data-min-width="96">
-                            <button class="sort-btn" type="button"><span>Size</span><span class="sort-arrow"></span></button>
-                            <button class="column-resizer" type="button" aria-label="Resize Size and Modified"></button>
-                        </th>
-                        <th class="sortable" data-sort="mtime" data-min-width="150">
-                            <button class="sort-btn" type="button"><span>Modified</span><span class="sort-arrow"></span></button>
-                        </th>
-                        <th class="actions-header" data-min-width="112"><span>Actions</span></th>
-                    </tr>
-                </thead>
-                <tbody id="file-tbody">
-                    <tr><td colspan="5" class="empty">Loading...</td></tr>
-                </tbody>
-            </table>
+        <div class="table-shell" id="table-shell">
+            <div class="table-wrap" id="table-wrap">
+                <table class="file-table" id="file-table">
+                    <colgroup>
+                        <col class="col-check" style="width: 38px">
+                        <col class="col-name" style="width: 54%">
+                        <col class="col-size" style="width: 14%">
+                        <col class="col-modified" style="width: 22%">
+                        <col class="col-actions" style="width: 112px">
+                    </colgroup>
+                    <thead>
+                        <tr>
+                            <th class="check-cell"><input id="select-all" type="checkbox" aria-label="Select all items"></th>
+                            <th class="resizable-header sortable" data-sort="name" data-min-width="240">
+                                <button class="sort-btn" type="button"><span>Name</span><span class="sort-arrow"></span></button>
+                                <button class="column-resizer" type="button" aria-label="Resize Name and Size"></button>
+                            </th>
+                            <th class="resizable-header sortable" data-sort="size" data-min-width="96">
+                                <button class="sort-btn" type="button"><span>Size</span><span class="sort-arrow"></span></button>
+                                <button class="column-resizer" type="button" aria-label="Resize Size and Modified"></button>
+                            </th>
+                            <th class="sortable" data-sort="mtime" data-min-width="150">
+                                <button class="sort-btn" type="button"><span>Modified</span><span class="sort-arrow"></span></button>
+                            </th>
+                            <th class="actions-header" data-min-width="112"><span>Actions</span></th>
+                        </tr>
+                    </thead>
+                    <tbody id="file-tbody">
+                        <tr><td colspan="5" class="empty">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
     </main>
 
@@ -176,8 +183,8 @@
                 <button class="button compact-btn primary" id="preview-save-btn" type="button" hidden>Save</button>
                 <button class="button compact-btn" id="preview-sha-btn" type="button">SHA-256</button>
                 <a class="button compact-btn primary" id="preview-download-link" href="#">Download</a>
-                <button class="icon-button" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
             </div>
+            <button class="icon-button modal-close-btn" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
         </div>
         <div id="preview-notice" class="preview-notice" hidden></div>
         <div id="preview-body" class="preview-body"></div>

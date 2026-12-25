@@ -105,7 +105,7 @@ def _etag_matches(if_none_match: str, etag: str) -> bool:
 
 
 class FileBrowserHandler(BaseHTTPRequestHandler):
-    """HTTP/1.1 handler for Tiny File Browser v2.1.1."""
+    """HTTP/1.1 handler for Tiny File Browser v2.1.2."""
 
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
