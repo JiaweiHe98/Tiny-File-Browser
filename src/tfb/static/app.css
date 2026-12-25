@@ -209,7 +209,7 @@ h1 {
     border: 0;
     background: transparent;
     font: inherit;
-    line-height: 1;
+    line-height: 1.45;
     white-space: nowrap;
     flex: 0 0 auto;
     min-width: 0;
@@ -250,6 +250,8 @@ h1 {
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
+    line-height: 22px;
+    padding: 1px 0;
 }
 .crumb-root-icon {
     width: 13px;
@@ -286,6 +288,10 @@ h1 {
 #crumb-menu .menu-item {
     max-width: 100%;
     overflow: hidden;
+}
+#crumb-menu .menu-item .crumb-label {
+    line-height: 1.45;
+    padding: 0;
 }
 .path-edit-form {
     flex: 1 1 auto;
