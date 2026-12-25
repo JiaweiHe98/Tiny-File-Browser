@@ -1,1 +1,1 @@
-"""Test suite package for Tiny File Browser v2.1.0."""
+"""Test suite package for Tiny File Browser v2.1.1."""
