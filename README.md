@@ -1,11 +1,13 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.1.2`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. It is designed to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.1.2`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+
+[Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
 ## Screenshots
 
 ### Main Interface & Unified Address Bar
-Navigate effortlessly with the unified directory address bar (crisp SVG up-one-folder button, `root_name` breadcrumb hierarchy, automatic `···` overflow dropdown for deep paths, one-click Copy Path, and click/`Ctrl+L` path jump), switch Light/Dark themes from the header toggle (`#theme-btn`, defaulting to OS preference with zero-FOUC persistence), spot scrollable lists via edge fade shadows, thin scrollbars, and `Showing X–Y of N` footer ranges, inspect symlinks and broken links safely, toggle conflict policy (`Rename` / `Overwrite` / `Skip`) via unified custom dropdowns, filter or search recursively, and monitor live WebSocket sync and remote disk usage.
+Navigate effortlessly with the unified directory address bar (crisp SVG up-one-folder button, `root_name` breadcrumb hierarchy, automatic `···` overflow dropdown for deep paths, one-click Copy Path, and click/`Ctrl+L` path jump), inspect symlinks and broken links safely, toggle conflict policy (`Rename` / `Overwrite` / `Skip`) via unified custom dropdowns, filter or search recursively, and monitor live WebSocket sync and remote disk usage.
 
 ![Main file browser view with unified address bar and custom dropdown](docs/screenshots/main-view.png)
 
@@ -28,7 +30,7 @@ Toggle between Light and Dark themes anytime with the header Sun/Moon button (`#
 
 ## Highlights
 
-- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~131.0 KB` on disk, `~43.4 KB` with `curl --compressed`) directly into `python3 -`—nothing to install on the remote host.
+- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~131.0 KB` on disk, `~43.4 KB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
 - **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~19.4 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs instead of 3), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY` (`disable_nagle_algorithm = True`).
 - **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
 - **Fast resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, `If-Range`, and POSIX zero-copy `os.sendfile()` support (`curl -C -`, `wget -c`, `aria2c`, browser resume).
@@ -41,23 +43,102 @@ Toggle between Light and Dark themes anytime with the header Sun/Moon button (`#
 
 ---
 
-## Quick Start (No Installation)
+## Quick Start
 
-### Over WireGuard / Tailscale VPN (Bind Directly to VPN Interface)
+Both launch methods below accept the exact same [CLI arguments](#cli-arguments) and work identically for local, SSH, and VPN runs. With no flags, the server serves the current directory on `http://127.0.0.1:8000/` (falling back to the next free port if `8000` is busy).
 
-```bash
-curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0
-```
+### 1. Run Directly from GitHub (Zero Install)
 
-Read-only with a one-click auto-generated access token and 30-minute idle auto-exit:
+Stream `file_browser.py` straight into `python3 -` without saving anything to disk:
 
 ```bash
-curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0 --read-only --token auto --idle-timeout 30
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 -
 ```
 
-### Over an SSH Tunnel (Localhost Only)
+Append any CLI options right after `python3 -`:
 
-On the remote host:
+```bash
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --read-only
+```
+
+### 2. Download Once & Run from a Local File
+
+Save a reusable copy locally (or use `file_browser.py` from a cloned repo):
+
+```bash
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" -o file_browser.py
+python3 file_browser.py
+```
+
+---
+
+## CLI Arguments
+
+All options work identically across all three invocation styles:
+
+```bash
+# Local standalone file
+python3 file_browser.py [options]
+
+# Streamed directly from GitHub
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - [options]
+
+# Modular source during development
+PYTHONPATH=src python3 -m tfb [options]
+```
+
+| Option | Alias | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--root DIR` | — | `.` (current directory) | Folder to browse. Must be an existing directory; `~` is expanded and resolved. |
+| `--bind TARGET` | `--host` | `127.0.0.1` | IPv4, IPv6, `localhost`, or network interface name (e.g. `wg0`, `tailscale0`, `eth0`, `lo`). |
+| `--port PORT` | — | `8000` (auto-fallback) | TCP port to listen on. Use `0` to let the OS pick any free ephemeral port. |
+| `--read-only` | `-r` | off | Disable upload, rename, move, copy, mkdir, edit, and delete operations (`403` on writes; hides write UI). |
+| `--token VALUE` | — | none | Require an access token. Pass `auto` to generate a random token and print a one-click URL. |
+| `--idle-timeout MINUTES` | — | `0` (disabled) | Auto-exit after `N` minutes of inactivity (decimal values allowed; must be `>= 0`). |
+| `--follow-symlinks` | — | off | Allow traversing symlinks that resolve outside `--root`. |
+| `--version` | `-V` | — | Print `Tiny File Browser <version>` and exit. |
+
+### Argument Behavior Notes
+
+- **`--bind` / `--host`:** Accepts IPv4 addresses, IPv6 addresses (URL displayed in brackets, e.g. `http://[::1]:8000/`), `localhost`, or interface names. On Linux, interface IPs are resolved via `ioctl` (IPv4) and `/proc/net/if_inet6` (IPv6, preferring global/ULA addresses over link-local); macOS/BSD falls back to `ifconfig`. If lookup fails, the error lists available interfaces on the host.
+- **`--port`:** When omitted, the server tries `8000`–`8020` in order and falls back to OS ephemeral port `0`. Passing an explicit `--port` binds only that port (failing if already occupied); passing `--port 0` immediately chooses any free port.
+- **`--token`:** Checked on all requests using constant-time `hmac.compare_digest`. Opening the printed `?token=...` URL in a browser sets an `HttpOnly; SameSite=Lax; Path=/` cookie (`tfb_token`) and `302`-redirects to a clean URL without the query parameter. For `curl`/scripts, pass `Authorization: Bearer <token>`, `X-TFB-Token: <token>`, the cookie, or `?token=<token>`.
+- **`--idle-timeout`:** Supports fractional minutes (e.g. `--idle-timeout 0.5`). The idle timer pauses automatically while active file uploads, downloads, or archive streams are in progress.
+- **`--read-only` & `--follow-symlinks`:** Both flags are completely independent of `--bind`—you can use `--read-only` on local browsing, over SSH tunnels, or over VPNs alike. By default (`--follow-symlinks` off), symlinks pointing outside `--root` remain visible and safe to unlink/rename but cannot be traversed or read.
+
+---
+
+## Common Usage Recipes
+
+Every recipe below works with either `python3 file_browser.py` or `curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 -`, and flags can be combined freely.
+
+### Local Browsing (Custom Directory or Read-Only)
+
+From a local copy:
+
+```bash
+python3 file_browser.py --root ~/Downloads --read-only --port 9000
+```
+
+Or streamed directly from GitHub without downloading first:
+
+```bash
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root ~/Downloads --read-only --port 9000
+```
+
+### Locked-Down Temporary Share (Local, SSH, or VPN)
+
+Combine `--read-only`, `--token auto`, and `--idle-timeout` regardless of how you bind (`127.0.0.1`, `wg0`, `tailscale0`, etc.):
+
+```bash
+python3 file_browser.py --root "$PWD" --read-only --token auto --idle-timeout 30
+```
+
+*(Add `--bind wg0` for VPN access, or swap `python3 file_browser.py` for the `curl ... | python3 -` pipeline.)*
+
+### Remote Host over SSH Port Forwarding
+
+On the remote host (either local file or GitHub one-liner):
 
 ```bash
 curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind 127.0.0.1 --port 8000
@@ -69,32 +150,17 @@ On your local computer:
 ssh -L 8000:127.0.0.1:8000 user@server
 ```
 
-Open `http://127.0.0.1:8000/`.
+Open `http://127.0.0.1:8000/` in your browser.
 
-### Local Copy
+### Remote Host over WireGuard / Tailscale VPN
+
+Bind directly to the VPN interface (`wg0`, `tailscale0`, etc.) so the server is only reachable inside the tunnel:
 
 ```bash
-python3 file_browser.py --root . --bind 127.0.0.1 --port 8000
+curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --bind wg0
 ```
 
 > **Trust Model Note:** Tiny File Browser intentionally serves plain HTTP—transport encryption is delegated to WireGuard, Tailscale, or SSH tunneling. Do not bind `0.0.0.0` on untrusted public networks.
-
----
-
-## CLI Reference
-
-```text
-python3 file_browser.py [options]
-
-  --root DIR               Folder to browse (default: current directory)
-  --bind, --host TARGET    IPv4, IPv6, localhost, or NIC name like wg0 / tailscale0 (default: 127.0.0.1)
-  --port PORT              TCP port (default: 8000 with auto-fallback; 0 picks any free port)
-  -r, --read-only          Disable upload, mkdir, rename, move, copy, edit, and delete operations
-  --token VALUE            Require access token ('auto' generates a random token + one-click URL)
-  --idle-timeout MINUTES   Auto-exit after N idle minutes (paused during active transfers)
-  --follow-symlinks        Allow traversing symlinks resolving outside --root (disabled by default)
-  -V, --version            Show version and exit
-```
 
 ---
 
