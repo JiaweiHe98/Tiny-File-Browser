@@ -1,13 +1,13 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.1.0`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. It is designed to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.1.1`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. It is designed to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 ## Screenshots
 
-### Main Interface & Unified Custom Dropdowns
-Browse folders, inspect symlinks and broken links safely, toggle conflict policy (`Rename` / `Overwrite` / `Skip`), filter or search recursively, and monitor live WebSocket sync and remote disk usage.
+### Main Interface & Unified Address Bar
+Navigate effortlessly with the unified directory address bar (crisp SVG up-one-folder button, `root_name` breadcrumb hierarchy, automatic `···` overflow dropdown for deep paths, one-click Copy Path, and click/`Ctrl+L` path jump), inspect symlinks and broken links safely, toggle conflict policy (`Rename` / `Overwrite` / `Skip`) via unified custom dropdowns, filter or search recursively, and monitor live WebSocket sync and remote disk usage.
 
-![Main file browser view with unified custom dropdown](docs/screenshots/main-view.png)
+![Main file browser view with unified address bar and custom dropdown](docs/screenshots/main-view.png)
 
 ### Multi-Select Bulk Actions & Row Action Menu
 Select individual items or ranges (`Shift+Click`) for bulk streaming ZIP downloads, move, copy, or delete, and access per-item tools (`Preview`, `Download`, `Copy curl command`, `SHA-256 checksum`, `Rename`, `Move`, `Copy`, `Delete`).
@@ -15,7 +15,7 @@ Select individual items or ranges (`Shift+Click`) for bulk streaming ZIP downloa
 ![Multi-select bulk action bar and row action menu](docs/screenshots/bulk-and-actions.png)
 
 ### Keyboard-First Navigation
-Built-in shortcuts (`?`), clipboard paste upload (`Ctrl+V`), and an in-browser quick preview/editor modal (supporting `Head`/`Tail` slicing for large logs, `Wrap: On/Off`, inline atomic editing, images, PDFs, and range-seekable media).
+Built-in shortcuts (`?`), path jump (`Ctrl+L`), clipboard paste upload (`Ctrl+V`), and an in-browser quick preview/editor modal (supporting `Head`/`Tail` slicing for large logs, `Wrap: On/Off`, inline atomic editing, images, PDFs, and range-seekable media).
 
 ![Keyboard shortcuts modal](docs/screenshots/shortcuts-modal.png)
 
@@ -23,8 +23,8 @@ Built-in shortcuts (`?`), clipboard paste upload (`Ctrl+V`), and an in-browser q
 
 ## Highlights
 
-- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~126 KB` on disk, `~40 KB` with `curl --compressed`) directly into `python3 -`—nothing to install on the remote host.
-- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~15.9 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs instead of 3), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY` (`disable_nagle_algorithm = True`).
+- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~129 KB` on disk, `~42 KB` with `curl --compressed`) directly into `python3 -`—nothing to install on the remote host.
+- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~17.9 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs instead of 3), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY` (`disable_nagle_algorithm = True`).
 - **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
 - **Fast resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, `If-Range`, and POSIX zero-copy `os.sendfile()` support (`curl -C -`, `wget -c`, `aria2c`, browser resume).
 - **Zero-temp-disk streaming archives:** Stream any folder or multi-selection as `.zip` (`ZIP_STORED` default for wire-speed VPN transfer, or `ZIP_DEFLATED`) or `.tar`/`.tar.gz` over HTTP chunked encoding without writing temporary archives to remote disk.
@@ -123,4 +123,4 @@ python3 -m unittest test_file_browser.py
 - [Design Document](docs/design.md) — architecture, protocols, security model, bundler pipeline, and branching workflow
 - [v2.1.0 Upgrade Plan & Design Note](docs/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan](docs/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`)

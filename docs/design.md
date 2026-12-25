@@ -1,7 +1,7 @@
 # Tiny File Browser — Design Document
 
-> **Version:** `v2.1.0`  
-> **Scope:** Architecture, protocols, security model, build pipeline, and branching workflow for `Tiny-File-Browser` v2.1.0.
+> **Version:** `v2.1.1`  
+> **Scope:** Architecture, protocols, security model, build pipeline, and branching workflow for `Tiny-File-Browser` v2.1.1.
 
 ---
 
@@ -27,7 +27,7 @@
 ```mermaid
 flowchart LR
     Browser["Browser (Client)"] <-->|"Plain HTTP/1.1 + WS inside tunnel"| VPN["WireGuard VPN / SSH Tunnel"]
-    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.1.0"]
+    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.1.1"]
     Server <-->|"Confined to --root"| FS["Remote Filesystem"]
 ```
 
@@ -50,7 +50,7 @@ flowchart LR
 
 ```text
 Tiny-File-Browser/
-├── VERSION                      # Single source of truth for SemVer (2.1.0)
+├── VERSION                      # Single source of truth for SemVer (2.1.1)
 ├── CHANGELOG.md                 # Keep a Changelog history
 ├── package.json                 # Private build manifest pinning esbuild@0.28.2 (devDependency only)
 ├── package-lock.json            # Deterministic npm lockfile for build-time esbuild
@@ -70,14 +70,14 @@ Tiny-File-Browser/
 │   ├── server.py                # Dual-stack IPv4/IPv6 server, NIC resolution, idle watchdog
 │   ├── cli.py                   # CLI parser, auto-port fallback, startup banner
 │   └── static/
-│       ├── index.html           # Unminified SPA HTML shell (unified custom dropdowns, modals)
-│       ├── app.css              # Unminified light/dark responsive stylesheet with [hidden] guard
-│       └── app.js               # Unminified Vanilla JS SPA (single-call ?include_info=1 bootstrap)
+│       ├── index.html           # Unminified SPA HTML shell (unified address bar, inline SVGs, #crumb-menu, modals)
+│       ├── app.css              # Unminified light/dark stylesheet (address bar, tight mobile fallback, [hidden] guard)
+│       └── app.js               # Unminified Vanilla JS SPA (2-RTT boot, overflow breadcrumbs, Ctrl+L path editor)
 ├── scripts/
 │   └── build.py                 # AST bundler + esbuild compiler + pre-gzip emitter (--check, --stats)
 ├── tests/                       # Modular unittest suites running against bundle, dev & compiler
 ├── test_file_browser.py         # Unittest discovery entrypoint
-└── file_browser.py              # Auto-generated standalone single-file distribution (~126 KB, ~40 KB gzip)
+└── file_browser.py              # Auto-generated standalone single-file distribution (~129 KB, ~42 KB gzip)
 ```
 
 ### Bundling Pipeline (`scripts/build.py`)
@@ -116,7 +116,7 @@ flowchart TD
 
 ### 5.1 Transport & Caching Optimizations
 - **`TCP_NODELAY`:** `FileBrowserHandler.disable_nagle_algorithm = True` avoids Nagle / Delayed ACK pauses on HTTP/1.1 keep-alive connections.
-- **SPA shell negotiation:** `send_shell_response()` serves pre-gzipped bytes (`~15.9 KB`) when `Accept-Encoding` allows `gzip` (RFC 9110 `q=0` respected), sets representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and replies `304 Not Modified` (`0 B`) on matching `If-None-Match` (`exact`, weak `W/`, comma list, or `*`).
+- **SPA shell negotiation:** `send_shell_response()` serves pre-gzipped bytes (`~17.9 KB`) when `Accept-Encoding` allows `gzip` (RFC 9110 `q=0` respected), sets representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and replies `304 Not Modified` (`0 B`) on matching `If-None-Match` (`exact`, weak `W/`, comma list, or `*`).
 - **Dynamic JSON gzip:** `send_json()` gzips JSON payloads `>= 1,024 B` (`compresslevel=6, mtime=0`) when accepted and strictly smaller, setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`.
 - **2-RTT boot sequence:** SPA bootstrap calls `GET /_tfb/api/list?path=...&include_info=1` once (reusing a single `disk_usage_info()` call) instead of serializing `/_tfb/api/info` before `/_tfb/api/list`.
 
@@ -154,7 +154,7 @@ flowchart TD
 - Follows [Semantic Versioning](https://semver.org/):
   - `VERSION` file is the single source of truth.
   - `scripts/build.py` enforces parity between `VERSION`, `src/tfb/config.py:__version__`, and bundled `file_browser.py:__version__`.
-  - Releases are documented in `CHANGELOG.md` and tagged with annotated SemVer tags on `main` (`v1.0.0`, `v2.1.0`, ...).
+  - Releases are documented in `CHANGELOG.md` and tagged with annotated SemVer tags on `main` (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, ...).
 - Uses a **unified permanent `dev` branch** workflow (no per-version branch proliferation):
   - All development and verification occurs on `dev`.
   - Once verified, `dev` is merged into `main` via Pull Request.

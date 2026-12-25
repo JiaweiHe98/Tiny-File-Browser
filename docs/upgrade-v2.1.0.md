@@ -1,6 +1,6 @@
 # Tiny File Browser — v2.1.0 Upgrade Plan & Design Note
 
-> **Status:** Implemented & Verified on `dev` — Ready for PR Merge to `main` (Baseline `v2.0.0` @ `782f0cb` -> Target `v2.1.0`)  
+> **Status:** Completed & Merged in PR #2 (`8f4410d`) (Baseline `v2.0.0` @ `782f0cb` -> Released `v2.1.0`)  
 > **Branching:** Unified permanent `dev` branch -> PR/merge to `main` -> annotated tag `v2.1.0`  
 > **Runtime vs. Build Policy:** 100% Python standard library at runtime (both bundled `file_browser.py` and dev execution require zero third-party packages, per [`docs/design.md`](file:///home/antigravity/JiaweiHe98/Tiny-File-Browser/docs/design.md#L13)); build-time frontend compilation uses pinned `esbuild@0.28.2` (`devDependencies` only).
 
@@ -412,7 +412,7 @@ Against live bundled `file_browser.py` (plus spot-check on `PYTHONPATH=src pytho
 - [x] `python3 scripts/build.py --check` and `python3 -m unittest test_file_browser.py` (53 tests) pass cleanly.
 - [x] Real browser verification passes in bundled and dev modes with zero console errors.
 - [x] Version `2.1.0` is synchronized across `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` docstring, `file_browser.py`, `README.md` (with `curl --compressed` and `npm ci`), `CHANGELOG.md`, `docs/design.md`, and `tests/`.
-- [ ] Work executed on permanent `dev` branch, merged to `main`, `dev` kept alive and synced, and annotated tag `v2.1.0` created on `main`. *(PR ready on `dev` — awaiting merge approval.)*
+- [x] Work executed on permanent `dev` branch, merged to `main` via PR #2 (`8f4410d`), and `dev` kept alive and synced. *(Annotated SemVer tag `v2.1.0` optional/pending.)*
 
 ---
 
