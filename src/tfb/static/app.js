@@ -24,9 +24,14 @@
         searchEntries: null,
         searchTruncated: false,
         selected: new Set(),
+        selectedMeta: new Map(),
         lastCheckedIndex: -1,
         activeUploads: [],
         uploadCanceled: false,
+        uploadInProgress: false,
+        uploadCollapsed: false,
+        uploadAbortController: null,
+        pendingUploadBatches: [],
         previewEntry: null,
         previewRawText: "",
         previewTail: false,
@@ -88,11 +93,14 @@
         bulkDeleteBtn: document.getElementById("bulk-delete-btn"),
         bulkClearBtn: document.getElementById("bulk-clear-btn"),
         uploadStatus: document.getElementById("upload-status"),
+        uploadHeader: document.getElementById("upload-header"),
         uploadLabel: document.getElementById("upload-label"),
         uploadSpeed: document.getElementById("upload-speed"),
         cancelUploadBtn: document.getElementById("cancel-upload-btn"),
+        uploadCollapseBtn: document.getElementById("upload-collapse-btn"),
         closeUploadStatus: document.getElementById("close-upload-status"),
         uploadProgress: document.getElementById("upload-progress"),
+        uploadBody: document.getElementById("upload-body"),
         uploadResults: document.getElementById("upload-results"),
         tableShell: document.getElementById("table-shell"),
         tableWrap: document.getElementById("table-wrap"),
@@ -126,6 +134,14 @@
         promptHint: document.getElementById("prompt-hint"),
         promptCancelBtn: document.getElementById("prompt-cancel-btn"),
         promptCancelX: document.getElementById("prompt-cancel-x"),
+        promptSubmitBtn: document.getElementById("prompt-submit-btn"),
+        confirmDialog: document.getElementById("confirm-dialog"),
+        confirmTitle: document.getElementById("confirm-title"),
+        confirmMessage: document.getElementById("confirm-message"),
+        confirmHint: document.getElementById("confirm-hint"),
+        confirmCancelBtn: document.getElementById("confirm-cancel-btn"),
+        confirmCancelX: document.getElementById("confirm-cancel-x"),
+        confirmSubmitBtn: document.getElementById("confirm-submit-btn"),
         helpDialog: document.getElementById("help-dialog"),
         helpCloseBtn: document.getElementById("help-close-btn"),
     };
@@ -201,38 +217,93 @@
         return data;
     }
 
-    function openPrompt({ title, label, value = "", hint = "", confirmText = "Confirm" }) {
+    function hasOpenModal() {
+        return Boolean(
+            (el.previewDialog && el.previewDialog.open) ||
+            (el.promptDialog && el.promptDialog.open) ||
+            (el.confirmDialog && el.confirmDialog.open) ||
+            (el.helpDialog && el.helpDialog.open)
+        );
+    }
+
+    function openPrompt({ title, label, value = "", hint = "", confirmText = "Confirm", readOnly = false }) {
+        if (el.promptDialog.open) return Promise.resolve(null);
         return new Promise((resolve) => {
+            let result = null;
             el.promptTitle.textContent = title;
             el.promptLabel.textContent = label;
             el.promptInput.value = value;
+            el.promptInput.readOnly = Boolean(readOnly);
+            el.promptInput.required = !readOnly;
+            el.promptCancelBtn.hidden = Boolean(readOnly);
             el.promptHint.textContent = hint;
             el.promptHint.hidden = !hint;
-            document.getElementById("prompt-submit-btn").textContent = confirmText;
+            el.promptSubmitBtn.textContent = confirmText;
 
-            const cleanup = (result) => {
-                el.promptForm.removeEventListener("submit", onSubmit);
-                el.promptCancelBtn.removeEventListener("click", onCancel);
-                el.promptCancelX.removeEventListener("click", onCancel);
-                el.promptDialog.removeEventListener("cancel", onCancel);
-                if (el.promptDialog.open) el.promptDialog.close();
-                resolve(result);
-            };
             const onSubmit = (event) => {
                 event.preventDefault();
-                cleanup(el.promptInput.value.trim());
+                result = readOnly ? el.promptInput.value : el.promptInput.value.trim();
+                el.promptDialog.close();
             };
             const onCancel = (event) => {
                 event.preventDefault();
-                cleanup(null);
+                result = null;
+                el.promptDialog.close();
+            };
+            const onClose = () => {
+                el.promptForm.removeEventListener("submit", onSubmit);
+                el.promptCancelBtn.removeEventListener("click", onCancel);
+                el.promptCancelX.removeEventListener("click", onCancel);
+                el.promptDialog.removeEventListener("close", onClose);
+                el.promptInput.readOnly = false;
+                el.promptInput.required = true;
+                el.promptCancelBtn.hidden = false;
+                resolve(result);
             };
             el.promptForm.addEventListener("submit", onSubmit);
             el.promptCancelBtn.addEventListener("click", onCancel);
             el.promptCancelX.addEventListener("click", onCancel);
-            el.promptDialog.addEventListener("cancel", onCancel);
+            el.promptDialog.addEventListener("close", onClose);
             el.promptDialog.showModal();
             el.promptInput.focus();
             el.promptInput.select();
+        });
+    }
+
+    function openConfirm({ title, message, hint = "", confirmText = "Confirm", danger = false }) {
+        if (el.confirmDialog.open) return Promise.resolve(false);
+        return new Promise((resolve) => {
+            let result = false;
+            el.confirmTitle.textContent = title;
+            el.confirmMessage.textContent = message;
+            el.confirmHint.textContent = hint;
+            el.confirmHint.hidden = !hint;
+            el.confirmSubmitBtn.textContent = confirmText;
+            el.confirmSubmitBtn.classList.toggle("danger-primary", Boolean(danger));
+            el.confirmSubmitBtn.classList.toggle("primary", !danger);
+
+            const onSubmit = () => {
+                result = true;
+                el.confirmDialog.close();
+            };
+            const onCancel = () => {
+                result = false;
+                el.confirmDialog.close();
+            };
+            const onClose = () => {
+                el.confirmSubmitBtn.removeEventListener("click", onSubmit);
+                el.confirmCancelBtn.removeEventListener("click", onCancel);
+                el.confirmCancelX.removeEventListener("click", onCancel);
+                el.confirmDialog.removeEventListener("close", onClose);
+                resolve(result);
+            };
+            el.confirmSubmitBtn.addEventListener("click", onSubmit);
+            el.confirmCancelBtn.addEventListener("click", onCancel);
+            el.confirmCancelX.addEventListener("click", onCancel);
+            el.confirmDialog.addEventListener("close", onClose);
+            el.confirmDialog.showModal();
+            if (danger) el.confirmCancelBtn.focus();
+            else el.confirmSubmitBtn.focus();
         });
     }
 
@@ -266,6 +337,43 @@
         }
     }
 
+    function selectEntry(entry) {
+        if (!entry || !entry.path) return;
+        state.selected.add(entry.path);
+        state.selectedMeta.set(entry.path, entry);
+    }
+
+    function deselectPath(path) {
+        state.selected.delete(path);
+        state.selectedMeta.delete(path);
+    }
+
+    function clearSelection() {
+        state.selected.clear();
+        state.selectedMeta.clear();
+        state.lastCheckedIndex = -1;
+    }
+
+    function resolveEntry(path) {
+        if (state.searchEntries) {
+            const match = state.searchEntries.find((e) => e.path === path);
+            if (match) return match;
+        }
+        const entry = state.entries.find((e) => e.path === path);
+        if (entry) return entry;
+        return state.selectedMeta.get(path) || null;
+    }
+
+    function syncSelectAllState(visible) {
+        const items = visible || getVisibleEntries();
+        let selectedVisible = 0;
+        for (const e of items) {
+            if (state.selected.has(e.path)) selectedVisible += 1;
+        }
+        el.selectAll.checked = items.length > 0 && selectedVisible === items.length;
+        el.selectAll.indeterminate = selectedVisible > 0 && selectedVisible < items.length;
+    }
+
     async function loadDirectory(path, { pushHistory = false, preserveScroll = false, includeInfo = false } = {}) {
         const scrollTop = preserveScroll ? el.tableWrap.scrollTop : 0;
         try {
@@ -283,12 +391,13 @@
             state.searchTruncated = false;
 
             if (!preserveScroll) {
-                state.selected.clear();
-                state.lastCheckedIndex = -1;
+                clearSelection();
             } else {
-                const valid = new Set(state.entries.map((e) => e.path));
+                const byPath = new Map(state.entries.map((e) => [e.path, e]));
                 for (const p of Array.from(state.selected)) {
-                    if (!valid.has(p)) state.selected.delete(p);
+                    const fresh = byPath.get(p);
+                    if (fresh) state.selectedMeta.set(p, fresh);
+                    else deselectPath(p);
                 }
             }
 
@@ -593,7 +702,7 @@
                 : "This folder is empty.";
             tr.appendChild(td);
             el.tbody.appendChild(tr);
-            el.selectAll.checked = false;
+            syncSelectAllState([]);
             renderFooter(visible);
             return;
         }
@@ -611,18 +720,20 @@
             cb.checked = state.selected.has(entry.path);
             cb.setAttribute("aria-label", "Select " + entry.name);
             cb.addEventListener("click", (ev) => {
-                if (ev.shiftKey && state.lastCheckedIndex >= 0) {
-                    const start = Math.min(state.lastCheckedIndex, index);
-                    const end = Math.max(state.lastCheckedIndex, index);
+                if (ev.shiftKey && state.lastCheckedIndex >= 0 && visible.length) {
+                    const last = Math.min(visible.length - 1, Math.max(0, state.lastCheckedIndex));
+                    const start = Math.min(last, index);
+                    const end = Math.max(last, index);
                     for (let i = start; i <= end; i += 1) {
-                        if (cb.checked) state.selected.add(visible[i].path);
-                        else state.selected.delete(visible[i].path);
+                        if (cb.checked) selectEntry(visible[i]);
+                        else deselectPath(visible[i].path);
                     }
                     renderTable();
                 } else {
-                    if (cb.checked) state.selected.add(entry.path);
-                    else state.selected.delete(entry.path);
+                    if (cb.checked) selectEntry(entry);
+                    else deselectPath(entry.path);
                     tr.classList.toggle("selected", cb.checked);
+                    syncSelectAllState(visible);
                 }
                 state.lastCheckedIndex = index;
                 updateBulkBar();
@@ -729,8 +840,7 @@
         });
 
         el.tbody.appendChild(frag);
-        const allSelected = visible.length > 0 && visible.every((e) => state.selected.has(e.path));
-        el.selectAll.checked = allSelected;
+        syncSelectAllState(visible);
         renderFooter(visible);
     }
 
@@ -756,12 +866,15 @@
         const ch = wrap.clientHeight;
         const sh = wrap.scrollHeight;
         const theadH = el.fileTable.tHead ? Math.round(el.fileTable.tHead.getBoundingClientRect().height) : 0;
+        const checkCell = el.fileTable.querySelector("th.check-cell");
+        const checkW = checkCell ? Math.round(checkCell.getBoundingClientRect().width) : 38;
         const vw = Math.max(0, wrap.offsetWidth - wrap.clientWidth);
         const hh = Math.max(0, wrap.offsetHeight - ch);
-        const key = `${theadH}|${vw}|${hh}`;
+        const key = `${theadH}|${checkW}|${vw}|${hh}`;
         if (key !== lastShellMetrics) {
             lastShellMetrics = key;
             shell.style.setProperty("--thead-h", theadH + "px");
+            shell.style.setProperty("--check-w", checkW + "px");
             shell.style.setProperty("--vscroll-w", vw + "px");
             shell.style.setProperty("--hscroll-h", hh + "px");
         }
@@ -790,24 +903,48 @@
             const firstIdx = search(0, st + theadH, true);
             const lastIdx = Math.max(firstIdx, search(firstIdx, st + ch, false));
             if (firstIdx > 0 || lastIdx < n - 1) {
-                el.footerStats.textContent = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
+                const rangeText = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
+                el.footerStats.textContent = rangeText;
+                el.footerStats.title = rangeText;
                 return;
             }
         }
-        if (footerBaseText) el.footerStats.textContent = footerBaseText;
+        if (footerBaseText) {
+            el.footerStats.textContent = footerBaseText;
+            el.footerStats.title = footerBaseText;
+        }
     }
 
     function renderFooter(visible) {
-        const dirs = visible.filter((e) => e.is_dir).length;
-        const files = visible.length - dirs;
-        const totalBytes = visible.reduce((sum, e) => sum + (e.size || 0), 0);
-        let text = `${visible.length} item${visible.length === 1 ? "" : "s"} (${dirs} folder${dirs === 1 ? "" : "s"}, ${files} file${files === 1 ? "" : "s"}, ${humanSize(totalBytes)})`;
-        if (state.searchTruncated) text += " — search truncated";
+        let dirs = 0;
+        let sizedFiles = 0;
+        let totalBytes = 0;
+        let otherItems = 0;
+        for (const e of visible) {
+            if (e.is_dir) dirs += 1;
+            else if (typeof e.size === "number" && Number.isFinite(e.size)) {
+                sizedFiles += 1;
+                totalBytes += e.size;
+            } else {
+                otherItems += 1;
+            }
+        }
+        const parts = [];
+        if (dirs > 0) parts.push(`${dirs} folder${dirs === 1 ? "" : "s"}`);
+        if (sizedFiles > 0) parts.push(`${sizedFiles} file${sizedFiles === 1 ? "" : "s"}: ${humanSize(totalBytes)}`);
+        if (otherItems > 0) parts.push(`${otherItems} other`);
+        let text = parts.length
+            ? `${visible.length} item${visible.length === 1 ? "" : "s"} (${parts.join(", ")})`
+            : "0 items";
+        if (state.searchTruncated) text += " \u2014 search truncated";
         footerBaseText = text;
         footerTotalCount = visible.length;
         el.footerStats.textContent = text;
+        el.footerStats.title = text;
         if (state.disk && state.disk.free_human) {
-            el.footerDisk.textContent = `Disk free: ${state.disk.free_human} / ${state.disk.total_human}`;
+            const diskText = `Disk free: ${state.disk.free_human} / ${state.disk.total_human}`;
+            el.footerDisk.textContent = diskText;
+            el.footerDisk.title = diskText;
         }
         scheduleScrollIndicatorUpdate();
     }
@@ -815,15 +952,47 @@
     function updateBulkBar() {
         const count = state.selected.size;
         el.bulkBar.hidden = count === 0;
-        scheduleScrollIndicatorUpdate();
-        if (!count) return;
-        const byPath = new Map((state.searchEntries || state.entries).map((e) => [e.path, e]));
-        let bytes = 0;
-        for (const p of state.selected) {
-            const item = byPath.get(p);
-            if (item && item.size) bytes += item.size;
+        el.tableShell.classList.toggle("has-selection", count > 0);
+        if (!count) {
+            scheduleScrollIndicatorUpdate();
+            return;
         }
-        el.bulkSummary.textContent = `${count} selected` + (bytes > 0 ? ` (${humanSize(bytes)})` : "");
+        let dirCount = 0;
+        let fileCount = 0;
+        let fileBytes = 0;
+        let unknownCount = 0;
+        for (const p of state.selected) {
+            const item = resolveEntry(p);
+            if (item && item.is_dir) dirCount += 1;
+            else if (item && typeof item.size === "number" && Number.isFinite(item.size)) {
+                fileCount += 1;
+                fileBytes += item.size;
+            } else {
+                unknownCount += 1;
+            }
+        }
+        let summary;
+        let title;
+        if (dirCount === 0 && unknownCount === 0) {
+            summary = `${count} selected (${humanSize(fileBytes)})`;
+            title = summary;
+        } else {
+            const parts = [];
+            if (dirCount > 0) parts.push(`${dirCount} folder${dirCount === 1 ? "" : "s"}`);
+            if (fileCount > 0) parts.push(`${fileCount} file${fileCount === 1 ? "" : "s"}`);
+            if (unknownCount > 0) parts.push(`${unknownCount} other`);
+            summary = `${count} selected (${parts.join(", ")})`;
+            let note = unknownCount > 0
+                ? "some selected item sizes are not calculated"
+                : "folder sizes are not calculated";
+            if (fileCount > 0) {
+                note += `; ${fileCount} file${fileCount === 1 ? "" : "s"}: ${humanSize(fileBytes)}`;
+            }
+            title = `${summary} \u2014 ${note}`;
+        }
+        el.bulkSummary.textContent = summary;
+        el.bulkSummary.title = title;
+        updateTableScrollIndicators();
     }
 
     // ---- Floating Row Action Menu ----
@@ -879,7 +1048,7 @@
             addButton("Move...", () => moveOrCopyEntries([entry.path], "move"));
             addButton("Copy...", () => moveOrCopyEntries([entry.path], "copy"));
             addSep();
-            addButton("Delete", () => deleteEntries([entry.path], entry.name), "danger");
+            addButton("Delete", () => deleteEntries([entry.path], entry), "danger");
         }
 
         el.rowMenu.hidden = false;
@@ -897,11 +1066,44 @@
 
     async function copyText(text, successMsg) {
         try {
-            await navigator.clipboard.writeText(text);
-            toast(successMsg, "ok");
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(text);
+                toast(successMsg, "ok");
+                return;
+            }
+        } catch (_) {}
+
+        // Tier 1 fallback: mount inside topmost open dialog so inert document.body does not block focus.
+        const host = [el.confirmDialog, el.promptDialog, el.helpDialog, el.previewDialog].find((d) => d && d.open) || document.body;
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+        host.appendChild(ta);
+        let copied = false;
+        try {
+            ta.focus();
+            ta.select();
+            ta.setSelectionRange(0, ta.value.length);
+            copied = document.activeElement === ta && document.execCommand("copy");
         } catch (_) {
-            window.prompt("Copy:", text);
+            copied = false;
+        } finally {
+            ta.remove();
         }
+        if (copied) {
+            toast(successMsg, "ok");
+            return;
+        }
+
+        // Tier 2 fallback: themed read-only copy modal instead of native window.prompt().
+        await openPrompt({
+            title: "Copy Text",
+            label: "Press Ctrl+C (or Cmd+C) to copy:",
+            value: text,
+            confirmText: "Close",
+            readOnly: true,
+        });
     }
 
     function copyCurlCommand(entry) {
@@ -968,7 +1170,7 @@
         if (!dest) return;
         try {
             const res = await apiPost("/_tfb/api/" + op, { sources: paths, destination: dest });
-            state.selected.clear();
+            clearSelection();
             toast(`${verb}d ${res.count} item${res.count === 1 ? "" : "s"}`, "ok");
             await loadDirectory(state.currentPath, { preserveScroll: true });
         } catch (err) {
@@ -976,14 +1178,56 @@
         }
     }
 
-    async function deleteEntries(paths, label) {
-        const msg = paths.length === 1
-            ? `Delete "${label}" permanently?`
-            : `Delete ${paths.length} selected items permanently?`;
-        if (!window.confirm(msg)) return;
+    async function deleteEntries(paths, entryOrLabel) {
+        if (!paths.length) return;
+        let title;
+        let message;
+        let hint = "This action cannot be undone.";
+        if (paths.length === 1) {
+            const item = (entryOrLabel && typeof entryOrLabel === "object")
+                ? entryOrLabel
+                : resolveEntry(paths[0]);
+            const name = (item && item.name)
+                || (typeof entryOrLabel === "string" ? entryOrLabel : "")
+                || paths[0].split("/").pop()
+                || "item";
+            // Symlinks must be checked before is_dir because symlink-to-dir has both kind="symlink" and is_dir=true.
+            if (item && item.kind === "symlink") {
+                title = "Delete Symlink";
+                message = `Delete symlink "${name}"?`;
+                hint = "Only the symlink is removed; its target is untouched.";
+            } else if (item && item.kind === "dir") {
+                title = "Delete Folder";
+                message = `Delete folder "${name}" and all of its contents permanently?`;
+            } else if (item && item.kind === "file") {
+                title = "Delete File";
+                message = `Delete "${name}" permanently?`;
+            } else {
+                title = "Delete Item";
+                message = `Delete "${name}" permanently?`;
+            }
+        } else {
+            const hasDir = paths.some((p) => {
+                const item = resolveEntry(p);
+                return Boolean(item && item.kind === "dir");
+            });
+            title = `Delete ${paths.length} Items`;
+            message = `Delete ${paths.length} selected items permanently?`;
+            if (hasDir) {
+                hint = "Folders will be deleted recursively. This action cannot be undone.";
+            }
+        }
+        const confirmed = await openConfirm({
+            title,
+            message,
+            hint,
+            confirmText: "Delete",
+            danger: true,
+        });
+        if (!confirmed) return;
         try {
             const res = await apiPost("/_tfb/api/delete", { paths });
-            for (const p of paths) state.selected.delete(p);
+            for (const p of paths) deselectPath(p);
             toast(`Deleted ${res.deleted} item${res.deleted === 1 ? "" : "s"}`, "ok");
             await loadDirectory(state.currentPath, { preserveScroll: true });
         } catch (err) {
@@ -1163,14 +1407,37 @@
         return parts.join("/") || fallback || "upload";
     }
 
-    async function createEmptyDirs(emptyDirs) {
+    function setUploadCollapsed(collapsed) {
+        state.uploadCollapsed = Boolean(collapsed);
+        el.uploadStatus.classList.toggle("is-collapsed", state.uploadCollapsed);
+        if (el.uploadCollapseBtn) {
+            el.uploadCollapseBtn.setAttribute("aria-expanded", state.uploadCollapsed ? "false" : "true");
+            el.uploadCollapseBtn.title = state.uploadCollapsed ? "Expand" : "Collapse";
+            el.uploadCollapseBtn.setAttribute(
+                "aria-label",
+                state.uploadCollapsed ? "Expand upload panel" : "Collapse upload panel"
+            );
+        }
+    }
+
+    async function createEmptyDirs(emptyDirs, targetDir, signal) {
         if (!emptyDirs.length) return;
         const form = new FormData();
         form.append("empty_dirs", JSON.stringify(emptyDirs));
-        await fetch(
-            "/_tfb/api/upload?path=" + encodeURIComponent(state.currentPath),
-            { method: "POST", headers: { "X-TFB-Action": "1", "X-TFB-Client": CLIENT_ID }, body: form }
+        const resp = await fetch(
+            "/_tfb/api/upload?path=" + encodeURIComponent(targetDir),
+            {
+                method: "POST",
+                headers: { "X-TFB-Action": "1", "X-TFB-Client": CLIENT_ID },
+                body: form,
+                signal,
+            }
         );
+        const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
+        if (!resp.ok || !data.ok) {
+            throw new Error(data.error || ("HTTP " + resp.status));
+        }
+        return data;
     }
 
     async function uploadQueue(files, emptyDirs = []) {
@@ -1178,141 +1445,277 @@
             toast("Server is read-only", "error");
             return;
         }
-        if (!files.length && !emptyDirs.length) return;
+        const batchFiles = Array.from(files || []);
+        const batchDirs = Array.from(emptyDirs || []);
+        if (!batchFiles.length && !batchDirs.length) return;
 
+        const batch = {
+            files: batchFiles,
+            emptyDirs: batchDirs,
+            targetDir: state.currentPath,
+            conflict: state.conflictPolicy || "rename",
+        };
+        if (state.uploadInProgress) {
+            state.pendingUploadBatches.push(batch);
+            const queuedCount = batchFiles.length + batchDirs.length;
+            toast(`Queued ${queuedCount} item${queuedCount === 1 ? "" : "s"} after current upload`);
+            return;
+        }
+
+        state.uploadInProgress = true;
         state.uploadCanceled = false;
         state.activeUploads = [];
-        const conflict = state.conflictPolicy || "rename";
-        const targetDir = state.currentPath;
+        state.uploadAbortController = typeof AbortController === "function" ? new AbortController() : null;
+        state.pendingUploadBatches.push(batch);
+
         const startedAt = Date.now();
-        const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
-        const loadedByIdx = new Array(files.length).fill(0);
+        let savedCount = 0;
+        let skippedCount = 0;
+        let failedCount = 0;
+        let createdDirCount = 0;
+        let sessionFiles = 0;
+        let completedFiles = 0;
+        let sessionTotalBytes = 0;
+        const loadedByIdx = [];
 
+        setUploadCollapsed(false);
         el.uploadStatus.hidden = false;
+        el.uploadStatus.dataset.state = "uploading";
         el.cancelUploadBtn.hidden = false;
+        el.closeUploadStatus.title = "Minimize while uploading";
+        el.closeUploadStatus.setAttribute("aria-label", "Minimize upload panel");
         el.uploadProgress.value = 0;
+        el.uploadLabel.textContent = "Preparing upload";
+        el.uploadSpeed.textContent = "";
         el.uploadResults.innerHTML = "";
-
-        const rowEls = files.map((file) => {
-            const rel = cleanRelativePath(file.relativePath || file.webkitRelativePath || file.name, file.name);
-            const li = document.createElement("li");
-            const left = document.createElement("span");
-            left.textContent = rel;
-            const right = document.createElement("span");
-            right.textContent = "Queued";
-            li.appendChild(left);
-            li.appendChild(right);
-            el.uploadResults.appendChild(li);
-            return { rel, right };
-        });
 
         const updateAggregate = () => {
             const loaded = loadedByIdx.reduce((a, b) => a + b, 0);
             const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.001);
-            const speed = loaded / elapsed;
-            const pct = totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : 100;
-            el.uploadProgress.value = pct;
-            const eta = speed > 0 && totalBytes > loaded ? formatEta((totalBytes - loaded) / speed) : "";
-            el.uploadLabel.textContent = `Uploading ${humanSize(loaded)} / ${humanSize(totalBytes)} (${pct}%)`;
-            el.uploadSpeed.textContent = humanSize(speed) + "/s" + (eta ? " · " + eta : "");
+            if (sessionTotalBytes > 0) {
+                const speed = loaded / elapsed;
+                const pct = Math.min(100, Math.round((loaded / sessionTotalBytes) * 100));
+                el.uploadProgress.value = pct;
+                const eta = speed > 0 && sessionTotalBytes > loaded ? formatEta((sessionTotalBytes - loaded) / speed) : "";
+                el.uploadLabel.textContent = `Uploading ${humanSize(loaded)} / ${humanSize(sessionTotalBytes)} (${pct}%)`;
+                el.uploadSpeed.textContent = humanSize(speed) + "/s" + (eta ? " \u00b7 " + eta : "");
+            } else if (sessionFiles > 0) {
+                const pct = Math.min(100, Math.round((completedFiles / sessionFiles) * 100));
+                el.uploadProgress.value = pct;
+                el.uploadLabel.textContent = `Uploading ${completedFiles} / ${sessionFiles} file${sessionFiles === 1 ? "" : "s"} (${pct}%)`;
+                el.uploadSpeed.textContent = "";
+            } else {
+                el.uploadLabel.textContent = "Creating folders...";
+                el.uploadSpeed.textContent = "";
+            }
         };
 
-        if (emptyDirs.length) {
-            try { await createEmptyDirs(emptyDirs); } catch (_) {}
-        }
+        try {
+            while (!state.uploadCanceled && state.pendingUploadBatches.length) {
+                const currentBatch = state.pendingUploadBatches.shift();
+                const dirRows = currentBatch.emptyDirs.map((dirName) => {
+                    const li = document.createElement("li");
+                    const left = document.createElement("span");
+                    left.textContent = dirName;
+                    left.title = dirName;
+                    const right = document.createElement("span");
+                    right.textContent = "Queued";
+                    li.appendChild(left);
+                    li.appendChild(right);
+                    el.uploadResults.appendChild(li);
+                    return right;
+                });
 
-        let nextIndex = 0;
-        let savedCount = 0;
-        let skippedCount = 0;
-        let failedCount = 0;
+                const fileEntries = currentBatch.files.map((file) => {
+                    const rel = cleanRelativePath(file.relativePath || file.webkitRelativePath || file.name, file.name);
+                    const li = document.createElement("li");
+                    const left = document.createElement("span");
+                    left.textContent = rel;
+                    left.title = rel;
+                    const right = document.createElement("span");
+                    right.textContent = "Queued";
+                    li.appendChild(left);
+                    li.appendChild(right);
+                    el.uploadResults.appendChild(li);
+                    const idx = loadedByIdx.length;
+                    loadedByIdx.push(0);
+                    sessionTotalBytes += file.size || 0;
+                    sessionFiles += 1;
+                    return { file, rel, right, idx };
+                });
 
-        const uploadOne = (idx) => new Promise((resolve) => {
-            if (state.uploadCanceled) {
-                rowEls[idx].right.textContent = "Canceled";
-                resolve();
-                return;
-            }
-            const file = files[idx];
-            const rel = rowEls[idx].rel;
-            rowEls[idx].right.textContent = "Uploading...";
-            const xhr = new XMLHttpRequest();
-            state.activeUploads.push(xhr);
-
-            xhr.upload.addEventListener("progress", (ev) => {
-                loadedByIdx[idx] = ev.loaded;
                 updateAggregate();
-            });
-            xhr.addEventListener("load", () => {
-                loadedByIdx[idx] = file.size || 0;
-                updateAggregate();
-                let data = {};
-                try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
-                if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
-                    if (data.skipped && data.skipped.length) {
-                        skippedCount += 1;
-                        rowEls[idx].right.textContent = "Skipped";
-                        rowEls[idx].right.className = "status-skip";
-                    } else {
-                        savedCount += 1;
-                        rowEls[idx].right.textContent = "Done";
-                        rowEls[idx].right.className = "status-ok";
+
+                if (currentBatch.emptyDirs.length && !state.uploadCanceled) {
+                    for (const right of dirRows) right.textContent = "Creating...";
+                    try {
+                        await createEmptyDirs(
+                            currentBatch.emptyDirs,
+                            currentBatch.targetDir,
+                            state.uploadAbortController ? state.uploadAbortController.signal : undefined
+                        );
+                        createdDirCount += currentBatch.emptyDirs.length;
+                        for (const right of dirRows) {
+                            right.textContent = "Folder created";
+                            right.className = "status-ok";
+                        }
+                    } catch (err) {
+                        if (err && err.name === "AbortError") {
+                            for (const right of dirRows) {
+                                right.textContent = "Canceled";
+                                right.className = "status-skip";
+                            }
+                        } else {
+                            failedCount += currentBatch.emptyDirs.length;
+                            const msg = (err && err.message) || "Failed";
+                            for (const right of dirRows) {
+                                right.textContent = msg;
+                                right.className = "status-err";
+                            }
+                        }
                     }
-                } else {
-                    failedCount += 1;
-                    rowEls[idx].right.textContent = data.error || ("HTTP " + xhr.status);
-                    rowEls[idx].right.className = "status-err";
+                } else if (dirRows.length && state.uploadCanceled) {
+                    for (const right of dirRows) {
+                        right.textContent = "Canceled";
+                        right.className = "status-skip";
+                    }
                 }
-                resolve();
-            });
-            xhr.addEventListener("abort", () => {
-                rowEls[idx].right.textContent = "Canceled";
-                rowEls[idx].right.className = "status-skip";
-                resolve();
-            });
-            xhr.addEventListener("error", () => {
-                failedCount += 1;
-                rowEls[idx].right.textContent = "Network error";
-                rowEls[idx].right.className = "status-err";
-                resolve();
-            });
 
-            const url = `/_tfb/api/upload?path=${encodeURIComponent(targetDir)}&conflict=${encodeURIComponent(conflict)}`;
-            xhr.open("POST", url);
-            xhr.setRequestHeader("Content-Type", "application/octet-stream");
-            xhr.setRequestHeader("X-TFB-Filename", encodeURIComponent(rel));
-            xhr.setRequestHeader("X-TFB-Action", "1");
-            xhr.setRequestHeader("X-TFB-Client", CLIENT_ID);
-            xhr.send(file);
-        });
+                let nextIndex = 0;
+                const uploadOne = (entryObj) => new Promise((resolve) => {
+                    if (state.uploadCanceled) {
+                        entryObj.right.textContent = "Canceled";
+                        entryObj.right.className = "status-skip";
+                        completedFiles += 1;
+                        resolve();
+                        return;
+                    }
+                    const { file, rel, right, idx } = entryObj;
+                    right.textContent = "Uploading...";
+                    const xhr = new XMLHttpRequest();
+                    state.activeUploads.push(xhr);
 
-        const concurrency = Math.min(2, files.length);
-        const workers = [];
-        for (let w = 0; w < concurrency; w += 1) {
-            workers.push((async () => {
-                while (nextIndex < files.length && !state.uploadCanceled) {
-                    const idx = nextIndex;
-                    nextIndex += 1;
-                    await uploadOne(idx);
+                    xhr.upload.addEventListener("progress", (ev) => {
+                        loadedByIdx[idx] = ev.loaded;
+                        updateAggregate();
+                    });
+                    xhr.addEventListener("load", () => {
+                        loadedByIdx[idx] = file.size || 0;
+                        completedFiles += 1;
+                        let data = {};
+                        try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+                        if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+                            if (data.skipped && data.skipped.length) {
+                                skippedCount += 1;
+                                right.textContent = "Skipped";
+                                right.className = "status-skip";
+                            } else {
+                                savedCount += 1;
+                                right.textContent = "Done";
+                                right.className = "status-ok";
+                            }
+                        } else {
+                            failedCount += 1;
+                            right.textContent = data.error || ("HTTP " + xhr.status);
+                            right.className = "status-err";
+                        }
+                        updateAggregate();
+                        resolve();
+                    });
+                    xhr.addEventListener("abort", () => {
+                        completedFiles += 1;
+                        right.textContent = "Canceled";
+                        right.className = "status-skip";
+                        updateAggregate();
+                        resolve();
+                    });
+                    xhr.addEventListener("error", () => {
+                        completedFiles += 1;
+                        failedCount += 1;
+                        right.textContent = "Network error";
+                        right.className = "status-err";
+                        updateAggregate();
+                        resolve();
+                    });
+
+                    const url = `/_tfb/api/upload?path=${encodeURIComponent(currentBatch.targetDir)}&conflict=${encodeURIComponent(currentBatch.conflict)}`;
+                    xhr.open("POST", url);
+                    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+                    xhr.setRequestHeader("X-TFB-Filename", encodeURIComponent(rel));
+                    xhr.setRequestHeader("X-TFB-Action", "1");
+                    xhr.setRequestHeader("X-TFB-Client", CLIENT_ID);
+                    xhr.send(file);
+                });
+
+                if (fileEntries.length) {
+                    const concurrency = Math.min(2, fileEntries.length);
+                    const workers = [];
+                    for (let w = 0; w < concurrency; w += 1) {
+                        workers.push((async () => {
+                            while (nextIndex < fileEntries.length && !state.uploadCanceled) {
+                                const entryObj = fileEntries[nextIndex];
+                                nextIndex += 1;
+                                await uploadOne(entryObj);
+                            }
+                        })());
+                    }
+                    await Promise.all(workers);
+                    for (let i = nextIndex; i < fileEntries.length; i += 1) {
+                        fileEntries[i].right.textContent = "Canceled";
+                        fileEntries[i].right.className = "status-skip";
+                        completedFiles += 1;
+                    }
                 }
-            })());
-        }
-        await Promise.all(workers);
 
-        el.cancelUploadBtn.hidden = true;
-        state.activeUploads = [];
-        const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.001);
-        const avg = humanSize(totalBytes / elapsed) + "/s avg";
-        if (state.uploadCanceled) {
-            el.uploadLabel.textContent = `Upload canceled (${savedCount} saved)`;
-        } else {
-            const parts = [`${savedCount} uploaded`];
-            if (skippedCount) parts.push(`${skippedCount} skipped`);
-            if (failedCount) parts.push(`${failedCount} failed`);
-            el.uploadLabel.textContent = parts.join(", ");
-            el.uploadProgress.value = 100;
+                const curPrefix = state.currentPath === "/" ? "/" : state.currentPath + "/";
+                if (
+                    state.currentPath === currentBatch.targetDir ||
+                    (state.recursiveSearch && currentBatch.targetDir.startsWith(curPrefix))
+                ) {
+                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                }
+            }
+
+            const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.001);
+            const avg = sessionTotalBytes > 0 ? humanSize(sessionTotalBytes / elapsed) + "/s avg" : "";
+            if (state.uploadCanceled) {
+                const canceledParts = [`${savedCount} saved`];
+                if (createdDirCount > 0) {
+                    canceledParts.push(`${createdDirCount} empty folder${createdDirCount === 1 ? "" : "s"}`);
+                }
+                el.uploadLabel.textContent = `Upload canceled (${canceledParts.join(", ")})`;
+            } else if (sessionFiles === 0 && createdDirCount > 0 && failedCount === 0) {
+                el.uploadLabel.textContent = `${createdDirCount} empty folder${createdDirCount === 1 ? "" : "s"} created`;
+                el.uploadProgress.value = 100;
+            } else {
+                const parts = [];
+                if (savedCount > 0 || (createdDirCount === 0 && skippedCount === 0 && failedCount === 0)) {
+                    parts.push(`${savedCount} uploaded`);
+                }
+                if (createdDirCount > 0) {
+                    parts.push(`${createdDirCount} empty folder${createdDirCount === 1 ? "" : "s"}`);
+                }
+                if (skippedCount > 0) parts.push(`${skippedCount} skipped`);
+                if (failedCount > 0) parts.push(`${failedCount} failed`);
+                el.uploadLabel.textContent = parts.join(", ");
+                el.uploadProgress.value = 100;
+            }
+            el.uploadSpeed.textContent = (sessionFiles === 0 && createdDirCount > 0 && failedCount === 0) ? "" : avg;
+            el.uploadStatus.dataset.state = failedCount > 0
+                ? "error"
+                : ((state.uploadCanceled || skippedCount > 0) ? "warn" : "done");
+        } catch (err) {
+            el.uploadLabel.textContent = (err && err.message) || "Upload failed";
+            el.uploadSpeed.textContent = "";
+            el.uploadStatus.dataset.state = "error";
+        } finally {
+            state.uploadInProgress = false;
+            state.activeUploads = [];
+            state.uploadAbortController = null;
+            el.cancelUploadBtn.hidden = true;
+            el.closeUploadStatus.title = "Close";
+            el.closeUploadStatus.setAttribute("aria-label", "Close upload status");
         }
-        el.uploadSpeed.textContent = avg;
-        await loadDirectory(state.currentPath, { preserveScroll: true });
     }
 
     function traverseEntry(entry, prefix, emptyDirs) {
@@ -1475,10 +1878,24 @@
     }
 
     function closeAllDropdowns(exceptPanel = null) {
-        if (exceptPanel !== el.rowMenu) closeRowMenu();
-        if (exceptPanel !== el.crumbMenu) closeCrumbMenu();
-        if (exceptPanel !== el.uploadMorePanel) setDropdownOpen(el.uploadMoreBtn, el.uploadMorePanel, false);
-        if (exceptPanel !== el.conflictPanel) setDropdownOpen(el.conflictTrigger, el.conflictPanel, false);
+        let closed = false;
+        if (exceptPanel !== el.rowMenu && el.rowMenu && !el.rowMenu.hidden) {
+            closeRowMenu();
+            closed = true;
+        }
+        if (exceptPanel !== el.crumbMenu && el.crumbMenu && !el.crumbMenu.hidden) {
+            closeCrumbMenu();
+            closed = true;
+        }
+        if (exceptPanel !== el.uploadMorePanel && el.uploadMorePanel && !el.uploadMorePanel.hidden) {
+            setDropdownOpen(el.uploadMoreBtn, el.uploadMorePanel, false);
+            closed = true;
+        }
+        if (exceptPanel !== el.conflictPanel && el.conflictPanel && !el.conflictPanel.hidden) {
+            setDropdownOpen(el.conflictTrigger, el.conflictPanel, false);
+            closed = true;
+        }
+        return closed;
     }
 
     function setConflictPolicy(value) {
@@ -1629,18 +2046,45 @@
 
     el.cancelUploadBtn.addEventListener("click", () => {
         state.uploadCanceled = true;
+        state.pendingUploadBatches.length = 0;
+        if (state.uploadAbortController) {
+            try { state.uploadAbortController.abort(); } catch (_) {}
+        }
         for (const xhr of state.activeUploads) {
             try { xhr.abort(); } catch (_) {}
         }
     });
+    if (el.uploadCollapseBtn) {
+        el.uploadCollapseBtn.addEventListener("click", () => {
+            setUploadCollapsed(!state.uploadCollapsed);
+        });
+    }
+    if (el.uploadHeader) {
+        el.uploadHeader.addEventListener("click", (ev) => {
+            if (ev.target.closest("button")) return;
+            setUploadCollapsed(!state.uploadCollapsed);
+        });
+    }
     el.closeUploadStatus.addEventListener("click", () => {
+        if (state.uploadInProgress) {
+            if (!state.uploadCollapsed) {
+                setUploadCollapsed(true);
+            } else {
+                toast("Upload in progress \u2014 click Cancel to stop");
+            }
+            return;
+        }
         el.uploadStatus.hidden = true;
+        el.uploadStatus.dataset.state = "idle";
         el.uploadResults.innerHTML = "";
         el.uploadProgress.value = 0;
+        el.uploadSpeed.textContent = "";
+        setUploadCollapsed(false);
     });
 
     el.filterInput.addEventListener("input", () => {
         state.filterText = el.filterInput.value;
+        state.lastCheckedIndex = -1;
         if (state.recursiveSearch) {
             clearTimeout(searchTimer);
             searchTimer = setTimeout(runRecursiveSearch, 220);
@@ -1651,6 +2095,7 @@
     });
     el.recursiveToggle.addEventListener("change", () => {
         state.recursiveSearch = el.recursiveToggle.checked;
+        state.lastCheckedIndex = -1;
         if (state.recursiveSearch && state.filterText.trim()) {
             runRecursiveSearch();
         } else {
@@ -1661,6 +2106,7 @@
     });
     el.hiddenToggle.addEventListener("change", () => {
         state.showHidden = el.hiddenToggle.checked;
+        state.lastCheckedIndex = -1;
         try { localStorage.setItem(STORAGE_HIDDEN, state.showHidden ? "1" : "0"); } catch (_) {}
         renderTable();
     });
@@ -1672,6 +2118,7 @@
             const key = th.dataset.sort;
             if (state.sortKey === key) state.sortAsc = !state.sortAsc;
             else { state.sortKey = key; state.sortAsc = true; }
+            state.lastCheckedIndex = -1;
             try { localStorage.setItem(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc })); } catch (_) {}
             renderTable();
         });
@@ -1680,9 +2127,9 @@
     el.selectAll.addEventListener("change", () => {
         const visible = getVisibleEntries();
         if (el.selectAll.checked) {
-            for (const e of visible) state.selected.add(e.path);
+            for (const e of visible) selectEntry(e);
         } else {
-            for (const e of visible) state.selected.delete(e.path);
+            for (const e of visible) deselectPath(e.path);
         }
         renderTable();
         updateBulkBar();
@@ -1691,9 +2138,9 @@
     el.bulkZipBtn.addEventListener("click", downloadBulkZip);
     el.bulkMoveBtn.addEventListener("click", () => moveOrCopyEntries(Array.from(state.selected), "move"));
     el.bulkCopyBtn.addEventListener("click", () => moveOrCopyEntries(Array.from(state.selected), "copy"));
-    el.bulkDeleteBtn.addEventListener("click", () => deleteEntries(Array.from(state.selected), "selected items"));
+    el.bulkDeleteBtn.addEventListener("click", () => deleteEntries(Array.from(state.selected)));
     el.bulkClearBtn.addEventListener("click", () => {
-        state.selected.clear();
+        clearSelection();
         renderTable();
         updateBulkBar();
     });
@@ -1798,16 +2245,16 @@
 
     document.addEventListener("keydown", (ev) => {
         if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
-            if (!el.previewDialog.open && !el.promptDialog.open && !el.helpDialog.open) {
+            if (!hasOpenModal()) {
                 ev.preventDefault();
                 enterPathEditMode();
             }
             return;
         }
         if (ev.key === "Escape") {
-            closeAllDropdowns();
-            if (!el.previewDialog.open && !el.promptDialog.open && !el.helpDialog.open && state.selected.size) {
-                state.selected.clear();
+            const closedMenu = closeAllDropdowns();
+            if (!closedMenu && !hasOpenModal() && state.selected.size) {
+                clearSelection();
                 renderTable();
                 updateBulkBar();
             }
@@ -1815,7 +2262,7 @@
         }
         const tag = document.activeElement && document.activeElement.tagName;
         const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-        if (inInput || el.previewDialog.open || el.promptDialog.open || el.helpDialog.open) return;
+        if (inInput || hasOpenModal()) return;
 
         if (ev.key === "/") {
             ev.preventDefault();

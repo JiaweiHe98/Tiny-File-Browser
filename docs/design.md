@@ -1,7 +1,7 @@
 # Tiny File Browser — Design Document
 
-> **Version:** `v2.1.2`  
-> **Scope:** Architecture, protocols, security model, UI/UX requirements, build pipeline, and branching workflow for `Tiny-File-Browser` v2.1.2.
+> **Version:** `v2.1.3`  
+> **Scope:** Architecture, protocols, security model, UI/UX requirements, build pipeline, and branching workflow for `Tiny-File-Browser` v2.1.3.
 
 ---
 
@@ -27,7 +27,7 @@
 ```mermaid
 flowchart LR
     Browser["Browser (Client)"] <-->|"Plain HTTP/1.1 + WS inside tunnel"| VPN["WireGuard VPN / SSH Tunnel"]
-    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.1.2"]
+    VPN <-->|"--bind wg0 / IPv4 / IPv6"| Server["Tiny File Browser v2.1.3"]
     Server <-->|"Confined to --root"| FS["Remote Filesystem"]
 ```
 
@@ -50,12 +50,13 @@ flowchart LR
 
 ```text
 Tiny-File-Browser/
-├── VERSION                      # Single source of truth for SemVer (2.1.2)
+├── VERSION                      # Single source of truth for SemVer (2.1.3)
 ├── CHANGELOG.md                 # Keep a Changelog history
 ├── package.json                 # Private build manifest pinning esbuild@0.28.2 (devDependency only)
 ├── package-lock.json            # Deterministic npm lockfile for build-time esbuild
 ├── docs/
 │   ├── design.md                # This document
+│   ├── upgrade-v2.1.3.md        # v2.1.2 -> v2.1.3 upgrade plan, architecture & acceptance criteria
 │   ├── upgrade-v2.1.0.md        # v2.0.0 -> v2.1.0 upgrade plan, benchmarks & acceptance criteria
 │   ├── improvement-plan.md      # v1.0.0 -> v2.0.0 audit & roadmap
 │   └── screenshots/             # Real UI screenshots referenced by README.md
@@ -77,7 +78,7 @@ Tiny-File-Browser/
 │   └── build.py                 # AST bundler + esbuild compiler + pre-gzip emitter (--check, --stats)
 ├── tests/                       # Modular unit, subprocess integration & Playwright E2E suites (incl. test_e2e_browser.py)
 ├── test_file_browser.py         # Unittest discovery entrypoint
-└── file_browser.py              # Auto-generated standalone single-file distribution (~131.0 KB, ~43.4 KB gzip)
+└── file_browser.py              # Auto-generated standalone single-file distribution (~135.0 KB, ~46.1 KB gzip)
 ```
 
 ### Bundling Pipeline (`scripts/build.py`)
@@ -116,7 +117,7 @@ flowchart TD
 
 ### 5.1 Transport & Caching Optimizations
 - **`TCP_NODELAY`:** `FileBrowserHandler.disable_nagle_algorithm = True` avoids Nagle / Delayed ACK pauses on HTTP/1.1 keep-alive connections.
-- **SPA shell negotiation:** `send_shell_response()` serves pre-gzipped bytes (`~19.4 KB`) when `Accept-Encoding` allows `gzip` (RFC 9110 `q=0` respected), sets representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and replies `304 Not Modified` (`0 B`) on matching `If-None-Match` (`exact`, weak `W/`, comma list, or `*`).
+- **SPA shell negotiation:** `send_shell_response()` serves pre-gzipped bytes (`~22.4 KB`) when `Accept-Encoding` allows `gzip` (RFC 9110 `q=0` respected), sets representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and replies `304 Not Modified` (`0 B`) on matching `If-None-Match` (`exact`, weak `W/`, comma list, or `*`).
 - **Dynamic JSON gzip:** `send_json()` gzips JSON payloads `>= 1,024 B` (`compresslevel=6, mtime=0`) when accepted and strictly smaller, setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`.
 - **2-RTT boot sequence:** SPA bootstrap calls `GET /_tfb/api/list?path=...&include_info=1` once (reusing a single `disk_usage_info()` call) instead of serializing `/_tfb/api/info` before `/_tfb/api/list`.
 
@@ -166,7 +167,7 @@ Each UI requirement is tagged with the version in which it was introduced or rev
 - Read-only mode hides `#write-controls`, keeping the remaining toolbar row cleanly single-line across all tested widths (`920px` → `360px`).
 
 ### 6.3 Table Scroll-Overflow Cues & Visible Range (`v2.1.2`)
-- **Zero-overlay edge shadows (`src/tfb/static/index.html`, `app.css`):** An outer `.table-shell` (`#table-shell`) frames `.table-wrap` and renders `pointer-events: none` top/bottom edge fade shadows (`.table-shell::before` / `::after`, toggled via `.can-scroll-up` / `.can-scroll-down`). CSS custom properties `--thead-h`, `--vscroll-w`, and `--hscroll-h` keep the top shadow flush beneath the sticky `<thead>` and ensure both shadows stop cleanly before vertical/horizontal scrollbars with zero floating pills obstructing file rows.
+- **Zero-overlay edge shadows (`src/tfb/static/index.html`, `app.css`):** An outer `.table-shell` (`#table-shell`) frames `.table-wrap` and renders `pointer-events: none` top/bottom edge fade shadows (`.table-shell::before` / `::after`, toggled via `.can-scroll-up` / `.can-scroll-down`). CSS custom properties `--thead-h`, `--vscroll-w`, and `--hscroll-h` keep the top shadow flush beneath the sticky `<thead>` and ensure both shadows stop cleanly before vertical/horizontal scrollbars with zero persistent scroll-overflow floating pills obstructing file rows (transient upload status and toasts live inside the collapsible bottom-right `#floating-dock`; see §6.6).
 - **Cross-browser thin scrollbar (`app.css`):** Always-visible `10px` rounded scrollbar styled for both light and dark themes (`::-webkit-scrollbar` with `@supports not selector(::-webkit-scrollbar)` Firefox `scrollbar-width: thin` fallback) so vertical/horizontal overflow stays discoverable on systems that otherwise hide overlay scrollbars.
 - **Conditional footer range (`app.js`):** A `requestAnimationFrame`-throttled `O(log N)` binary-search tracker (`updateTableScrollIndicators()`, triggered on passive `scroll`, `ResizeObserver`, `renderTable()`, `loadDirectory()`, `updateBulkBar()`, and `window.resize`) updates `#footer-stats` to `Showing X–Y of N items (...)` only when vertically overflowing, keeping the plain `N items (...)` summary unchanged when all entries fit on screen.
 
@@ -179,6 +180,13 @@ Each UI requirement is tagged with the version in which it was introduced or rev
 - **Single-row desktop header (`> 680px`):** `.modal-title-group` (`flex: 1 1 0; min-width: 0`) stacks `#preview-title` above `#preview-meta` with single-line ellipsis truncation, descender-safe `line-height: 1.35` (`1.25` for meta), and hover `title` tooltips (`src/tfb/static/app.js`), while `.modal-actions` and `×` stay `flex: 0 0 auto; flex-wrap: nowrap;` on a single horizontal row regardless of filename length.
 - **Mobile header (`<= 680px`):** Uses CSS flex `order` to keep `#preview-title`/`#preview-meta` and `×` pinned on Row 1 top-right while `.modal-actions` wraps cleanly onto Row 2 with zero horizontal overflow.
 
+### 6.6 Zero-Shift Selection Bar, Collapsible Upload Dock, Honest Sizing & Unified Modals (`v2.1.3`)
+- **Three-zone zero-collision spatial layout:** Moves `#bulk-bar` out of `.toolbar-panel` into `#table-shell` overlaying `<thead>` right of sticky `th.check-cell` (`0px` layout shift, dynamic `--check-w`, `39px` `--thead-h` fallback, `visibility: hidden` on obscured `thead` controls, `flex-wrap: nowrap` compaction down to `360px`). Combines `#toast-container` (`:empty { display: none; }`) above `#upload-status` inside a bottom-right `#floating-dock` (`right: 16px; bottom: 40px; z-index: 35`, `right: 12px` at `<= 480px`), strictly above single-line `.app-footer` and beneath `.dropdown-panel` (`z-index: 40`).
+- **Collapsible upload dock & FIFO queue:** Starts expanded with `border-radius: 12px` in both expanded and `.is-collapsed` states (preserving full-width bottom `4px` `<progress>` bar with separate `::-webkit-progress-bar`, `::-webkit-progress-value`, and `::-moz-progress-bar` rule blocks). Active-upload `×` idempotently collapses instead of hiding active Cancel controls; `createEmptyDirs(emptyDirs, targetDir, signal)` honors captured `targetDir`, reports HTTP/network failures, and aborts on Cancel; overlapping uploads serialize FIFO in `try / finally` with cumulative session reporting and honest `0 B` / empty-folder-only summaries.
+- **Honest selection & footer statistics:** Pure-frontend classification via `state.selectedMeta` never displays partial byte sums when folders or unknown-size entries (broken/escaped symlinks, `kind === "other"`) are selected; `#bulk-summary.title` retains the full summary and subtotal note. Single-line `.app-footer` (ellipsis + `title`) omits `0 B` on folder-only views and labels `files: <size>` / `other`.
+- **Selection ergonomics:** `syncSelectAllState()` keeps `#select-all` `checked` and `indeterminate` synchronized across all selection paths; Shift+Click clamps indices safely after filtering/toggling; `Escape` closes open dropdowns before clearing selection; `prefers-reduced-motion: reduce` disables `bulkBarIn` and `dockIn`.
+- **Unified confirmation modal & zero native dialogs:** Replaces `window.confirm()` on delete with themed `<dialog id="confirm-dialog" class="modal compact-modal">` (`.button.danger-primary`, safe Cancel default focus, symlink-first delete copy, `kind === "dir"` bulk recursive hint, real single-item name on 1-item bulk delete, `close`-event cleanup, and `hasOpenModal()` shortcut/`Escape` isolation). Hardens `openPrompt()` (`readOnly` mode + `close`-event cleanup) and replaces `window.prompt()` in `copyText()` with a modal-aware two-tier fallback (topmost open `<dialog>` `<textarea>` + `execCommand("copy")`, then read-only `openPrompt()`). Zero native `confirm`/`prompt`/`alert` calls remain in `src/tfb/static/app.js`. See [docs/upgrade-v2.1.3.md](upgrade-v2.1.3.md).
+
 ---
 
 ## 7. Versioning & Branching Policy
@@ -186,7 +194,7 @@ Each UI requirement is tagged with the version in which it was introduced or rev
 - Follows [Semantic Versioning](https://semver.org/):
   - `VERSION` file is the single source of truth.
   - `scripts/build.py` enforces parity between `VERSION`, `src/tfb/config.py:__version__`, and bundled `file_browser.py:__version__`.
-  - Releases are documented in `CHANGELOG.md` and tagged with annotated SemVer tags on `main` (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, ...).
+  - Releases are documented in `CHANGELOG.md` and tagged with annotated SemVer tags on `main` (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, ...).
 - Uses a **unified permanent `dev` branch** workflow (no per-version branch proliferation):
   - All development and verification occurs on `dev`.
   - Once verified, `dev` is merged into `main` via Pull Request.

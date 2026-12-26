@@ -101,33 +101,19 @@
                     </label>
                 </div>
             </div>
-
-            <div id="bulk-bar" class="bulk-bar" hidden>
-                <span id="bulk-summary" class="bulk-summary">0 selected</span>
-                <div class="bulk-actions">
-                    <button class="button compact-btn" id="bulk-zip-btn" type="button">Download ZIP</button>
-                    <button class="button compact-btn write-only" id="bulk-move-btn" type="button">Move</button>
-                    <button class="button compact-btn write-only" id="bulk-copy-btn" type="button">Copy</button>
-                    <button class="button compact-btn danger write-only" id="bulk-delete-btn" type="button">Delete</button>
-                    <button class="button compact-btn" id="bulk-clear-btn" type="button">Clear</button>
-                </div>
-            </div>
-
-            <div id="upload-status" class="upload-status" hidden>
-                <div class="status-line">
-                    <span id="upload-label">Preparing upload</span>
-                    <span id="upload-speed" class="upload-speed"></span>
-                    <div class="upload-status-actions">
-                        <button class="button compact-btn danger" id="cancel-upload-btn" type="button" hidden>Cancel</button>
-                        <button class="icon-button" id="close-upload-status" type="button" aria-label="Close upload status">&times;</button>
-                    </div>
-                </div>
-                <progress id="upload-progress" value="0" max="100"></progress>
-                <ul id="upload-results" class="upload-results"></ul>
-            </div>
         </section>
 
         <div class="table-shell" id="table-shell">
+            <div id="bulk-bar" class="bulk-bar" hidden>
+                <span id="bulk-summary" class="bulk-summary">0 selected</span>
+                <div class="bulk-actions">
+                    <button class="button compact-btn" id="bulk-zip-btn" type="button"><span><span class="bulk-zip-prefix">Download </span>ZIP</span></button>
+                    <button class="button compact-btn write-only" id="bulk-move-btn" type="button">Move</button>
+                    <button class="button compact-btn write-only" id="bulk-copy-btn" type="button">Copy</button>
+                    <button class="button compact-btn danger write-only" id="bulk-delete-btn" type="button">Delete</button>
+                    <button class="button compact-btn" id="bulk-clear-btn" type="button" title="Clear selection (Esc)" aria-label="Clear selection"><span class="bulk-clear-label">Clear</span><span class="bulk-clear-icon" aria-hidden="true">&times;</span></button>
+                </div>
+            </div>
             <div class="table-wrap" id="table-wrap">
                 <table class="file-table" id="file-table">
                     <colgroup>
@@ -209,6 +195,22 @@
         </form>
     </dialog>
 
+    <!-- Confirmation Dialog (Delete / Destructive Actions) -->
+    <dialog id="confirm-dialog" class="modal compact-modal">
+        <div class="modal-header">
+            <strong id="confirm-title">Confirm</strong>
+            <button class="icon-button" id="confirm-cancel-x" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p id="confirm-message" class="confirm-message"></p>
+            <p id="confirm-hint" class="muted-meta" hidden></p>
+        </div>
+        <div class="modal-footer">
+            <button class="button" id="confirm-cancel-btn" type="button">Cancel</button>
+            <button class="button primary" id="confirm-submit-btn" type="button">Confirm</button>
+        </div>
+    </dialog>
+
     <!-- Shortcuts Dialog -->
     <dialog id="help-dialog" class="modal compact-modal">
         <div class="modal-header">
@@ -236,8 +238,30 @@
     <!-- Floating Breadcrumb Overflow Menu -->
     <div id="crumb-menu" class="dropdown-panel menu-popover" role="menu" hidden></div>
 
-    <!-- Toast Container -->
-    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+    <!-- Unified Bottom-Right Floating Dock (Toasts + Collapsible Upload Tray) -->
+    <div id="floating-dock" class="floating-dock">
+        <div id="toast-container" class="toast-container" aria-live="polite"></div>
+        <section id="upload-status" class="upload-status" data-state="idle" hidden aria-label="Upload status">
+            <div class="upload-header" id="upload-header">
+                <span class="upload-dot" aria-hidden="true"></span>
+                <div class="upload-title-group">
+                    <span id="upload-label" class="upload-label">Preparing upload</span>
+                    <span id="upload-speed" class="upload-speed"></span>
+                </div>
+                <div class="upload-status-actions">
+                    <button class="button compact-btn danger" id="cancel-upload-btn" type="button" hidden>Cancel</button>
+                    <button class="icon-button" id="upload-collapse-btn" type="button" aria-expanded="true" aria-controls="upload-body" title="Collapse" aria-label="Collapse upload panel">
+                        <svg class="ui-icon upload-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                    </button>
+                    <button class="icon-button" id="close-upload-status" type="button" title="Close" aria-label="Close upload status">&times;</button>
+                </div>
+            </div>
+            <progress id="upload-progress" value="0" max="100"></progress>
+            <div id="upload-body" class="upload-body">
+                <ul id="upload-results" class="upload-results"></ul>
+            </div>
+        </section>
+    </div>
 
     <script>
 /*__APP_JS__*/

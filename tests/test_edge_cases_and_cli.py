@@ -47,11 +47,19 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         compiled_dev_html = build_mod.compile_shell_html(index_raw, css_raw, js_raw, tfb.APP_NAME, tfb.__version__)
         self.assertEqual(compiled_dev_html, bundle_html)
 
+        import re
+
         self.assertIn("[hidden]{display:none!important}", bundle_html)
         self.assertIn("Wrap: On", bundle_html)
         self.assertNotIn("<select", bundle_html)
         self.assertIn('id="conflict-dropdown"', bundle_html)
         self.assertIn("dropdown-panel", bundle_html)
+        self.assertIn('id="confirm-dialog"', bundle_html)
+        self.assertIn('id="floating-dock"', bundle_html)
+
+        js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", js_raw)
+        native_calls = re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments)
+        self.assertEqual(native_calls, [], f"Unexpected native browser dialogs in app.js: {native_calls}")
 
     def test_breadcrumbs_preview_kind_and_inspect_entry_variants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
