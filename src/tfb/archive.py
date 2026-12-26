@@ -2,15 +2,132 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import io
 import os
 from pathlib import Path
+import re
 import stat as _stat
 import tarfile
 import time
 import zipfile
 
 from .fs import _is_within_root
+
+
+_ARCHIVE_CTRL_ILLEGAL_RE = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]+')
+_ARCHIVE_SEP_RE = re.compile(r"[\s\-_]+")
+_ARCHIVE_MAX_BASENAME = 80
+_ARCHIVE_MORE_RE = re.compile(r"^(.*?)(\+\d+more)$")
+
+
+def _sanitize_archive_token(raw: str, max_len: int) -> str:
+    """Sanitize a filename/folder segment for safe cross-platform archive names."""
+    if max_len <= 0:
+        return ""
+    cleaned = _ARCHIVE_CTRL_ILLEGAL_RE.sub("-", raw)
+    cleaned = _ARCHIVE_SEP_RE.sub("-", cleaned)
+    cleaned = cleaned.strip(".-_")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip(".-_")
+    return cleaned
+
+
+def _archive_item_token(path: Path, max_len: int) -> str:
+    """Extract a readable token for one selected entry (dirs keep full name, files use stem)."""
+    name = path.name
+    if path.is_dir():
+        raw = name
+    else:
+        stem = path.stem
+        raw = stem if stem and stem not in (".", "..") else name.lstrip(".")
+        if name.startswith(".") and name.count(".") == 1:
+            raw = name.lstrip(".")
+    return _sanitize_archive_token(raw, max_len)
+
+
+def build_archive_basename(
+    root: Path,
+    targets: list[Path],
+    now: _dt.datetime | None = None,
+) -> str:
+    """Build a descriptive, filesystem-safe archive basename (without extension)."""
+    root_resolved = root.resolve()
+    if not targets:
+        return _sanitize_archive_token(root_resolved.name or "files", _ARCHIVE_MAX_BASENAME) or "files"
+
+    if len(targets) == 1:
+        single = targets[0]
+        try:
+            if single.resolve() == root_resolved:
+                return root_resolved.name or "root"
+        except OSError:
+            pass
+        return single.name
+
+    ordered = sorted(targets, key=lambda p: (not p.is_dir(), p.name.lower(), str(p).lower()))
+
+    parent_dirs: list[str] = []
+    for item in ordered:
+        try:
+            parent_dirs.append(str(item.parent.resolve()))
+        except OSError:
+            parent_dirs.append(str(root_resolved))
+    try:
+        common_dir = Path(os.path.commonpath(parent_dirs)).resolve()
+    except (ValueError, OSError):
+        common_dir = root_resolved
+    if not _is_within_root(root_resolved, common_dir) or common_dir == root_resolved:
+        context_raw = root_resolved.name or "files"
+    else:
+        context_raw = common_dir.name or root_resolved.name or "files"
+    context = _sanitize_archive_token(context_raw, 24)
+
+    count = len(ordered)
+    if count == 2:
+        t1 = _archive_item_token(ordered[0], 18)
+        t2 = _archive_item_token(ordered[1], 18)
+        if t1 and t2 and t1.lower() != t2.lower() and len(t1) + len(t2) + 1 <= 28:
+            items_part = f"{t1}_{t2}"
+        elif t1:
+            items_part = f"{t1}+1more"
+        else:
+            items_part = "2-items"
+    else:
+        t1 = _archive_item_token(ordered[0], 22)
+        items_part = f"{t1}+{count - 1}more" if t1 else f"{count}-items"
+
+    stamp = (now or _dt.datetime.now()).strftime("%Y%m%d-%H%M")
+    parts = [p for p in (context, items_part, stamp) if p]
+    basename = "_".join(parts)
+    if len(basename) <= _ARCHIVE_MAX_BASENAME:
+        return basename
+
+    # Trim context first (down to empty), then leading token before +Nmore.
+    excess = len(basename) - _ARCHIVE_MAX_BASENAME
+    if context:
+        if len(context) + 1 <= excess:
+            context = ""
+        else:
+            context = context[: len(context) - excess].strip(".-_")
+        parts = [p for p in (context, items_part, stamp) if p]
+        basename = "_".join(parts)
+
+    if len(basename) > _ARCHIVE_MAX_BASENAME:
+        overflow = len(basename) - _ARCHIVE_MAX_BASENAME
+        match = _ARCHIVE_MORE_RE.match(items_part)
+        if match:
+            lead, suffix = match.group(1), match.group(2)
+            new_lead_len = max(0, len(lead) - overflow)
+            lead = lead[:new_lead_len].strip(".-_")
+            items_part = f"{lead}{suffix}" if lead else suffix.lstrip("+")
+        else:
+            keep = max(1, len(items_part) - overflow)
+            items_part = items_part[:keep].strip(".-_") or f"{count}-items"
+        parts = [p for p in (context, items_part, stamp) if p]
+        basename = "_".join(parts)
+
+    return basename
 
 
 class ChunkedStreamWriter(io.RawIOBase):

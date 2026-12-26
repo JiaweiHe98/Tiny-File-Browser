@@ -18,9 +18,10 @@ import socket
 import sys
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
-from .archive import stream_tar_archive, stream_zip_archive
+from .archive import build_archive_basename, stream_tar_archive, stream_zip_archive
 from .assets import get_shell_asset
 from .config import APP_NAME, INTERNAL_PREFIX, ServerConfig, __version__
+from .exif import extract_image_exif
 from .fs import (
     breadcrumbs_for,
     compute_sha256,
@@ -30,6 +31,8 @@ from .fs import (
     list_directory,
     make_etag,
     parse_range_header,
+    plan_copy_operations,
+    plan_move_operations,
     resolve_browse_path,
     resolve_entry_path,
     safe_child,
@@ -105,7 +108,7 @@ def _etag_matches(if_none_match: str, etag: str) -> bool:
 
 
 class FileBrowserHandler(BaseHTTPRequestHandler):
-    """HTTP/1.1 handler for Tiny File Browser v2.1.3."""
+    """HTTP/1.1 handler for Tiny File Browser v2.2.0."""
 
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -284,6 +287,9 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == f"{INTERNAL_PREFIX}/api/text":
             self.api_text(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/exif":
+            self.api_exif(query, head_only=head_only)
             return
 
         if parsed.path.startswith(f"{INTERNAL_PREFIX}/download"):
@@ -571,6 +577,23 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             head_only=head_only,
         )
 
+    def api_exif(self, query: dict[str, list[str]], head_only: bool = False) -> None:
+        raw_path = query.get("path", [""])[0]
+        target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+        if target is None:
+            self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
+            return
+        if not target.exists() or not target.is_file():
+            self.send_json({"ok": False, "error": "file not found"}, HTTPStatus.NOT_FOUND, head_only=head_only)
+            return
+        meta = extract_image_exif(target)
+        payload: dict[str, object] = {
+            "ok": True,
+            "path": display_path_for(self.root, target),
+        }
+        payload.update(meta)
+        self.send_json(payload, head_only=head_only)
+
     def api_save_text(self) -> None:
         payload = self.read_json_body()
         if payload is None:
@@ -688,44 +711,37 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": "destination must be an existing directory"}, HTTPStatus.BAD_REQUEST)
             return
 
-        moved: list[str] = []
-        touched_parents: set[Path] = {dest_dir}
-        for raw in sources_raw:
-            entry = resolve_entry_path(self.root, str(raw), follow_symlinks=self.cfg.follow_symlinks)
-            if entry is None:
-                self.send_json({"ok": False, "error": f"path outside root: {raw}"}, HTTPStatus.FORBIDDEN)
-                return
-            if entry == self.root:
-                self.send_json({"ok": False, "error": "cannot move the browse root"}, HTTPStatus.BAD_REQUEST)
-                return
-            if not entry.exists() and not entry.is_symlink():
-                self.send_json({"ok": False, "error": f"path does not exist: {raw}"}, HTTPStatus.NOT_FOUND)
-                return
-            target = dest_dir / entry.name
-            if target == entry:
-                continue
-            # Prevent moving a directory into itself or one of its descendants.
-            if not entry.is_symlink() and entry.is_dir():
-                try:
-                    dest_dir.resolve().relative_to(entry.resolve())
-                    self.send_json({"ok": False, "error": f"cannot move folder '{entry.name}' into itself"}, HTTPStatus.BAD_REQUEST)
-                    return
-                except ValueError:
-                    pass
-            if target.exists() or target.is_symlink():
-                self.send_json({"ok": False, "error": f"'{entry.name}' already exists in destination"}, HTTPStatus.CONFLICT)
-                return
-            try:
-                touched_parents.add(entry.parent)
-                shutil.move(str(entry), str(target))
-                moved.append(display_path_for(self.root, target))
-            except OSError as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
-                return
+        operations, err = plan_move_operations(
+            self.root,
+            dest_dir,
+            sources_raw,
+            follow_symlinks=self.cfg.follow_symlinks,
+        )
+        if err is not None:
+            code, message = err
+            self.send_json({"ok": False, "error": message}, HTTPStatus(code))
+            return
 
-        self.send_json({"ok": True, "moved": moved, "count": len(moved)})
-        for parent in touched_parents:
-            self.broadcast_change("move", parent)
+        moved: list[str] = []
+        touched_parents: set[Path] = set()
+        error_exc: OSError | None = None
+        try:
+            for entry, target in operations:
+                src_parent = entry.parent
+                shutil.move(str(entry), str(target))
+                touched_parents.add(src_parent)
+                touched_parents.add(dest_dir)
+                moved.append(display_path_for(self.root, target))
+        except OSError as exc:
+            error_exc = exc
+        finally:
+            if error_exc is not None:
+                self.send_json({"ok": False, "error": str(error_exc)}, HTTPStatus.FORBIDDEN)
+            else:
+                self.send_json({"ok": True, "moved": moved, "count": len(moved)})
+            if moved:
+                for parent in touched_parents:
+                    self.broadcast_change("move", parent)
 
     def api_copy(self) -> None:
         payload = self.read_json_body()
@@ -744,43 +760,38 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": "destination must be an existing directory"}, HTTPStatus.BAD_REQUEST)
             return
 
+        entries, err = plan_copy_operations(
+            self.root,
+            dest_dir,
+            sources_raw,
+            follow_symlinks=self.cfg.follow_symlinks,
+        )
+        if err is not None:
+            code, message = err
+            self.send_json({"ok": False, "error": message}, HTTPStatus(code))
+            return
+
         copied: list[str] = []
-        for raw in sources_raw:
-            entry = resolve_entry_path(self.root, str(raw), follow_symlinks=self.cfg.follow_symlinks)
-            if entry is None:
-                self.send_json({"ok": False, "error": f"path outside root: {raw}"}, HTTPStatus.FORBIDDEN)
-                return
-            if entry == self.root:
-                self.send_json({"ok": False, "error": "cannot copy the browse root"}, HTTPStatus.BAD_REQUEST)
-                return
-            if not entry.exists() and not entry.is_symlink():
-                self.send_json({"ok": False, "error": f"path does not exist: {raw}"}, HTTPStatus.NOT_FOUND)
-                return
-            if not entry.is_symlink() and entry.is_dir():
-                try:
-                    dest_dir.resolve().relative_to(entry.resolve())
-                    self.send_json({"ok": False, "error": f"cannot copy folder '{entry.name}' into itself"}, HTTPStatus.BAD_REQUEST)
-                    return
-                except ValueError:
-                    pass
-            target = unique_path(dest_dir / entry.name)
-            try:
+        error_exc: OSError | None = None
+        try:
+            for entry in entries:
+                target = unique_path(dest_dir / entry.name)
                 if entry.is_symlink():
                     os.symlink(os.readlink(entry), target)
                 elif entry.is_dir():
                     shutil.copytree(entry, target, symlinks=True)
-                elif entry.is_file():
-                    shutil.copy2(entry, target)
                 else:
-                    self.send_json({"ok": False, "error": f"unsupported entry type: {entry.name}"}, HTTPStatus.BAD_REQUEST)
-                    return
+                    shutil.copy2(entry, target)
                 copied.append(display_path_for(self.root, target))
-            except OSError as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
-                return
-
-        self.send_json({"ok": True, "copied": copied, "count": len(copied)})
-        self.broadcast_change("copy", dest_dir)
+        except OSError as exc:
+            error_exc = exc
+        finally:
+            if error_exc is not None:
+                self.send_json({"ok": False, "error": str(error_exc)}, HTTPStatus.FORBIDDEN)
+            else:
+                self.send_json({"ok": True, "copied": copied, "count": len(copied)})
+            if copied:
+                self.broadcast_change("copy", dest_dir)
 
     def api_delete(self) -> None:
         payload = self.read_json_body()
@@ -977,7 +988,7 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             return
         fmt = query.get("format", ["zip"])[0].lower()
         compress = query.get("compress", ["0"])[0] in ("1", "true", "yes")
-        archive_name = target.name if target != self.root else (self.root.name or "root")
+        archive_name = build_archive_basename(self.root, [target])
         self._send_archive([target], archive_name, fmt=fmt, compress=compress, head_only=head_only)
 
     def api_archive_post(self) -> None:
@@ -1000,7 +1011,7 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": f"path does not exist: {raw}"}, HTTPStatus.NOT_FOUND)
                 return
             targets.append(resolved)
-        archive_name = targets[0].name if len(targets) == 1 else f"{self.root.name or 'files'}-selection"
+        archive_name = build_archive_basename(self.root, targets)
         self._send_archive(targets, archive_name, fmt=fmt, compress=compress, head_only=False)
 
     def _send_archive(
@@ -1021,11 +1032,19 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             ext = ".tar.gz" if compress else ".tar"
             mime = "application/gzip" if compress else "application/x-tar"
 
+        ascii_raw = "".join(
+            ch if (32 <= ord(ch) < 127 and ch not in '"\\;') else "_"
+            for ch in base_name
+        )
+        ascii_fallback = ascii_raw.strip(" ._") or "archive"
         filename_encoded = quote(f"{base_name}{ext}")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", mime)
         self.send_header("Transfer-Encoding", "chunked")
-        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{filename_encoded}")
+        self.send_header(
+            "Content-Disposition",
+            f'attachment; filename="{ascii_fallback}{ext}"; filename*=UTF-8\'\'{filename_encoded}',
+        )
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if head_only:
@@ -1272,6 +1291,9 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
     # ---- WebSocket ----
 
     def broadcast_change(self, action: str, path: Path) -> None:
+        watcher = getattr(self.server, "fs_watcher", None)
+        if watcher is not None:
+            watcher.mark_internal_change(path)
         hub = getattr(self.server, "ws_hub", None)
         if hub is not None:
             hub.broadcast({
@@ -1296,6 +1318,7 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
         hub = getattr(self.server, "ws_hub", None)
+        watcher = getattr(self.server, "fs_watcher", None)
         client = WebSocketClient(self.request)
         if hub is not None:
             hub.add(client)
@@ -1312,9 +1335,18 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
                     break
                 if opcode == 9:
                     client.send_frame(bytes(frame["payload"]), opcode=10)  # type: ignore[arg-type]
+                elif opcode == 1 and watcher is not None:
+                    try:
+                        msg = json.loads(bytes(frame["payload"]).decode("utf-8"))  # type: ignore[arg-type]
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(msg, dict) and msg.get("type") == "watch":
+                        watcher.set_client_watch(client, str(msg.get("path", "/")))
         except (OSError, ValueError):
             pass
         finally:
+            if watcher is not None:
+                watcher.remove_client(client)
             if hub is not None:
                 hub.remove(client)
             client.close()

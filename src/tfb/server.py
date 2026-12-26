@@ -13,6 +13,7 @@ import threading
 import time
 
 from .config import ServerConfig
+from .watcher import DirectoryWatcher
 from .ws import WebSocketHub
 
 try:
@@ -137,10 +138,24 @@ class ReusableTCPServer(socketserver.ThreadingTCPServer):
         self.address_family = address_family
         self.config = config
         self.ws_hub = WebSocketHub(ping_interval=config.ws_ping_interval)
+        self.fs_watcher = DirectoryWatcher(
+            config.root,
+            self._on_external_fs_change,
+            follow_symlinks=config.follow_symlinks,
+        )
+        self.fs_watcher.start()
         self._activity_lock = threading.Lock()
         self.last_activity = time.monotonic()
         self.active_transfers = 0
         super().__init__(server_address, handler_class)
+
+    def _on_external_fs_change(self, action: str, rel_path: str) -> None:
+        self.ws_hub.broadcast({
+            "type": "changed",
+            "action": action,
+            "path": rel_path,
+            "client_id": "",
+        })
 
     def touch_activity(self) -> None:
         with self._activity_lock:
@@ -163,8 +178,14 @@ class ReusableTCPServer(socketserver.ThreadingTCPServer):
             return time.monotonic() - self.last_activity
 
     def shutdown(self) -> None:
+        self.fs_watcher.stop()
         self.ws_hub.close_all()
         super().shutdown()
+
+    def server_close(self) -> None:
+        self.fs_watcher.stop()
+        self.ws_hub.close_all()
+        super().server_close()
 
 
 def start_idle_watchdog(server: ReusableTCPServer, timeout_seconds: float) -> threading.Thread | None:
