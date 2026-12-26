@@ -1,6 +1,6 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.1.2`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.1.3`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 [Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
@@ -12,7 +12,7 @@ Navigate effortlessly with the unified directory address bar (crisp SVG up-one-f
 ![Main file browser view with unified address bar and custom dropdown](docs/screenshots/main-view.png)
 
 ### Multi-Select Bulk Actions & Row Action Menu
-Select individual items or ranges (`Shift+Click`) for bulk streaming ZIP downloads, move, copy, or delete, and access per-item tools (`Preview`, `Download`, `Copy curl command`, `SHA-256 checksum`, `Rename`, `Move`, `Copy`, `Delete`).
+Select individual items or ranges (`Shift+Click`) using the zero-shift table-header bulk bar (with indeterminate Select All, honest mixed folder/file counts, and compact narrow-screen controls) for bulk streaming ZIP downloads, move, copy, or delete, and access per-item tools (`Preview`, `Download`, `Copy curl command`, `SHA-256 checksum`, `Rename`, `Move`, `Copy`, `Delete`).
 
 ![Multi-select bulk action bar and row action menu](docs/screenshots/bulk-and-actions.png)
 
@@ -30,15 +30,15 @@ Toggle between Light and Dark themes anytime with the header Sun/Moon button (`#
 
 ## Highlights
 
-- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~131.0 KB` on disk, `~43.4 KB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
-- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~19.4 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs instead of 3), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY` (`disable_nagle_algorithm = True`).
+- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~135.0 KB` on disk, `~46.1 KB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
+- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~22.4 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs instead of 3), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY` (`disable_nagle_algorithm = True`).
 - **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
 - **Fast resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, `If-Range`, and POSIX zero-copy `os.sendfile()` support (`curl -C -`, `wget -c`, `aria2c`, browser resume).
 - **Zero-temp-disk streaming archives:** Stream any folder or multi-selection as `.zip` (`ZIP_STORED` default for wire-speed VPN transfer, or `ZIP_DEFLATED`) or `.tar`/`.tar.gz` over HTTP chunked encoding without writing temporary archives to remote disk.
-- **Safe atomic uploads:** Concurrent per-file streaming upload queue with progress bar, speed, ETA, cancel button, persistent conflict policy (`Rename` / `Overwrite` / `Skip`), empty-folder support, and `Ctrl+V` clipboard upload. Interrupted uploads clean up sibling `.tfb-tmp-*` files automatically—zero partial files left behind.
+- **Safe atomic uploads & collapsible dock:** Bottom-right floating upload dock (shared with stacked toasts, collapsible tray, minimize-on-close while active, serialized FIFO multi-batch queue, speed, ETA, cancel button, persistent conflict policy `Rename` / `Overwrite` / `Skip`, empty-folder support, and `Ctrl+V` clipboard upload). Interrupted uploads clean up sibling `.tfb-tmp-*` files automatically—zero partial files left behind.
 - **In-browser quick preview & inline editor:** View text/code/logs (with `Head`/`Tail` toggles for files >512 KB and `Wrap: On/Off`), edit small files atomically (up to 2 MB), and preview images, PDFs, and range-seekable audio/video under strict CSP sandboxing.
 - **Symlink-safe & plain-HTTP hardened:** Deleting or renaming a symlink only touches the symlink itself (never its target directory); broken and outside-root symlinks are rendered safely without leaking external metadata; mutating `POST` endpoints enforce `Origin`/`Sec-Fetch-Site` CSRF checks, optional `--read-only` mode, and optional `--token auto` one-click URL login.
-- **Polished, responsive UI:** Monotonic `680px`/`480px` breakpoints that keep the toolbar and fixed table columns steady, non-obstructive table scroll-overflow shadows + thin scrollbars + `Showing X–Y of N` footer range, and a manual Light/Dark theme toggle with OS sync and zero-FOUC persistence.
+- **Polished, responsive UI with unified modals:** Zero-shift table-header bulk selection with honest mixed folder/file counts and single-line footer, monotonic `680px`/`480px` breakpoints, scroll-overflow shadows + thin scrollbars + `Showing X–Y of N` footer range, themed `#confirm-dialog` and plain-HTTP copy fallback (zero native browser dialogs), and manual Light/Dark theme toggle with zero-FOUC persistence.
 - **Scoped WebSocket live sync:** Thread-safe RFC 6455 hub with async broadcaster, Ping/Pong heartbeat, and per-directory refresh deduplicated by `client_id`.
 
 ---
@@ -193,6 +193,7 @@ python3 -m unittest test_file_browser.py
 ## Documentation
 
 - [Design Document](docs/design.md) — architecture, protocols, security model, bundler pipeline, and branching workflow
+- [v2.1.3 Upgrade Plan & Design Note](docs/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
 - [v2.1.0 Upgrade Plan & Design Note](docs/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan](docs/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`)

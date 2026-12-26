@@ -98,10 +98,10 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         bundle_gz = gzip.compress(bundle_bytes, compresslevel=9, mtime=0)
         asset = BUNDLE.get_shell_asset(BUNDLE.APP_NAME, BUNDLE.__version__)
 
-        # Regression ceilings from docs/upgrade-v2.1.0.md
-        self.assertLess(len(bundle_bytes), 135 * 1024, f"bundle exceeded 135 KB: {len(bundle_bytes)} B")
-        self.assertLess(len(bundle_gz), 45 * 1024, f"gzip wire exceeded 45 KB: {len(bundle_gz)} B")
-        self.assertLess(len(asset.gzip), 20 * 1024, f"shell gzip exceeded 20 KB: {len(asset.gzip)} B")
+        # Regression ceilings from docs/upgrade-v2.1.3.md
+        self.assertLess(len(bundle_bytes), 140 * 1024, f"bundle exceeded 140 KB: {len(bundle_bytes)} B")
+        self.assertLess(len(bundle_gz), 48 * 1024, f"gzip wire exceeded 48 KB: {len(bundle_gz)} B")
+        self.assertLess(len(asset.gzip), 24 * 1024, f"shell gzip exceeded 24 KB: {len(asset.gzip)} B")
 
         stats_proc = subprocess.run(
             [sys.executable, "-B", str(REPO_ROOT / "scripts" / "build.py"), "--stats"],

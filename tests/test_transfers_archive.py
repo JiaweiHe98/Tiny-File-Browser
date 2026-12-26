@@ -141,6 +141,16 @@ class TransferAndArchiveTests(ServerCase):
         self.assertTrue((self.root / "empty_a" / "empty_b").is_dir())
         self.assertEqual((self.root / "nested" / "big.bin").stat().st_size, len(large))
 
+    def test_multipart_upload_empty_dirs_only(self) -> None:
+        body, headers = self.multipart([
+            ("empty_dirs", None, json.dumps(["empty_only/nested"]).encode("utf-8")),
+        ])
+        s, _h, p = self.json_request("POST", "/_tfb/api/upload?path=/", body, headers)
+        self.assertEqual(s, 200)
+        self.assertTrue(p["ok"])
+        self.assertTrue(p.get("created_dirs"), f"Expected created_dirs in response: {p}")
+        self.assertTrue((self.root / "empty_only" / "nested").is_dir())
+
     def test_streaming_zip_and_tar_folder_and_bulk_archives(self) -> None:
         proj = self.root / "project"
         (proj / "src").mkdir(parents=True)

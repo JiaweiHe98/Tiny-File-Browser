@@ -30,3 +30,7 @@ Before running `git commit` in a fresh environment or session:
 ## Branch & PR Workflow
 
 - Push changes to the `dev` branch (or a feature branch) and open a Pull Request into `main` rather than pushing directly to `main`, unless the user explicitly asks otherwise.
+
+## Release Screenshots (Mandatory on Version Changes)
+
+- Whenever the project version changes (e.g., updating `VERSION` / `src/tfb/config.py`), regenerate **all** UI screenshots referenced in `README.md` (`docs/screenshots/*.png`, currently `main-view.png`, `bulk-and-actions.png`, `shortcuts-modal.png`, and `dark-mode.png`) against the rebuilt `vX.Y.Z` bundle so every screenshot matches the new version badge and current UI.

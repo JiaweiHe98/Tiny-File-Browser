@@ -5,6 +5,41 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.3] - 2026-12-25
+
+### Added
+- **Table-header contextual selection bar (`src/tfb/static/index.html`, `app.css`, `app.js`):**
+  - Moved `#bulk-bar` out of `.toolbar-panel` into `#table-shell`, overlaying `<thead>` flush right of sticky `#select-all` (`--check-w`, `39px` `--thead-h` fallback, synchronous `updateTableScrollIndicators()`, `visibility: hidden` on obscured sort/resize controls, seamless `#table-shell.has-selection thead th` tint) for `0px` layout shift.
+  - Added single-line narrow-screen compaction (`<= 680px` down to `360px`) via single-span `.bulk-zip-prefix` (`ZIP`), `.bulk-clear-label`/`.bulk-clear-icon` (`×`), `flex-wrap: nowrap`, and single-line ellipsis `#bulk-summary` with full summary in `title`.
+- **Google Drive-style collapsible bottom-right upload dock & unified toast stack (`src/tfb/static/index.html`, `app.css`, `app.js`):**
+  - Merged `#toast-container` and `#upload-status` into a shared `#floating-dock` (`right: 16px; bottom: 40px; z-index: 35`, `right: 12px` at `<= 480px`, `#toast-container:empty { display: none; }`) so toasts always stack `8px` above the upload tray, clear of single-line `.app-footer` and beneath `#row-menu` (`z-index: 40`).
+  - Added expand/collapse tray toggling (`#upload-collapse-btn` + non-button `#upload-header` click guard, `aria-expanded`, `border-radius: 12px` in both states to avoid clipping the `4px` `<progress>` bar, separate WebKit/Moz progress rules, semantic `data-state` colors `uploading`/`done`/`warn`/`error`, vertical `.upload-title-group`, and `prefers-reduced-motion` support).
+- **Unified custom confirmation modal (`src/tfb/static/index.html`, `app.css`, `app.js`):**
+  - Added `<dialog id="confirm-dialog" class="modal compact-modal">`, `.button.danger-primary`, `.confirm-message { overflow-wrap: anywhere; }`, `openConfirm()` with safe default focus on `Cancel` for destructive actions, unified `close`-event cleanup with re-entrancy guards on both `openConfirm()` and `openPrompt()` (plus `readOnly` support), and `hasOpenModal()` guarding global shortcuts.
+
+### Fixed
+- **Honest mixed folder/file selection sizing & footer stats (`src/tfb/static/app.js`, `app.css`):**
+  - Centralized selection mutations (`selectEntry`, `deselectPath`, `clearSelection`, `state.selectedMeta`) so filter/search transitions keep metadata and `preserveScroll` refreshes update/prune entries cleanly.
+  - Stopped summing partial bytes when folders or unknown-size items (broken/escaped symlinks, `other`) are selected; pure measurable files (including `0 B` empty files) show exact totals while mixed/unknown selections show honest counts with known-file subtotals in `title`.
+  - Updated `renderFooter()` to omit `0 B` on folder-only views, label `files: <size>`, classify unknown-size entries under `other`, and lock `.app-footer` to a single line (`~30.4px`) with ellipsis and hover `title`.
+- **`#select-all` sync, Shift+Click bounds & dropdown-first `Escape` (`src/tfb/static/app.js`):**
+  - Added `syncSelectAllState()` updating both `checked` and `indeterminate` across all selection paths.
+  - Clamped Shift+Click range indices to `[0, visible.length - 1]` and reset `lastCheckedIndex` on view/filter/sort/clear changes.
+  - Returned a boolean from `closeAllDropdowns()` so `Escape` closes open menus before clearing selection.
+- **Upload dock lifecycle & FIFO batch queue (`src/tfb/static/app.js`):**
+  - Active-upload `×` idempotently collapses the tray instead of hiding progress and `Cancel`.
+  - Hardened `createEmptyDirs(emptyDirs, targetDir, signal)` to honor each batch's captured `targetDir`, check HTTP/JSON errors, and abort cleanly via `AbortController`.
+  - Replaced overlapping upload resets with a serialized FIFO queue and session-wide accumulators inside `try/finally`, refreshing only matching directories, fixing empty-folder-only (`1 empty folder created`) and `0 B` regular file summaries (no `"0 B/s avg"`).
+- **Zero native browser dialogs (`src/tfb/static/app.js`):**
+  - Replaced `window.confirm()` in `deleteEntries()` with contextual `#confirm-dialog` copy (checking `kind === "symlink"` before `is_dir`, checking `kind === "dir"` for bulk recursive hints, and resolving real single-item names on 1-item bulk delete).
+  - Replaced `window.prompt()` in `copyText()` with a two-tier plain-HTTP fallback: off-screen `<textarea>` mounted inside the topmost open `<dialog>` (avoiding inert `document.body` when `#preview-dialog` is open) verified via `document.activeElement === ta && document.execCommand("copy")`, falling back to read-only `#prompt-dialog`.
+
+### Changed / Documentation
+- Regenerated all 4 `1280×800` screenshots in `docs/screenshots/` (`main-view.png`, `bulk-and-actions.png`, `shortcuts-modal.png`, `dark-mode.png`) against the rebuilt `v2.1.3` bundle (mandatory per `AGENTS.md`).
+- Expanded `tests/test_e2e_browser.py` (global native-dialog guard, `allow_console_errors`, `reduced_motion`, upload-idle close wait fix, `#confirm-dialog` migration, zero layout shift, 4-viewport collision/clipping, `#row-menu` overlap `elementFromPoint`, `700px` horizontal-scroll sticky `#select-all`, dark/light exact colors, indeterminate sync, Shift+Click clamp, honest size/footer matrix, non-blocking FIFO queue & synthetic `drop` empty dirs, and two-tier `copyText()`), plus static guards in `tests/test_edge_cases_and_cli.py` and `test_multipart_upload_empty_dirs_only` in `tests/test_transfers_archive.py`.
+- Synchronized `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py`, `tests/__init__.py`, `tests/test_fs_multipart.py`, `docs/design.md`, `README.md`, `CHANGELOG.md`, and `docs/upgrade-v2.1.3.md` to `v2.1.3` with exact metrics (`file_browser.py`: `135.0 KB` / `138,260 B` disk, `46.1 KB` / `47,257 B` `gzip -9` wire; cold shell: `22.4 KB` / `22,898 B` gzipped).
+- Updated regression ceilings in `tests/test_frontend_build_and_http.py` to `140 KB` disk / `48 KB` wire / `24 KB` cold shell gzip.
+
 ## [2.1.2] - 2026-12-24
 
 ### Added
