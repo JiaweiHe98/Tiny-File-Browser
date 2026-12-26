@@ -39,9 +39,11 @@ OUTPUT_FILE = REPO_ROOT / "file_browser.py"
 MODULE_ORDER = [
     "config.py",
     "fs.py",
+    "exif.py",
     "multipart.py",
     "archive.py",
     "ws.py",
+    "watcher.py",
     "http_handler.py",
     "server.py",
     "cli.py",
@@ -153,6 +155,17 @@ def minify_html(src: str) -> str:
             elif token.strip():
                 out.append(_WS_RUN_RE.sub(" ", token))
     return "".join(out).strip()
+
+
+def load_static_assets(static_dir: Path = STATIC_DIR) -> tuple[str, str, str]:
+    """Load index.html plus deterministically assembled css/*.css and single-IIFE js/*.js."""
+    index_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    css_files = sorted((static_dir / "css").glob("*.css"), key=lambda p: p.name)
+    js_files = sorted((static_dir / "js").glob("*.js"), key=lambda p: p.name)
+    app_css = "\n".join(p.read_text(encoding="utf-8") for p in css_files)
+    js_body = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
+    app_js = f'(function () {{\n"use strict";\n{js_body}\n}}());\n'
+    return index_html, app_css, app_js
 
 
 def compile_shell_html(
@@ -324,9 +337,7 @@ def build_bundle_with_stats() -> tuple[str, dict[str, object]]:
         sections.append((filename, body))
         module_sizes[filename] = mod_path.stat().st_size
 
-    index_html_raw = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    app_css_raw = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
-    app_js_raw = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    index_html_raw, app_css_raw, app_js_raw = load_static_assets(STATIC_DIR)
 
     _binary, esbuild_ver = resolve_esbuild_binary()
     index_html_min = minify_html(index_html_raw)

@@ -178,13 +178,168 @@ class TransferAndArchiveTests(ServerCase):
             self.assertIn("project/empty_dir", names)
 
         # POST multi-select ZIP
-        s_bulk, _hb, bulk_bytes = self.request(
+        s_bulk, hb, bulk_bytes = self.request(
             "POST",
             "/_tfb/api/archive",
             json.dumps({"paths": ["/project/src/main.py", "/notes.txt"], "format": "zip"}),
             {"Content-Type": "application/json"},
         )
         self.assertEqual(s_bulk, 200)
+        self.assertIn('filename="', hb["content-disposition"])
+        self.assertIn("filename*=UTF-8''", hb["content-disposition"])
+        self.assertNotIn("selection.zip", hb["content-disposition"])
         with zipfile.ZipFile(io.BytesIO(bulk_bytes), "r") as zf:
             self.assertEqual(set(zf.namelist()), {"main.py", "notes.txt"})
             self.assertEqual(zf.read("notes.txt"), b"hello")
+
+        # Dual Content-Disposition on GET zip / tar / tar.gz with Unicode folder name
+        uni_dir = self.root / "\u8d44\u6599"
+        uni_dir.mkdir()
+        (uni_dir / "a.txt").write_text("ok", encoding="utf-8")
+        from urllib.parse import quote
+        for qs, ext in (("?format=zip", ".zip"), ("?format=tar", ".tar"), ("?format=tar&compress=1", ".tar.gz")):
+            s_u, h_u, _b_u = self.request("GET", "/_tfb/archive/" + quote("\u8d44\u6599") + qs)
+            self.assertEqual(s_u, 200)
+            cd = h_u["content-disposition"]
+            self.assertIn(f'filename="archive{ext}"', cd)
+            self.assertIn(f"filename*=UTF-8''{quote(chr(0x8d44) + chr(0x6599) + ext)}", cd)
+
+    def test_build_archive_basename_matrix(self) -> None:
+        import datetime as _dt
+        from pathlib import Path
+        import tempfile
+        from .helpers import BUNDLE
+
+        fixed_now = _dt.datetime(2026, 12, 25, 19, 30)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "workspace"
+            root.mkdir()
+            docs = root / "docs"
+            docs.mkdir()
+            reports = root / "reports"
+            reports.mkdir()
+            q1 = reports / "q1.pdf"
+            q2 = reports / "q2.pdf"
+            q3 = reports / "q3.pdf"
+            q4 = reports / "q4.pdf"
+            q5 = reports / "q5.pdf"
+            for f in (q1, q2, q3, q4, q5):
+                f.write_text("x", encoding="utf-8")
+
+            # Single root / single folder / single file
+            self.assertEqual(BUNDLE.build_archive_basename(root, [root], now=fixed_now), "workspace")
+            self.assertEqual(BUNDLE.build_archive_basename(root, [docs], now=fixed_now), "docs")
+            self.assertEqual(BUNDLE.build_archive_basename(root, [q1], now=fixed_now), "q1.pdf")
+
+            # Empty targets fallback
+            self.assertEqual(BUNDLE.build_archive_basename(root, [], now=fixed_now), "workspace")
+
+            # 2 short distinct items (order-invariant)
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [q2, q1], now=fixed_now),
+                "reports_q1_q2_20261225-1930",
+            )
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [q1, q2], now=fixed_now),
+                "reports_q1_q2_20261225-1930",
+            )
+
+            # 2 long items -> +1more
+            long1 = reports / "annual-financial-summary.pdf"
+            long2 = reports / "executive-deck-final.pptx"
+            long1.write_text("1", encoding="utf-8")
+            long2.write_text("2", encoding="utf-8")
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [long1, long2], now=fixed_now),
+                "reports_annual-financial-s+1more_20261225-1930",
+            )
+
+            # 5 items -> +4more
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [q1, q2, q3, q4, q5], now=fixed_now),
+                "reports_q1+4more_20261225-1930",
+            )
+
+            # Recursive search across subdirs uses lowest common parent
+            logs = root / "logs"
+            (logs / "a").mkdir(parents=True)
+            (logs / "b").mkdir(parents=True)
+            (logs / "c").mkdir(parents=True)
+            la = logs / "a" / "err.log"
+            lb = logs / "b" / "out.log"
+            lc = logs / "c" / "sys.log"
+            for f in (la, lb, lc):
+                f.write_text("log", encoding="utf-8")
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [la, lb, lc], now=fixed_now),
+                "logs_err+2more_20261225-1930",
+            )
+
+            # Duplicate basenames across dirs -> +1more
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            na = root / "a" / "notes.txt"
+            nb = root / "b" / "notes.txt"
+            na.write_text("a", encoding="utf-8")
+            nb.write_text("b", encoding="utf-8")
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [na, nb], now=fixed_now),
+                "workspace_notes+1more_20261225-1930",
+            )
+
+            # Dotfile stem & illegal chars & Unicode & dir version dot kept
+            envf = root / ".env"
+            envf.write_text("A=1", encoding="utf-8")
+            vdir = root / "v2.1"
+            vdir.mkdir()
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [vdir, envf], now=fixed_now),
+                "workspace_v2.1_env_20261225-1930",
+            )
+            uni = root / "\u8d44\u6599"
+            uni.mkdir()
+            u1 = uni / "\u5b63\u5ea6\u62a5\u544a.pdf"
+            u2 = uni / "\u9884\u7b97\u8868.xlsx"
+            u1.write_text("1", encoding="utf-8")
+            u2.write_text("2", encoding="utf-8")
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [u1, u2], now=fixed_now),
+                "\u8d44\u6599_\u5b63\u5ea6\u62a5\u544a_\u9884\u7b97\u8868_20261225-1930",
+            )
+
+            # Illegal characters sanitized
+            self.assertEqual(BUNDLE._sanitize_archive_token('a<b>c:d"e/f|g?h*i', 24), "a-b-c-d-e-f-g-h-i")
+
+            # <= 80 char hard cap preserving +Nmore and timestamp
+            very_long_dir = root / ("d" * 60)
+            very_long_dir.mkdir()
+            many = []
+            for idx in range(12):
+                fp = very_long_dir / f"{'f' * 50}{idx}.txt"
+                fp.write_text("x", encoding="utf-8")
+                many.append(fp)
+            capped = BUNDLE.build_archive_basename(root, many, now=fixed_now)
+            self.assertLessEqual(len(capped), 80)
+            self.assertIn("+11more", capped)
+            self.assertTrue(capped.endswith("_20261225-1930"))
+
+            # Exercise truncation path directly by lowering _ARCHIVE_MAX_BASENAME temporarily
+            orig_max = BUNDLE._ARCHIVE_MAX_BASENAME
+            try:
+                BUNDLE._ARCHIVE_MAX_BASENAME = 34
+                trimmed = BUNDLE.build_archive_basename(root, many, now=fixed_now)
+                self.assertLessEqual(len(trimmed), 34)
+                self.assertIn("+11more", trimmed)
+                self.assertTrue(trimmed.endswith("_20261225-1930"))
+            finally:
+                BUNDLE._ARCHIVE_MAX_BASENAME = orig_max
+
+            # Punctuation-only stems fall back cleanly to "2-items"
+            p1 = root / "..."
+            p2 = root / "---"
+            p1.write_text("1", encoding="utf-8")
+            p2.write_text("2", encoding="utf-8")
+            self.assertEqual(
+                BUNDLE.build_archive_basename(root, [p1, p2], now=fixed_now),
+                "workspace_2-items_20261225-1930",
+            )

@@ -170,9 +170,21 @@
                 <button class="button compact-btn" id="preview-sha-btn" type="button">SHA-256</button>
                 <a class="button compact-btn primary" id="preview-download-link" href="#">Download</a>
             </div>
-            <button class="icon-button modal-close-btn" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
+            <div class="modal-window-controls">
+                <button class="icon-button" id="preview-fullscreen-btn" type="button" title="Fullscreen (f)" aria-label="Enter fullscreen" aria-pressed="false">
+                    <svg class="ui-icon icon-expand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
+                    <svg class="ui-icon icon-collapse" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5V6H2.5M10 2.5V6h3.5M13.5 10H10v3.5M2.5 10H6v3.5"/></svg>
+                </button>
+                <button class="icon-button modal-close-btn" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
+            </div>
         </div>
         <div id="preview-notice" class="preview-notice" hidden></div>
+        <div id="preview-sha-bar" class="preview-sha-bar" hidden>
+            <span class="preview-sha-label">SHA-256</span>
+            <code id="preview-sha-value" class="preview-sha-value"></code>
+            <button class="button compact-btn" id="preview-sha-copy-btn" type="button">Copy</button>
+            <button class="icon-button preview-sha-close-btn" id="preview-sha-close-btn" type="button" title="Hide checksum" aria-label="Hide checksum">&times;</button>
+        </div>
         <div id="preview-body" class="preview-body"></div>
     </dialog>
 
@@ -211,6 +223,50 @@
         </div>
     </dialog>
 
+    <!-- Interactive Move / Copy Folder Picker Dialog -->
+    <dialog id="picker-dialog" class="modal picker-modal">
+        <div class="modal-header">
+            <div class="modal-title-group">
+                <strong id="picker-title">Move</strong>
+                <span id="picker-subtitle" class="muted-meta"></span>
+            </div>
+            <button class="icon-button" id="picker-cancel-x" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="picker-toolbar">
+            <div class="address-bar picker-address-bar" id="picker-address-bar">
+                <button class="address-btn back-button" id="picker-up-btn" type="button" disabled title="Up one folder" aria-label="Up one folder">
+                    <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5V3.75M4.25 7.25L8 3.5L11.75 7.25"/></svg>
+                </button>
+                <div class="path-region" id="picker-path-region">
+                    <nav class="path" id="picker-breadcrumbs" aria-label="Destination folder"></nav>
+                    <form class="path-edit-form" id="picker-path-form" hidden>
+                        <input class="path-edit-input" id="picker-path-input" type="text" spellcheck="false" autocomplete="off" aria-label="Go to destination path">
+                    </form>
+                </div>
+                <button class="address-btn" id="picker-path-edit-btn" type="button" title="Edit path (Ctrl+L)" aria-label="Edit destination path">
+                    <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.5l2 2L5 13H3v-2l8.5-8.5z"/></svg>
+                </button>
+            </div>
+            <button class="button compact-btn" id="picker-mkdir-btn" type="button" title="Create new folder here">+ New folder</button>
+        </div>
+        <form id="picker-mkdir-form" class="picker-mkdir-bar" hidden>
+            <input id="picker-mkdir-input" class="text-input" type="text" placeholder="New folder name" autocomplete="off" aria-label="New folder name">
+            <button class="button compact-btn primary" id="picker-mkdir-submit" type="submit">Create</button>
+            <button class="button compact-btn" id="picker-mkdir-cancel" type="button">Cancel</button>
+        </form>
+        <div id="picker-list-wrap" class="picker-list-wrap" role="listbox" aria-label="Folders" tabindex="-1">
+            <div id="picker-list" class="picker-list"></div>
+        </div>
+        <div id="picker-status" class="picker-status" hidden aria-live="polite"></div>
+        <div class="modal-footer picker-footer">
+            <span id="picker-dest" class="muted-meta picker-dest"></span>
+            <div class="picker-footer-actions">
+                <button class="button" id="picker-cancel-btn" type="button">Cancel</button>
+                <button class="button primary" id="picker-submit-btn" type="button">Move here</button>
+            </div>
+        </div>
+    </dialog>
+
     <!-- Shortcuts Dialog -->
     <dialog id="help-dialog" class="modal compact-modal">
         <div class="modal-header">
@@ -224,10 +280,12 @@
                 <div><dt><kbd>r</kbd></dt><dd>Refresh current folder</dd></div>
                 <div><dt><kbd>u</kbd></dt><dd>Upload files</dd></div>
                 <div><dt><kbd>n</kbd></dt><dd>Create new folder</dd></div>
+                <div><dt><kbd>f</kbd></dt><dd>Toggle preview fullscreen</dd></div>
                 <div><dt><kbd>Ctrl+L</kbd></dt><dd>Edit path / jump to folder</dd></div>
                 <div><dt><kbd>Ctrl+V</kbd></dt><dd>Paste file / image from clipboard to upload</dd></div>
                 <div><dt><kbd>Shift+Click</kbd></dt><dd>Select range of rows</dd></div>
-                <div><dt><kbd>Esc</kbd></dt><dd>Close modal, menus, or clear selection</dd></div>
+                <div><dt><kbd>Right-click</kbd></dt><dd>Row or bulk context menu</dd></div>
+                <div><dt><kbd>Esc</kbd></dt><dd>Close modal, exit fullscreen, menus, or clear selection</dd></div>
             </dl>
         </div>
     </dialog>
@@ -237,6 +295,9 @@
 
     <!-- Floating Breadcrumb Overflow Menu -->
     <div id="crumb-menu" class="dropdown-panel menu-popover" role="menu" hidden></div>
+
+    <!-- Singleton Hover Popover for Truncated Names, Symlinks & Preview Titles -->
+    <div id="name-tooltip" class="name-tooltip" role="tooltip" hidden></div>
 
     <!-- Unified Bottom-Right Floating Dock (Toasts + Collapsible Upload Tray) -->
     <div id="floating-dock" class="floating-dock">

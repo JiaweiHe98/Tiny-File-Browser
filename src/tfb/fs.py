@@ -515,3 +515,75 @@ def disk_usage_info(root: Path) -> dict[str, object]:
         }
     except OSError:
         return {"total": 0, "used": 0, "free": 0, "free_human": "", "total_human": ""}
+
+
+def plan_move_operations(
+    root: Path,
+    dest_dir: Path,
+    sources_raw: list[object],
+    follow_symlinks: bool = False,
+) -> tuple[list[tuple[Path, Path]], tuple[int, str] | None]:
+    """Validate all move sources before mutating disk (atomic Pass-1 planner)."""
+    root_resolved = root.resolve()
+    dest_resolved = dest_dir.resolve()
+    operations: list[tuple[Path, Path]] = []
+    planned_targets: set[Path] = set()
+
+    for raw in sources_raw:
+        entry = resolve_entry_path(root, str(raw), follow_symlinks=follow_symlinks)
+        if entry is None:
+            return [], (403, f"path outside root: {raw}")
+        if entry == root_resolved:
+            return [], (400, "cannot move the browse root")
+        if not entry.exists() and not entry.is_symlink():
+            return [], (404, f"path does not exist: {raw}")
+        if not entry.is_symlink() and entry.is_dir():
+            try:
+                dest_resolved.relative_to(entry.resolve())
+                return [], (400, f"cannot move folder '{entry.name}' into itself")
+            except ValueError:
+                pass
+        target = dest_dir / entry.name
+        if target == entry:
+            continue
+        if target.exists() or target.is_symlink():
+            return [], (409, f"'{entry.name}' already exists in destination")
+        if target in planned_targets:
+            return [], (409, f"duplicate item name '{entry.name}' in selection")
+        planned_targets.add(target)
+        operations.append((entry, target))
+
+    return operations, None
+
+
+def plan_copy_operations(
+    root: Path,
+    dest_dir: Path,
+    sources_raw: list[object],
+    follow_symlinks: bool = False,
+) -> tuple[list[Path], tuple[int, str] | None]:
+    """Validate all copy sources before mutating disk (atomic Pass-1 planner)."""
+    root_resolved = root.resolve()
+    dest_resolved = dest_dir.resolve()
+    entries: list[Path] = []
+
+    for raw in sources_raw:
+        entry = resolve_entry_path(root, str(raw), follow_symlinks=follow_symlinks)
+        if entry is None:
+            return [], (403, f"path outside root: {raw}")
+        if entry == root_resolved:
+            return [], (400, "cannot copy the browse root")
+        if not entry.exists() and not entry.is_symlink():
+            return [], (404, f"path does not exist: {raw}")
+        if not entry.is_symlink() and entry.is_dir():
+            try:
+                dest_resolved.relative_to(entry.resolve())
+                return [], (400, f"cannot copy folder '{entry.name}' into itself")
+            except ValueError:
+                pass
+        if not entry.is_symlink() and not entry.is_dir() and not entry.is_file():
+            return [], (400, f"unsupported entry type: {entry.name}")
+        entries.append(entry)
+
+    return entries, None
+

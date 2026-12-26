@@ -61,8 +61,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         self.assertNotIn("\n  <head>", out)
 
     def test_esbuild_compiles_assets_and_passes_node_syntax_check(self) -> None:
-        js_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.js").read_text(encoding="utf-8")
-        css_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.css").read_text(encoding="utf-8")
+        _index_raw, css_raw, js_raw = BUILD.load_static_assets()
 
         js_min = BUILD.compile_with_esbuild(js_raw, "js")
         css_min = BUILD.compile_with_esbuild(css_raw, "css")
@@ -73,6 +72,10 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
 
         node_bin = shutil.which("node")
         if node_bin:
+            js_dir = REPO_ROOT / "src" / "tfb" / "static" / "js"
+            for js_file in sorted(js_dir.glob("*.js")):
+                mod_chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, check=False)
+                self.assertEqual(mod_chk.returncode, 0, f"{js_file.name}: {mod_chk.stderr.decode('utf-8', 'replace')}")
             chk = subprocess.run([node_bin, "--check"], input=js_min.encode("utf-8"), capture_output=True, check=False)
             self.assertEqual(chk.returncode, 0, chk.stderr.decode("utf-8", "replace"))
 
@@ -98,10 +101,10 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         bundle_gz = gzip.compress(bundle_bytes, compresslevel=9, mtime=0)
         asset = BUNDLE.get_shell_asset(BUNDLE.APP_NAME, BUNDLE.__version__)
 
-        # Regression ceilings from docs/upgrade-v2.1.3.md
-        self.assertLess(len(bundle_bytes), 140 * 1024, f"bundle exceeded 140 KB: {len(bundle_bytes)} B")
-        self.assertLess(len(bundle_gz), 48 * 1024, f"gzip wire exceeded 48 KB: {len(bundle_gz)} B")
-        self.assertLess(len(asset.gzip), 24 * 1024, f"shell gzip exceeded 24 KB: {len(asset.gzip)} B")
+        # Regression ceilings for v2.2.0 (docs/upgrade-v2.2.0.md §4.3)
+        self.assertLess(len(bundle_bytes), 210 * 1024, f"bundle exceeded 210 KB: {len(bundle_bytes)} B")
+        self.assertLess(len(bundle_gz), 72 * 1024, f"gzip wire exceeded 72 KB: {len(bundle_gz)} B")
+        self.assertLess(len(asset.gzip), 34 * 1024, f"shell gzip exceeded 34 KB: {len(asset.gzip)} B")
 
         stats_proc = subprocess.run(
             [sys.executable, "-B", str(REPO_ROOT / "scripts" / "build.py"), "--stats"],
@@ -117,10 +120,12 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
     def test_dev_assets_cache_and_live_reload(self) -> None:
         from tfb import assets as dev_assets
 
+        src_static = REPO_ROOT / "src" / "tfb" / "static"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            for name in ("index.html", "app.css", "app.js"):
-                shutil.copy2(REPO_ROOT / "src" / "tfb" / "static" / name, tmp_dir / name)
+            shutil.copy2(src_static / "index.html", tmp_dir / "index.html")
+            shutil.copytree(src_static / "css", tmp_dir / "css")
+            shutil.copytree(src_static / "js", tmp_dir / "js")
 
             saved_cache = dict(dev_assets._DEV_CACHE)
             dev_assets._DEV_CACHE.clear()
@@ -130,18 +135,29 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     a2 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
                     self.assertIs(a1, a2)
 
-                    app_js = tmp_dir / "app.js"
-                    original_js = app_js.read_text(encoding="utf-8")
-                    # Ensure distinct mtime_ns and size for cache invalidation.
+                    js_mod = tmp_dir / "js" / "08-boot.js"
+                    original_js = js_mod.read_text(encoding="utf-8")
                     time.sleep(0.01)
-                    app_js.write_text(original_js + "\n/* live-reload-marker */\n", encoding="utf-8")
+                    js_mod.write_text(original_js + "\n/* live-reload-js-marker */\n", encoding="utf-8")
 
                     a3 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
                     self.assertIsNot(a1, a3)
                     self.assertNotEqual(a1.etag_plain, a3.etag_plain)
                     self.assertNotEqual(a1.etag_gzip, a3.etag_gzip)
-                    self.assertIn(b"live-reload-marker", a3.plain)
-                    self.assertIn(b"live-reload-marker", gzip.decompress(a3.gzip))
+                    self.assertIn(b"live-reload-js-marker", a3.plain)
+                    self.assertIn(b"live-reload-js-marker", gzip.decompress(a3.gzip))
+
+                    css_mod = tmp_dir / "css" / "03-modals-preview.css"
+                    original_css = css_mod.read_text(encoding="utf-8")
+                    time.sleep(0.01)
+                    css_mod.write_text(original_css + "\n/* live-reload-css-marker */\n", encoding="utf-8")
+
+                    a4 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
+                    self.assertIsNot(a3, a4)
+                    self.assertNotEqual(a3.etag_plain, a4.etag_plain)
+                    self.assertNotEqual(a3.etag_gzip, a4.etag_gzip)
+                    self.assertIn(b"live-reload-css-marker", a4.plain)
+                    self.assertIn(b"live-reload-css-marker", gzip.decompress(a4.gzip))
             finally:
                 dev_assets._DEV_CACHE.clear()
                 dev_assets._DEV_CACHE.update(saved_cache)

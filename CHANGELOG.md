@@ -5,6 +5,39 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-26
+
+### Added
+- **Smart descriptive archive filenames (`src/tfb/archive.py`, `src/tfb/http_handler.py`, `src/tfb/static/js/04-menus-actions.js`):**
+  - Replaced hardcoded `"selection.zip"` bulk archive names with backend-generated `<context>_<items>_<YYYYMMDD-HHMM>` basenames via `build_archive_basename()` (with `_ARCHIVE_*` sanitizers, order invariance, common-parent context for recursive search, `+{k}more` compaction, and `<= 80`-char cap).
+  - Emitted dual `Content-Disposition` headers (`filename="..."` ASCII fallback + RFC 5987 `filename*=UTF-8''...`) across `.zip`, `.tar`, and `.tar.gz` responses; frontend parses the header directly and preserves original names on single-item downloads.
+- **Google Drive-style interactive Move/Copy picker & atomic 2-pass validation (`src/tfb/fs.py`, `src/tfb/http_handler.py`, `src/tfb/static/index.html`, `src/tfb/static/js/05-picker.js`):**
+  - Added `<dialog id="picker-dialog">` with click-to-select, dblclick/`›` folder entry, breadcrumb navigation, `Ctrl+L` inline path editing, inline `+ New folder` with auto-selection, self-nesting / same-dir / live conflict indicators, dialog-scoped keyboard navigation (`ArrowDown`/`ArrowUp`/`ArrowRight`/`Backspace`), layered `Escape`, and fixed `"Moved"` / `"Copied"` grammar.
+  - Added atomic 2-pass `plan_move_operations()` and `plan_copy_operations()` so batch conflicts, intra-batch duplicate basenames, self-nesting, or outside-root targets fail before any disk mutation; `api_move()` / `api_copy()` broadcast in `finally` on partial errors.
+- **Top-layer modal toast sync, unified copy feedback & `#preview-sha-bar` (`src/tfb/static/js/01-core.js`, `06-preview.js`, `css/03-modals-preview.css`):**
+  - Dynamically reparents `#toast-container` (`.in-modal`) into the topmost open `<dialog>` so notifications paint above `::backdrop`, returning it to `#floating-dock` on `close`.
+  - Updated `copyText()` to return `Promise<boolean>` and added `WeakMap`-backed green `.is-copied` button feedback (`✓ Copied`), never flashing falsely on Tier 2 read-only prompt fallback.
+  - Added dismissible full 64-character `#preview-sha-bar` with monotonic race guard, per-file caching, and automatic invalidation on save or live-sync change.
+- **Toggleable `···` row menu & smart right-click context menu (`src/tfb/static/js/04-menus-actions.js`):**
+  - Re-clicking the same row's `···` button toggles `#row-menu` closed with synchronized `aria-expanded` and `.menu-open` highlight.
+  - Added viewport-clamped `contextmenu` support on file/folder rows: bulk menu when `>= 2` selected and right-clicking a selected row, single-row menu otherwise, `Shift+Right-Click` native passthrough, inputs/preview body untouched, and `--read-only` filtering.
+- **On-demand kernel filesystem live watcher (`src/tfb/watcher.py`, `src/tfb/server.py`, `src/tfb/http_handler.py`, `src/tfb/static/js/08-boot.js`):**
+  - Added `DirectoryWatcher` using Linux `inotify` via stdlib `ctypes` (0-arg `inotify_init()`, `os.set_inheritable(fd, False)`, `os.set_blocking(fd, False)`, self-pipe wakeup) with automatic `1.5s` `scandir` polling fallback on non-Linux hosts or `ENOSPC`/`EMFILE`.
+  - Watches only active client directories plus their ancestor chain (0 watches and 0 CPU when idle), ignores `.tfb-tmp-*` staging files, debounces structural changes (`200ms`), throttles `IN_MODIFY` (`1.0s`), flushes on `IN_CLOSE_WRITE`, suppresses self-mutations race-free via `mark_internal_change()`, skips `external_removed` if root itself vanished, fixes the WS root-prefix match (`msg.path === "/"`), recovers deleted current folders to the nearest surviving parent, and preserves unsaved text in `#preview-editor-textarea`.
+- **Custom styled hover popover (`#name-tooltip`):**
+  - Single reusable popover for truncated `.name-link`, symlink targets (`→ target`), and truncated `#preview-title` (reparented `.in-modal`), stashing `title` into `data-saved-title` only while shown so rest-state `title` attributes stay intact.
+- **Viewport-filling fullscreen preview modal (`#preview-fullscreen-btn`):**
+  - Added `.modal-window-controls` (`#preview-fullscreen-btn` + `#preview-close-btn`) with `calc(100% - 76px)` mobile Row-1 header fix, smooth transitions (`prefers-reduced-motion`-aware), `f` shortcut, 1-click `×` close, and 2-stage `Escape` (exit fullscreen -> close) across text, editor, image, video, audio, and PDF previews.
+- **Image Viewer Pro & lazy pure-stdlib EXIF drawer (`src/tfb/exif.py`, `GET /_tfb/api/exif`, `src/tfb/static/js/06-preview.js`):**
+  - Added flush edge-to-edge `.preview-body.is-image-mode`, GPU `translate3d + scale` zoom (`0.1×–8×`), cursor-anchored wheel zoom, pointer drag-pan, `Fit`/`1:1`/double-click toggle, floating bottom toolbar (no rotate button), toggleable alpha checkerboard (`.has-grid`, smart format default, `g` toggle), and collapsible EXIF drawer (`i` toggle, `Copy GPS`/`Copy all` with `.is-copied` feedback).
+  - Added bounded pure-stdlib `src/tfb/exif.py` supporting JPEG, PNG (`eXIf`/`tEXt`), WebP (`VP8X`/`VP8L`/`VP8 ` + `EXIF`), TIFF (`II`/`MM`), and dimension-only GIF/BMP/SVG fallbacks with cycle/bounds/zero-denominator guards, served via auth-guarded, `resolve_browse_path()`-confined `GET /_tfb/api/exif`.
+
+### Changed / Documentation
+- **Frontend modularization:** Split monolithic `src/tfb/static/app.css` and `app.js` into ordered `src/tfb/static/css/01-tokens-base.css`–`03-modals-preview.css` and `src/tfb/static/js/01-core.js`–`08-boot.js`, assembled deterministically in both `src/tfb/assets.py` (multi-file `(rel_path, mtime_ns, size)` dev cache) and `scripts/build.py` (`MODULE_ORDER` adds `exif.py` and `watcher.py`).
+- Updated `tests/test_frontend_build_and_http.py` (per-module `node --check`, multi-file dev cache invalidation, and approved `v2.2.0` ceilings: `< 210 KB` disk / `< 72 KB` gzip wire / `< 34 KB` cold `ShellAsset.gzip`), `tests/test_edge_cases_and_cli.py`, `tests/test_transfers_archive.py`, `tests/test_http_api.py`, `tests/test_ws_security_cli.py`, and `tests/test_e2e_browser.py` (77 tests, `0 skipped`).
+- Regenerated all 4 `1280×800` screenshots in `docs/screenshots/` (`main-view.png`, `bulk-and-actions.png`, `shortcuts-modal.png`, `dark-mode.png`) against the rebuilt `v2.2.0` bundle.
+- Synchronized `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py`, `tests/__init__.py`, `tests/test_fs_multipart.py`, `docs/design.md`, `README.md`, `CHANGELOG.md`, and `docs/upgrade-v2.2.0.md` with exact measured metrics (`file_browser.py`: `197.4 KB` / `202,094 B` disk, `66.9 KB` / `68,510 B` `gzip -9` wire; cold shell: `32.0 KB` / `32,719 B` gzipped).
+
 ## [2.1.3] - 2026-12-25
 
 ### Added

@@ -41,9 +41,7 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         assert build_spec and build_spec.loader
         build_mod = importlib.util.module_from_spec(build_spec)
         build_spec.loader.exec_module(build_mod)
-        index_raw = (REPO_ROOT / "src" / "tfb" / "static" / "index.html").read_text(encoding="utf-8")
-        css_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.css").read_text(encoding="utf-8")
-        js_raw = (REPO_ROOT / "src" / "tfb" / "static" / "app.js").read_text(encoding="utf-8")
+        index_raw, css_raw, js_raw = build_mod.load_static_assets()
         compiled_dev_html = build_mod.compile_shell_html(index_raw, css_raw, js_raw, tfb.APP_NAME, tfb.__version__)
         self.assertEqual(compiled_dev_html, bundle_html)
 
@@ -55,11 +53,17 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         self.assertIn('id="conflict-dropdown"', bundle_html)
         self.assertIn("dropdown-panel", bundle_html)
         self.assertIn('id="confirm-dialog"', bundle_html)
+        self.assertIn('id="picker-dialog"', bundle_html)
+        self.assertIn('id="preview-sha-bar"', bundle_html)
+        self.assertIn('id="name-tooltip"', bundle_html)
+        self.assertIn('id="preview-fullscreen-btn"', bundle_html)
+        self.assertIn("preview-exif-drawer", bundle_html)
         self.assertIn('id="floating-dock"', bundle_html)
 
+        self.assertNotIn("selection.zip", js_raw)
         js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", js_raw)
         native_calls = re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments)
-        self.assertEqual(native_calls, [], f"Unexpected native browser dialogs in app.js: {native_calls}")
+        self.assertEqual(native_calls, [], f"Unexpected native browser dialogs in js/*.js: {native_calls}")
 
     def test_breadcrumbs_preview_kind_and_inspect_entry_variants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
