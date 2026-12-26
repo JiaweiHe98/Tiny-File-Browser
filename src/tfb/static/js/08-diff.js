@@ -36,24 +36,32 @@ function setDiffFullscreen(enabled) {
     }
 }
 
+function _setDiffToggle(btn, active) {
+    if (!btn) return;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+}
+
+function _mkSideBadge(lbl, isB) {
+    return mkEl("span", "diff-side-badge " + (isB ? "is-b" : "is-a"), lbl);
+}
+
+function _mkPaneInner(lbl, isB, name, meta = "") {
+    const inner = mkEl("div", "diff-pane-inner");
+    inner.append(_mkSideBadge(lbl, isB), mkEl("span", "diff-pane-name", name));
+    if (meta) inner.append(mkEl("span", "diff-pane-meta", meta));
+    return inner;
+}
+
 function _syncDiffToolbar() {
     const isText = Boolean(diffState.data && diffState.data.mode === "text");
     const isSplit = diffState.layout === "split";
-    if (el.diffSplitBtn) {
-        el.diffSplitBtn.hidden = !isText;
-        el.diffSplitBtn.classList.toggle("active", isSplit);
-        el.diffSplitBtn.setAttribute("aria-pressed", isSplit ? "true" : "false");
-    }
-    if (el.diffUnifiedBtn) {
-        el.diffUnifiedBtn.hidden = !isText;
-        el.diffUnifiedBtn.classList.toggle("active", !isSplit);
-        el.diffUnifiedBtn.setAttribute("aria-pressed", !isSplit ? "true" : "false");
-    }
+    if (el.diffToolbar) el.diffToolbar.hidden = !isText;
+    _setDiffToggle(el.diffSplitBtn, isSplit);
+    _setDiffToggle(el.diffUnifiedBtn, !isSplit);
     if (el.diffContextBtn) {
         const useCtx = diffState.contextLines >= 0;
-        el.diffContextBtn.hidden = !isText;
-        el.diffContextBtn.classList.toggle("active", useCtx);
-        el.diffContextBtn.setAttribute("aria-pressed", useCtx ? "true" : "false");
+        _setDiffToggle(el.diffContextBtn, useCtx);
         el.diffContextBtn.textContent = useCtx ? "Context" : "Full";
     }
     const truncated = Boolean(isText && diffState.data && diffState.data.truncated);
@@ -66,21 +74,10 @@ function _syncDiffToolbar() {
         el.diffTailBtn.classList.toggle("active", diffState.tail);
     }
     if (el.diffWrapBtn) {
-        el.diffWrapBtn.hidden = !isText;
-        el.diffWrapBtn.classList.toggle("active", diffState.wrap);
-        el.diffWrapBtn.setAttribute("aria-pressed", diffState.wrap ? "true" : "false");
+        _setDiffToggle(el.diffWrapBtn, diffState.wrap);
         el.diffWrapBtn.textContent = diffState.wrap ? "Wrap: On" : "Wrap: Off";
     }
-    if (el.diffWsBtn) {
-        el.diffWsBtn.hidden = !isText;
-        el.diffWsBtn.classList.toggle("active", diffState.ignoreWs);
-        el.diffWsBtn.setAttribute("aria-pressed", diffState.ignoreWs ? "true" : "false");
-    }
-    if (el.diffCopyPatchBtn) el.diffCopyPatchBtn.hidden = !isText;
-    if (el.diffDlPatchBtn) el.diffDlPatchBtn.hidden = !isText;
-    if (el.diffPrevBtn) el.diffPrevBtn.hidden = !isText;
-    if (el.diffNextBtn) el.diffNextBtn.hidden = !isText;
-    if (el.diffHunkPos) el.diffHunkPos.hidden = !isText;
+    _setDiffToggle(el.diffWsBtn, diffState.ignoreWs);
     if (diffState.tableEl) diffState.tableEl.classList.toggle("is-wrap", diffState.wrap);
 }
 
@@ -124,10 +121,6 @@ function _renderDiffSummaryBar(data) {
             );
         }
 
-        el.diffSummaryBar.appendChild(
-            mkEl("span", "muted-meta", `${data.a.size_human} (${data.a.lines}L) \u2192 ${data.b.size_human} (${data.b.lines}L)`)
-        );
-
         if (data.line_endings_differ) {
             _appendDiffPill(el.diffSummaryBar, `${data.a.eol} \u2194 ${data.b.eol}`, "warn");
         }
@@ -149,9 +142,6 @@ function _renderDiffSummaryBar(data) {
     if (data.identical === true) _appendDiffPill(el.diffSummaryBar, "\u2713 Identical");
     else if (data.identical === false) _appendDiffPill(el.diffSummaryBar, "Files differ", "warn");
     else _appendDiffPill(el.diffSummaryBar, "SHA-256 skipped (>100 MB)");
-    el.diffSummaryBar.appendChild(
-        mkEl("span", "muted-meta", `${data.mode === "image" ? "Image" : "Binary"} comparison \u00b7 ${data.a.size_human} \u2192 ${data.b.size_human} (${_formatSignedBytes(data.size_delta)})`)
-    );
 }
 
 function _appendMarkedText(parent, text, marks, markClass) {
@@ -177,7 +167,7 @@ function _buildDiffRowEl(row, layout) {
         const tr = mkEl("tr");
         const lnA = mkEl("td", "diff-ln");
         const codeA = mkEl("td", "diff-code diff-code-a");
-        const lnB = mkEl("td", "diff-ln");
+        const lnB = mkEl("td", "diff-ln diff-ln-b");
         const codeB = mkEl("td", "diff-code diff-code-b");
 
         if (t === "eq") {
@@ -310,36 +300,22 @@ async function _expandDiffGap(gapTr, gap, fromEnd, colSpan) {
 }
 
 function _buildGapRowEl(gap, colSpan) {
-    const tr = document.createElement("tr");
-    tr.className = "diff-gap-row";
-    const td = document.createElement("td");
+    const tr = mkEl("tr", "diff-gap-row");
+    const td = mkEl("td");
     td.colSpan = colSpan;
-    const label = document.createElement("span");
-    label.textContent = `\u22ee ${gap.count} unchanged line${gap.count === 1 ? "" : "s"} `;
-    td.appendChild(label);
-
-    if (gap.count <= DIFF_MAX_SLICE) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "diff-gap-btn";
-        btn.textContent = `Expand ${gap.count}`;
-        btn.addEventListener("click", () => _expandDiffGap(tr, gap, false, colSpan));
-        td.appendChild(btn);
-    } else {
-        const topBtn = document.createElement("button");
-        topBtn.type = "button";
-        topBtn.className = "diff-gap-btn";
-        topBtn.textContent = `Expand first ${DIFF_MAX_SLICE}`;
-        topBtn.addEventListener("click", () => _expandDiffGap(tr, gap, false, colSpan));
-        const botBtn = document.createElement("button");
-        botBtn.type = "button";
-        botBtn.className = "diff-gap-btn";
-        botBtn.textContent = `Expand last ${DIFF_MAX_SLICE}`;
-        botBtn.addEventListener("click", () => _expandDiffGap(tr, gap, true, colSpan));
-        td.appendChild(topBtn);
-        td.appendChild(botBtn);
+    td.append(mkEl("span", "", `\u22ee ${gap.count} unchanged line${gap.count === 1 ? "" : "s"} `));
+    const addBtn = (lbl, fromEnd) => {
+        const b = mkEl("button", "diff-gap-btn", lbl);
+        b.type = "button";
+        b.onclick = () => _expandDiffGap(tr, gap, fromEnd, colSpan);
+        td.append(b);
+    };
+    if (gap.count <= DIFF_MAX_SLICE) addBtn(`Expand ${gap.count}`, false);
+    else {
+        addBtn(`Expand first ${DIFF_MAX_SLICE}`, false);
+        addBtn(`Expand last ${DIFF_MAX_SLICE}`, true);
     }
-    tr.appendChild(td);
+    tr.append(td);
     return tr;
 }
 
@@ -353,19 +329,15 @@ function _updateHunkPosLabel() {
 function _jumpToHunk(delta) {
     const total = diffState.changedHunks.length;
     if (!total) return;
-    if (diffState.activeHunkIdx < 0) {
-        diffState.activeHunkIdx = delta >= 0 ? 0 : total - 1;
-    } else {
-        diffState.activeHunkIdx = (diffState.activeHunkIdx + delta + total) % total;
-    }
+    diffState.activeHunkIdx = diffState.activeHunkIdx < 0
+        ? (delta >= 0 ? 0 : total - 1)
+        : (diffState.activeHunkIdx + delta + total) % total;
     const target = diffState.changedHunks[diffState.activeHunkIdx];
     if (target) {
         if (!target.el || !target.el.isConnected) {
             _renderNextDiffRows(diffState.flatItems.length - diffState.renderedCount);
         }
-        if (target.el && target.el.scrollIntoView) {
-            target.el.scrollIntoView({ block: "center" });
-        }
+        if (target.el && target.el.scrollIntoView) target.el.scrollIntoView({ block: "center" });
     }
     _updateHunkPosLabel();
 }
@@ -374,27 +346,20 @@ function _renderDiffMinimap() {
     if (!el.diffMinimap) return;
     el.diffMinimap.innerHTML = "";
     const items = diffState.flatItems;
-    if (!items.length || !diffState.data || diffState.data.mode !== "text") {
-        el.diffMinimap.hidden = true;
-        return;
-    }
-    const hasChanges = items.some((it) => it.kind === "row" && it.row.type !== "eq");
+    const hasChanges = items.length && diffState.data && diffState.data.mode === "text" && items.some((it) => it.kind === "row" && it.row.type !== "eq");
     el.diffMinimap.hidden = !hasChanges;
     if (!hasChanges) return;
-
     const total = items.length;
     const frag = document.createDocumentFragment();
     for (let i = 0; i < total; i += 1) {
         const it = items[i];
         if (it.kind !== "row" || it.row.type === "eq") continue;
-        const tick = document.createElement("div");
-        const cls = it.row.type === "ins" ? "is-add" : (it.row.type === "del" ? "is-del" : "is-rep");
-        tick.className = "diff-mm-tick " + cls;
+        const tick = mkEl("div", "diff-mm-tick " + (it.row.type === "ins" ? "is-add" : (it.row.type === "del" ? "is-del" : "is-rep")));
         tick.style.top = ((i / total) * 100).toFixed(2) + "%";
-        tick.style.height = Math.max(0.4, (100 / total)).toFixed(2) + "%";
-        frag.appendChild(tick);
+        tick.style.height = Math.max(0.4, 100 / total).toFixed(2) + "%";
+        frag.append(tick);
     }
-    el.diffMinimap.appendChild(frag);
+    el.diffMinimap.append(frag);
 }
 
 function _renderNextDiffRows(limit) {
@@ -405,26 +370,21 @@ function _renderNextDiffRows(limit) {
     for (let i = diffState.renderedCount; i < end; i += 1) {
         const item = diffState.flatItems[i];
         if (item.kind === "gap") {
-            frag.appendChild(_buildGapRowEl(item.gap, colSpan));
+            frag.append(_buildGapRowEl(item.gap, colSpan));
         } else if (item.kind === "hunk") {
-            const tr = document.createElement("tr");
-            tr.className = "diff-hunk-row";
+            const tr = mkEl("tr", "diff-hunk-row");
             if (item.hasChanges) tr.dataset.changedHunk = "1";
-            const td = document.createElement("td");
+            const td = mkEl("td", "", item.header);
             td.colSpan = colSpan;
-            td.textContent = item.header;
-            tr.appendChild(td);
+            tr.append(td);
             item.hunkRef.el = tr;
-            frag.appendChild(tr);
+            frag.append(tr);
         } else if (item.kind === "row") {
-            for (const rowEl of _buildDiffRowEl(item.row, diffState.layout)) {
-                frag.appendChild(rowEl);
-            }
+            frag.append(..._buildDiffRowEl(item.row, diffState.layout));
         }
     }
-    diffState.tbodyEl.appendChild(frag);
+    diffState.tbodyEl.append(frag);
     diffState.renderedCount = end;
-
     if (diffState.loadMoreEl) {
         const left = diffState.flatItems.length - diffState.renderedCount;
         diffState.loadMoreEl.hidden = left <= 0;
@@ -439,24 +399,15 @@ function _renderTextDiff(data) {
     diffState.renderedCount = 0;
     diffState.changedHunks = [];
     diffState.activeHunkIdx = -1;
-
     const hunks = data.hunks || [];
     if (!hunks.length) {
-        const empty = document.createElement("div");
-        empty.className = "card-empty";
-        empty.textContent = data.identical
-            ? "Files are identical."
-            : "No text differences found in the compared window.";
-        el.diffBody.appendChild(empty);
-        diffState.tableEl = null;
-        diffState.tbodyEl = null;
-        diffState.loadMoreEl = null;
+        el.diffBody.append(mkEl("div", "card-empty", data.identical ? "Files are identical." : "No text differences found in the compared window."));
+        diffState.tableEl = diffState.tbodyEl = diffState.loadMoreEl = null;
         if (el.diffMinimap) el.diffMinimap.hidden = true;
         _updateHunkPosLabel();
         _syncDiffToolbar();
         return;
     }
-
     for (const h of hunks) {
         if (h.gap_before) diffState.flatItems.push({ kind: "gap", gap: h.gap_before });
         const hunkRef = { el: null };
@@ -466,85 +417,54 @@ function _renderTextDiff(data) {
     }
     if (data.gap_after) diffState.flatItems.push({ kind: "gap", gap: data.gap_after });
 
-    const table = document.createElement("table");
-    table.className = "diff-table" + (diffState.wrap ? " is-wrap" : "");
-
+    const table = mkEl("table", "diff-table" + (diffState.wrap ? " is-wrap" : ""));
     // Guard single-side selection in Split view so copying left/right doesn't interleave columns.
     table.addEventListener("pointerdown", (ev) => {
         if (diffState.layout !== "split") {
             table.classList.remove("select-side-a", "select-side-b");
             return;
         }
-        if (ev.target.closest(".diff-code-a")) {
-            table.classList.add("select-side-a");
-            table.classList.remove("select-side-b");
-        } else if (ev.target.closest(".diff-code-b")) {
-            table.classList.add("select-side-b");
-            table.classList.remove("select-side-a");
+        const a = ev.target.closest(".diff-code-a"), b = ev.target.closest(".diff-code-b");
+        if (a || b) {
+            table.classList.toggle("select-side-a", Boolean(a));
+            table.classList.toggle("select-side-b", !a);
         }
     });
 
-    const thead = document.createElement("thead");
-    const hdrTr = document.createElement("tr");
+    const cg = mkEl("colgroup");
+    for (const c of diffState.layout === "split" ? ["diff-col-ln", "diff-col-code", "diff-col-ln", "diff-col-code"] : ["diff-col-ln", "diff-col-ln", "diff-col-code"]) cg.append(mkEl("col", c));
+    const thead = mkEl("thead");
+    const hdrTr = mkEl("tr");
     if (diffState.layout === "split") {
-        const thLnA = document.createElement("th");
-        thLnA.className = "diff-ln";
-        const thA = document.createElement("th");
-        thA.textContent = "A: " + data.a.name;
-        thA.title = data.a.path;
-        const thLnB = document.createElement("th");
-        thLnB.className = "diff-ln";
-        const thB = document.createElement("th");
-        thB.textContent = "B: " + data.b.name;
-        thB.title = data.b.path;
-        hdrTr.appendChild(thLnA);
-        hdrTr.appendChild(thA);
-        hdrTr.appendChild(thLnB);
-        hdrTr.appendChild(thB);
+        const sameDir = parentDirOf(data.a.path) === parentDirOf(data.b.path);
+        const metaFor = (m) => [sameDir ? "" : parentDirOf(m.path), `${m.lines}L`].filter(Boolean).join(" \u00b7 ");
+        for (const [lbl, isB, m, cls] of [["A", false, data.a, "diff-pane-a"], ["B", true, data.b, "diff-pane-b"]]) {
+            const th = mkEl("th", "diff-pane-head " + cls);
+            th.colSpan = 2;
+            th.title = m.path;
+            th.append(_mkPaneInner(lbl, isB, m.name, metaFor(m)));
+            hdrTr.append(th);
+        }
     } else {
-        const thLnA = document.createElement("th");
-        thLnA.className = "diff-ln";
-        thLnA.textContent = "A";
-        const thLnB = document.createElement("th");
-        thLnB.className = "diff-ln";
-        thLnB.textContent = "B";
-        const thBoth = document.createElement("th");
-        thBoth.textContent = `${data.a.name} \u2192 ${data.b.name}`;
-        hdrTr.appendChild(thLnA);
-        hdrTr.appendChild(thLnB);
-        hdrTr.appendChild(thBoth);
+        const thLnA = mkEl("th", "diff-ln diff-ln-head"), thLnB = mkEl("th", "diff-ln diff-ln-head"), thBoth = mkEl("th", "diff-pane-head");
+        thLnA.append(_mkSideBadge("A", false));
+        thLnB.append(_mkSideBadge("B", true));
+        const inner = mkEl("div", "diff-pane-inner");
+        inner.append(_mkSideBadge("A", false), mkEl("span", "diff-pane-name", data.a.name), mkEl("span", "muted-meta", "\u2192"), _mkSideBadge("B", true), mkEl("span", "diff-pane-name", data.b.name));
+        thBoth.title = `${data.a.path} \u2192 ${data.b.path}`;
+        thBoth.append(inner);
+        hdrTr.append(thLnA, thLnB, thBoth);
     }
-    thead.appendChild(hdrTr);
-    table.appendChild(thead);
-
-    const tbody = document.createElement("tbody");
-    table.appendChild(tbody);
-    el.diffBody.appendChild(table);
-
-    const loadMore = document.createElement("div");
-    loadMore.className = "diff-load-more";
+    thead.append(hdrTr);
+    const tbody = mkEl("tbody");
+    table.append(cg, thead, tbody);
+    const loadMore = mkEl("div", "diff-load-more");
     loadMore.hidden = true;
-    const leftLbl = document.createElement("span");
-    leftLbl.className = "muted-meta diff-left-label";
-    const moreBtn = document.createElement("button");
-    moreBtn.type = "button";
-    moreBtn.className = "button compact-btn";
-    moreBtn.textContent = `Load next ${DIFF_RENDER_CHUNK}`;
-    moreBtn.addEventListener("click", () => _renderNextDiffRows(DIFF_RENDER_CHUNK));
-    const allBtn = document.createElement("button");
-    allBtn.type = "button";
-    allBtn.className = "button compact-btn";
-    allBtn.textContent = "Show all";
-    allBtn.addEventListener("click", () => _renderNextDiffRows(diffState.flatItems.length - diffState.renderedCount));
-    loadMore.appendChild(leftLbl);
-    loadMore.appendChild(moreBtn);
-    loadMore.appendChild(allBtn);
-    el.diffBody.appendChild(loadMore);
+    const mkMore = (lbl, fn) => { const b = mkEl("button", "button compact-btn", lbl); b.type = "button"; b.onclick = fn; return b; };
+    loadMore.append(mkEl("span", "muted-meta diff-left-label"), mkMore(`Load next ${DIFF_RENDER_CHUNK}`, () => _renderNextDiffRows(DIFF_RENDER_CHUNK)), mkMore("Show all", () => _renderNextDiffRows(diffState.flatItems.length - diffState.renderedCount)));
+    el.diffBody.append(table, loadMore);
 
-    diffState.tableEl = table;
-    diffState.tbodyEl = tbody;
-    diffState.loadMoreEl = loadMore;
-
+    Object.assign(diffState, { tableEl: table, tbodyEl: tbody, loadMoreEl: loadMore });
     _renderNextDiffRows(DIFF_RENDER_CHUNK);
     _renderDiffMinimap();
     _updateHunkPosLabel();
@@ -561,29 +481,9 @@ function _renderNonTextDiff(data) {
     const isImage = data.mode === "image";
     const { a, b } = data;
     const wrap = mkEl("div", "diff-non-text");
-
-    if (isImage) {
-        const grid = mkEl("div", "diff-image-grid");
-        for (const [lbl, m] of [["A", a], ["B", b]]) {
-            const col = mkEl("div", "diff-img-col");
-            const cap = mkEl("div", "diff-img-cap", `${lbl}: ${m.name}`);
-            cap.title = m.path;
-            const box = mkEl("div", "diff-img-box" + (DIFF_ALPHA_EXTS.has(entryExt(m.name)) ? " has-grid" : ""));
-            const img = mkEl("img");
-            img.src = "/_tfb/raw" + m.href;
-            img.alt = m.name;
-            img.draggable = false;
-            box.append(img);
-            col.append(cap, box);
-            grid.append(col);
-        }
-        wrap.append(grid);
-    }
-
     const fmtMime = (m) => [m.format, m.mime].filter(Boolean).join(" \u00b7 ") || "\u2014";
     const fmtSize = (m) => `${m.size_human || "0 B"} (${Number(m.size || 0).toLocaleString()} B)`;
     const fmtDim = (m) => (m.width && m.height ? `${m.width} \u00d7 ${m.height} px` : "Unknown");
-
     const rows = [
         ["Filename", a.name, b.name, a.name !== b.name],
         ["Path", a.path, b.path, a.path !== b.path],
@@ -598,11 +498,36 @@ function _renderNonTextDiff(data) {
     );
 
     const table = mkEl("table", "diff-meta-table");
-    const htr = mkEl("tr");
-    for (const [cls, txt] of [["diff-meta-prop", "Property"], ["", "File A"], ["", "File B"]]) htr.append(mkEl("th", cls, txt));
+    const cg = mkEl("colgroup");
+    cg.append(mkEl("col", "diff-meta-col-prop"), mkEl("col"), mkEl("col"));
     const thead = mkEl("thead");
+    const htr = mkEl("tr");
+    htr.append(mkEl("th", "diff-meta-prop", "Property"));
+    for (const [lbl, isB, m] of [["A", false, a], ["B", true, b]]) {
+        const th = mkEl("th", "diff-meta-head");
+        th.title = m.path;
+        th.append(_mkPaneInner(lbl, isB, m.name));
+        htr.append(th);
+    }
     thead.append(htr);
+
     const tbody = mkEl("tbody");
+    if (isImage) {
+        const ptr = mkEl("tr", "diff-meta-preview-row");
+        ptr.append(mkEl("td", "diff-meta-prop", "Preview"));
+        for (const m of [a, b]) {
+            const td = mkEl("td", "diff-img-cell");
+            const box = mkEl("div", "diff-img-box" + (DIFF_ALPHA_EXTS.has(entryExt(m.name)) ? " has-grid" : ""));
+            const img = mkEl("img");
+            img.src = "/_tfb/raw" + m.href;
+            img.alt = m.name;
+            img.draggable = false;
+            box.append(img);
+            td.append(box);
+            ptr.append(td);
+        }
+        tbody.append(ptr);
+    }
 
     for (const [prop, va, vb, diff, kind] of rows) {
         const tr = mkEl("tr", diff ? "is-diff-mismatch" : "");
@@ -625,10 +550,17 @@ function _renderNonTextDiff(data) {
                 const grp = mkEl("div", "diff-tb-group");
                 const dl = mkEl("a", "button compact-btn", "Download");
                 dl.href = "/_tfb/download" + v.href;
+                grp.append(dl);
+                if (isImage) {
+                    const ex = mkEl("button", "button compact-btn", "View EXIF");
+                    ex.type = "button";
+                    ex.onclick = () => { if (typeof openPreview === "function") openPreview(v, { openExif: true }); };
+                    grp.append(ex);
+                }
                 const hx = mkEl("button", "button compact-btn", "Open in Hex Viewer");
                 hx.type = "button";
                 hx.onclick = () => { if (typeof openHexForEntry === "function") openHexForEntry(v); };
-                grp.append(dl, hx);
+                grp.append(hx);
                 td.append(grp);
             } else {
                 td.textContent = v;
@@ -637,7 +569,7 @@ function _renderNonTextDiff(data) {
         }
         tbody.append(tr);
     }
-    table.append(thead, tbody);
+    table.append(cg, thead, tbody);
     wrap.append(table);
     el.diffBody.append(wrap);
     _syncDiffToolbar();
@@ -679,16 +611,23 @@ async function loadDiff() {
         if (reqId !== diffReqId) return;
         diffState.data = data;
         el.diffTitle.textContent = `${data.a.name} \u2194 ${data.b.name}`;
-        el.diffSubtitle.textContent = `${data.a.path} vs ${data.b.path}`;
-        el.diffSubtitle.title = el.diffSubtitle.textContent;
+        const pathPair = `${data.a.path} vs ${data.b.path}`;
+        el.diffSubtitle.textContent = data.mode === "text"
+            ? `${pathPair} \u00b7 ${data.a.size_human} (${data.a.lines}L) \u2192 ${data.b.size_human} (${data.b.lines}L)`
+            : `${data.mode === "image" ? "Image" : "Binary"} comparison \u00b7 ${data.a.size_human} \u2192 ${data.b.size_human} (${_formatSignedBytes(data.size_delta)})`;
+        el.diffSubtitle.title = pathPair;
         _renderDiffSummaryBar(data);
         if (data.mode === "text") _renderTextDiff(data);
         else _renderNonTextDiff(data);
     } catch (err) {
         if (reqId !== diffReqId) return;
+        diffState.data = null;
+        _syncDiffToolbar();
         if (el.diffSummaryBar) el.diffSummaryBar.hidden = true;
         if (el.diffMinimap) el.diffMinimap.hidden = true;
-        el.diffBody.innerHTML = `<p class='muted-meta' style='padding:16px'>${err.message || "Diff failed"}</p>`;
+        const errP = mkEl("p", "muted-meta", err.message || "Diff failed");
+        errP.style.padding = "16px";
+        el.diffBody.replaceChildren(errP);
     }
 }
 

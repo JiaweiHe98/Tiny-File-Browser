@@ -204,6 +204,7 @@ el.filterInput.addEventListener("input", () => {
 el.recursiveToggle.addEventListener("change", () => {
     state.recursiveSearch = el.recursiveToggle.checked;
     state.lastCheckedIndex = -1;
+    clearTimeout(searchTimer);
     if (state.recursiveSearch && state.filterText.trim()) {
         runRecursiveSearch();
     } else {
@@ -272,17 +273,8 @@ el.bulkClearBtn.addEventListener("click", () => {
     syncSelectionDom();
 });
 
-// Blank-canvas click clears selection; blank-canvas right-click opens canvas menu.
+// Blank-canvas right-click opens canvas menu; blank-click clear lives at document level.
 if (el.tableWrap) {
-    el.tableWrap.addEventListener("click", (ev) => {
-        if (typeof didJustFinishMarquee === "function" && didJustFinishMarquee()) return;
-        if (ev.target.closest("tr[data-path], .folder-card, .file-card, .card-header-bar, thead, button, a, input, .tfb-dropdown")) return;
-        if (state.selected.size) {
-            clearSelection();
-            syncSelectionDom();
-        }
-        if (typeof clearFocus === "function") clearFocus();
-    });
     el.tableWrap.addEventListener("contextmenu", (ev) => {
         if (ev.shiftKey) return;
         if (ev.target.closest("tr[data-path], .folder-card, .file-card, .card-header-bar, thead, button, a, input, .tfb-dropdown")) return;
@@ -291,6 +283,20 @@ if (el.tableWrap) {
         openCanvasContextMenu({ x: ev.clientX, y: ev.clientY });
     });
 }
+let _menuClosedOnOutside = false;
+document.addEventListener("click", (ev) => {
+    const dismissedMenu = _menuClosedOnOutside;
+    _menuClosedOnOutside = false;
+    if (dismissedMenu || hasOpenModal()) return;
+    if (!ev.target || !ev.target.closest) return;
+    if (typeof didJustFinishMarquee === "function" && didJustFinishMarquee()) return;
+    if (ev.target.closest("tr[data-path], .folder-card, .file-card, #bulk-bar, #row-menu, #crumb-menu, .tfb-dropdown, #floating-dock, dialog, button, a, input, label, .column-resizer, .address-bar, .view-toggle, .sort-control-group")) return;
+    if (state.selected.size) {
+        clearSelection();
+        syncSelectionDom();
+    }
+    if (typeof clearFocus === "function") clearFocus();
+});
 
 // ---- Unified Internal & External Drag & Drop Coordinator ----
 
@@ -553,16 +559,21 @@ document.addEventListener("paste", (ev) => {
 });
 
 // Global click, scroll, contextmenu & keyboard shortcuts
-document.addEventListener("click", (ev) => {
+function _dismissMenusOnOutsideEvent(ev) {
+    if (ev.type === "pointerdown") _menuClosedOnOutside = false;
+    if (!ev.target || !ev.target.closest) return;
     if (
         !ev.target.closest(".tfb-dropdown") &&
         !ev.target.closest("#row-menu") &&
+        !ev.target.closest('.row-btn[aria-haspopup="menu"]') &&
         !ev.target.closest(".crumb-ellipsis") &&
         !ev.target.closest("#crumb-menu")
     ) {
-        closeAllDropdowns();
+        if (closeAllDropdowns()) _menuClosedOnOutside = true;
     }
-});
+}
+document.addEventListener("pointerdown", _dismissMenusOnOutsideEvent, true);
+document.addEventListener("click", _dismissMenusOnOutsideEvent, true);
 document.addEventListener("contextmenu", () => {
     hideNameTooltip();
     if (!el.rowMenu.hidden) closeRowMenu();

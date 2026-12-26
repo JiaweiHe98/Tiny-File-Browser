@@ -5,6 +5,7 @@ const STORAGE_COLS = "tfb_col_widths_v2";
 const STORAGE_CONFLICT = "tfb_conflict_v2";
 const STORAGE_THEME = "tfb_theme_v2";
 const STORAGE_VIEW = "tfb_view_v2";
+const STORAGE_EXIF_PIN = "tfb_exif_pin_v2";
 
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
 
@@ -52,6 +53,7 @@ const state = {
     previewExifPath: "",
     previewExifData: null,
     previewExifOpen: false,
+    previewExifPinned: false,
     pathEditing: false,
 };
 
@@ -70,6 +72,7 @@ try {
     if (savedView === "card" || savedView === "list") {
         state.viewMode = savedView;
     }
+    state.previewExifPinned = localStorage.getItem(STORAGE_EXIF_PIN) === "1";
 } catch (_) {}
 
 // DOM elements (auto-mapped from static HTML [id] attributes to camelCase)

@@ -30,6 +30,7 @@ const imgState = {
     zoomLabelEl: null,
     gridBtnEl: null,
     exifBtnEl: null,
+    exifPinBtnEl: null,
     exifDrawerEl: null,
     exifBodyEl: null,
     exifFooterEl: null,
@@ -167,6 +168,7 @@ function teardownImageViewer() {
     imgState.zoomLabelEl = null;
     imgState.gridBtnEl = null;
     imgState.exifBtnEl = null;
+    imgState.exifPinBtnEl = null;
     imgState.exifDrawerEl = null;
     imgState.exifBodyEl = null;
     imgState.exifFooterEl = null;
@@ -174,6 +176,7 @@ function teardownImageViewer() {
     imgState.navNextEl = null;
     imgState.counterEl = null;
     el.previewBody.classList.remove("is-image-mode");
+    el.previewDialog.classList.remove("has-exif-open");
 }
 
 function teardownHexViewer() {
@@ -212,6 +215,7 @@ function _resetPreviewChrome() {
     state.previewExifPath = "";
     state.previewExifData = null;
     state.previewExifOpen = false;
+    el.previewDialog.classList.remove("has-exif-open");
     if (el.previewDirtyBadge) el.previewDirtyBadge.hidden = true;
     if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = true;
     if (el.previewHexBtn) el.previewHexBtn.hidden = true;
@@ -402,73 +406,27 @@ function renderExifDrawer(data, errorMsg = "") {
     if (!imgState.exifBodyEl || !imgState.exifFooterEl) return;
     imgState.exifBodyEl.innerHTML = "";
     imgState.exifFooterEl.innerHTML = "";
-
-    if (errorMsg) {
-        const p = document.createElement("p");
-        p.className = "muted-meta";
-        p.textContent = errorMsg;
-        imgState.exifBodyEl.appendChild(p);
+    if (errorMsg || !data) {
+        imgState.exifBodyEl.append(mkEl("p", "muted-meta", errorMsg || "Loading metadata..."));
         return;
     }
-    if (!data) {
-        const p = document.createElement("p");
-        p.className = "muted-meta";
-        p.textContent = "Loading metadata...";
-        imgState.exifBodyEl.appendChild(p);
-        return;
-    }
-
     const groups = data.groups || [];
     for (const group of groups) {
-        const sec = document.createElement("div");
-        const title = document.createElement("h4");
-        title.className = "exif-group-title";
-        title.textContent = group.title;
-        sec.appendChild(title);
-        const dl = document.createElement("dl");
-        dl.className = "exif-dl";
-        for (const [k, v] of group.items || []) {
-            const dt = document.createElement("dt");
-            dt.textContent = k;
-            const dd = document.createElement("dd");
-            dd.textContent = v;
-            dl.appendChild(dt);
-            dl.appendChild(dd);
-        }
-        sec.appendChild(dl);
-        imgState.exifBodyEl.appendChild(sec);
+        const sec = mkEl("div");
+        const dl = mkEl("dl", "exif-dl");
+        for (const [k, v] of group.items || []) dl.append(mkEl("dt", "", k), mkEl("dd", "", v));
+        sec.append(mkEl("h4", "exif-group-title", group.title), dl);
+        imgState.exifBodyEl.append(sec);
     }
-
-    if (!data.has_exif) {
-        const p = document.createElement("p");
-        p.className = "muted-meta";
-        p.textContent = "No EXIF metadata found";
-        imgState.exifBodyEl.appendChild(p);
-    }
-
-    if (data.gps && data.gps.text) {
-        const gpsBtn = document.createElement("button");
-        gpsBtn.type = "button";
-        gpsBtn.className = "button compact-btn";
-        gpsBtn.textContent = "Copy GPS";
-        gpsBtn.addEventListener("click", async () => {
-            const ok = await copyText(data.gps.text, "GPS coordinates copied");
-            if (ok) flashButtonCopied(gpsBtn);
-        });
-        imgState.exifFooterEl.appendChild(gpsBtn);
-    }
-
-    if (groups.length) {
-        const allBtn = document.createElement("button");
-        allBtn.type = "button";
-        allBtn.className = "button compact-btn";
-        allBtn.textContent = "Copy all";
-        allBtn.addEventListener("click", async () => {
-            const ok = await copyText(_formatExifCopyAll(data), "EXIF metadata copied");
-            if (ok) flashButtonCopied(allBtn);
-        });
-        imgState.exifFooterEl.appendChild(allBtn);
-    }
+    if (!data.has_exif) imgState.exifBodyEl.append(mkEl("p", "muted-meta", "No EXIF metadata found"));
+    const addCopy = (label, text, msg) => {
+        const b = mkEl("button", "button compact-btn", label);
+        b.type = "button";
+        b.onclick = async () => { if (await copyText(text, msg)) flashButtonCopied(b); };
+        imgState.exifFooterEl.append(b);
+    };
+    if (data.gps && data.gps.text) addCopy("Copy GPS", data.gps.text, "GPS coordinates copied");
+    if (groups.length) addCopy("Copy all", _formatExifCopyAll(data), "EXIF metadata copied");
 }
 
 async function loadExifForCurrentImage(entry) {
@@ -493,87 +451,88 @@ async function loadExifForCurrentImage(entry) {
     }
 }
 
+function _syncExifDrawerUi() {
+    const open = Boolean(imgState.active && state.previewExifOpen);
+    if (imgState.exifDrawerEl) imgState.exifDrawerEl.hidden = !open;
+    if (imgState.exifBtnEl) {
+        imgState.exifBtnEl.classList.toggle("active", open);
+        imgState.exifBtnEl.setAttribute("aria-pressed", open ? "true" : "false");
+    }
+    el.previewDialog.classList.toggle("has-exif-open", open);
+}
+
+function _syncExifPinBtn() {
+    const b = imgState.exifPinBtnEl;
+    if (!b) return;
+    const pinned = Boolean(state.previewExifPinned);
+    b.classList.toggle("active", pinned);
+    b.setAttribute("aria-pressed", pinned ? "true" : "false");
+    b.title = pinned ? "Unpin EXIF drawer" : "Keep EXIF drawer open for image previews";
+    const lbl = b.querySelector("span");
+    if (lbl) lbl.textContent = pinned ? "Pinned" : "Pin";
+}
+
+function toggleExifPin() {
+    state.previewExifPinned = !state.previewExifPinned;
+    try { localStorage.setItem(STORAGE_EXIF_PIN, state.previewExifPinned ? "1" : "0"); } catch (_) {}
+    _syncExifPinBtn();
+}
+
 function toggleExifDrawer() {
     if (!imgState.active || !imgState.exifDrawerEl || !state.previewEntry) return;
     state.previewExifOpen = !state.previewExifOpen;
-    imgState.exifDrawerEl.hidden = !state.previewExifOpen;
-    if (imgState.exifBtnEl) {
-        imgState.exifBtnEl.classList.toggle("active", state.previewExifOpen);
-        imgState.exifBtnEl.setAttribute("aria-pressed", state.previewExifOpen ? "true" : "false");
-    }
-    if (state.previewExifOpen) {
-        loadExifForCurrentImage(state.previewEntry);
-    }
-    if (imgState.fitMode) {
-        requestAnimationFrame(() => setImageFit(true));
-    }
+    _syncExifDrawerUi();
+    if (state.previewExifOpen) loadExifForCurrentImage(state.previewEntry);
+    if (imgState.fitMode) requestAnimationFrame(() => setImageFit(false));
 }
 
-function mountImagePreview(entry, rawUrl) {
+function mountImagePreview(entry, rawUrl, { openExif = false } = {}) {
     teardownImageViewer();
     imgState.active = true;
     state.previewExifOpen = false;
     el.previewBody.classList.add("is-image-mode");
     el.previewBody.innerHTML = "";
-
     imgState.gridOn = ALPHA_IMAGE_EXTS.has(entryExt(entry.name));
 
-    const workspace = document.createElement("div");
-    workspace.className = "preview-image-workspace";
-
-    const stage = document.createElement("div");
-    stage.className = "preview-image-stage";
-
-    const img = document.createElement("img");
+    const workspace = mkEl("div", "preview-image-workspace");
+    const stage = mkEl("div", "preview-image-stage");
+    const img = mkEl("img", imgState.gridOn ? "has-grid" : "");
     img.id = "preview-image";
     img.src = rawUrl;
     img.alt = "";
     img.draggable = false;
-    if (imgState.gridOn) img.classList.add("has-grid");
-    stage.appendChild(img);
+    stage.append(img);
 
-    const navPrev = document.createElement("button");
-    navPrev.type = "button";
-    navPrev.id = "preview-img-prev";
-    navPrev.className = "preview-img-nav is-prev";
-    navPrev.textContent = "\u2039";
-    navPrev.setAttribute("aria-label", "Previous image");
-    navPrev.title = "Previous image (\u2190)";
-    navPrev.addEventListener("click", (ev) => { ev.stopPropagation(); stepGallery(-1); });
-    const navNext = document.createElement("button");
-    navNext.type = "button";
-    navNext.id = "preview-img-next";
-    navNext.className = "preview-img-nav is-next";
-    navNext.textContent = "\u203a";
-    navNext.setAttribute("aria-label", "Next image");
-    navNext.title = "Next image (\u2192)";
-    navNext.addEventListener("click", (ev) => { ev.stopPropagation(); stepGallery(1); });
-    for (const btn of [navPrev, navNext]) {
-        for (const evName of ["pointerdown", "dblclick"]) btn.addEventListener(evName, (ev) => ev.stopPropagation());
-        stage.appendChild(btn);
-    }
-
-    const toolbar = document.createElement("div");
-    toolbar.className = "preview-img-toolbar";
-    toolbar.setAttribute("role", "toolbar");
-    toolbar.setAttribute("aria-label", "Image controls");
-
-    const mkBtn = (id, label, title, onClick, extraCls = "") => {
-        const b = document.createElement("button");
+    const mkNav = (id, cls, ch, lbl, title, d) => {
+        const b = mkEl("button", "preview-img-nav " + cls, ch);
         b.type = "button";
         b.id = id;
-        b.className = "img-tb-btn" + (extraCls ? " " + extraCls : "");
-        b.textContent = label;
+        b.setAttribute("aria-label", lbl);
         b.title = title;
-        b.addEventListener("click", (ev) => { ev.stopPropagation(); onClick(); });
-        toolbar.appendChild(b);
+        b.onclick = (ev) => { ev.stopPropagation(); stepGallery(d); };
+        for (const evName of ["pointerdown", "dblclick"]) b.addEventListener(evName, (ev) => ev.stopPropagation());
+        return b;
+    };
+    const navPrev = mkNav("preview-img-prev", "is-prev", "\u2039", "Previous image", "Previous image (\u2190)", -1);
+    const navNext = mkNav("preview-img-next", "is-next", "\u203a", "Next image", "Next image (\u2192)", 1);
+    stage.append(navPrev, navNext);
+
+    const toolbar = mkEl("div", "preview-img-toolbar");
+    toolbar.setAttribute("role", "toolbar");
+    toolbar.setAttribute("aria-label", "Image controls");
+    const mkBtn = (id, label, title, onClick, extraCls = "") => {
+        const b = mkEl("button", "img-tb-btn" + (extraCls ? " " + extraCls : ""), label);
+        b.type = "button";
+        b.id = id;
+        b.title = title;
+        b.onclick = (ev) => { ev.stopPropagation(); onClick(); };
+        toolbar.append(b);
         return b;
     };
     const mkSep = () => {
-        const s = document.createElement("span");
-        s.className = "img-tb-sep";
+        const s = mkEl("span", "img-tb-sep");
         s.setAttribute("aria-hidden", "true");
-        toolbar.appendChild(s);
+        toolbar.append(s);
     };
 
     mkBtn("preview-img-zoom-out", "\u2212", "Zoom out (-)", () => setImageZoomAt(imgState.scale / 1.25, null, null, true));
@@ -583,64 +542,50 @@ function mountImagePreview(entry, rawUrl) {
     mkBtn("preview-img-fit-btn", "Fit", "Fit to view (0)", () => setImageFit(true));
     mkBtn("preview-img-actual-btn", "1:1", "Actual size (1)", () => setImageZoomAt(1.0, null, null, true));
     mkSep();
-    const gridBtn = mkBtn("preview-img-grid-btn", "Grid", "Toggle transparency grid (g)", toggleImageGrid);
+    const gridBtn = mkBtn("preview-img-grid-btn", "Grid", "Toggle transparency grid (g)", toggleImageGrid, imgState.gridOn ? "active" : "");
     gridBtn.setAttribute("aria-pressed", imgState.gridOn ? "true" : "false");
-    if (imgState.gridOn) gridBtn.classList.add("active");
     mkSep();
     const exifBtn = mkBtn("preview-exif-btn", "EXIF", "Toggle metadata drawer (i)", toggleExifDrawer);
     exifBtn.setAttribute("aria-pressed", "false");
-    const counterEl = document.createElement("span");
+    const counterEl = mkEl("span", "img-tb-counter");
     counterEl.id = "preview-img-counter";
-    counterEl.className = "img-tb-counter";
     counterEl.hidden = true;
-    toolbar.appendChild(counterEl);
+    toolbar.append(counterEl);
+    for (const evName of ["pointerdown", "dblclick", "wheel"]) toolbar.addEventListener(evName, (ev) => ev.stopPropagation());
+    stage.append(toolbar);
 
-    for (const evName of ["pointerdown", "dblclick", "wheel"]) {
-        toolbar.addEventListener(evName, (ev) => ev.stopPropagation());
-    }
-    stage.appendChild(toolbar);
-
-    const drawer = document.createElement("aside");
+    const drawer = mkEl("aside", "preview-exif-drawer");
     drawer.id = "preview-exif-drawer";
-    drawer.className = "preview-exif-drawer";
     drawer.hidden = true;
-    const exifHdr = document.createElement("div");
-    exifHdr.className = "exif-header";
-    const exifTitle = document.createElement("span");
-    exifTitle.textContent = "Image Metadata";
-    const exifClose = document.createElement("button");
+    const exifHdr = mkEl("div", "exif-header");
+    const exifActions = mkEl("div", "exif-header-actions");
+    const exifPin = mkEl("button", "button compact-btn exif-pin-btn");
+    exifPin.type = "button";
+    exifPin.id = "preview-exif-pin-btn";
+    exifPin.append(createSvgIcon("0 0 16 16", "ui-icon", "M5.5 2.5h5l-.6 4 2 2v1.2H4.1V8.5l2-2-.6-4ZM8 9.7v4"), mkEl("span", "", "Pin"));
+    exifPin.onclick = toggleExifPin;
+    const exifClose = mkEl("button", "icon-button", "\u00d7");
     exifClose.type = "button";
-    exifClose.className = "icon-button";
     exifClose.setAttribute("aria-label", "Close metadata drawer");
-    exifClose.innerHTML = "&times;";
-    exifClose.addEventListener("click", toggleExifDrawer);
-    exifHdr.appendChild(exifTitle);
-    exifHdr.appendChild(exifClose);
-    const exifBody = document.createElement("div");
-    exifBody.className = "exif-body";
-    const exifFooter = document.createElement("div");
-    exifFooter.className = "exif-footer";
-    drawer.appendChild(exifHdr);
-    drawer.appendChild(exifBody);
-    drawer.appendChild(exifFooter);
+    exifClose.onclick = toggleExifDrawer;
+    exifActions.append(exifPin, exifClose);
+    exifHdr.append(mkEl("span", "", "Image Metadata"), exifActions);
+    const exifBody = mkEl("div", "exif-body");
+    const exifFooter = mkEl("div", "exif-footer");
+    drawer.append(exifHdr, exifBody, exifFooter);
 
-    workspace.appendChild(stage);
-    workspace.appendChild(drawer);
-    el.previewBody.appendChild(workspace);
+    workspace.append(stage, drawer);
+    el.previewBody.append(workspace);
 
-    imgState.stageEl = stage;
-    imgState.imgEl = img;
-    imgState.zoomLabelEl = zoomLabel;
-    imgState.gridBtnEl = gridBtn;
-    imgState.exifBtnEl = exifBtn;
-    imgState.exifDrawerEl = drawer;
-    imgState.exifBodyEl = exifBody;
-    imgState.exifFooterEl = exifFooter;
-    imgState.navPrevEl = navPrev;
-    imgState.navNextEl = navNext;
-    imgState.counterEl = counterEl;
+    Object.assign(imgState, { stageEl: stage, imgEl: img, zoomLabelEl: zoomLabel, gridBtnEl: gridBtn, exifBtnEl: exifBtn, exifPinBtnEl: exifPin, exifDrawerEl: drawer, exifBodyEl: exifBody, exifFooterEl: exifFooter, navPrevEl: navPrev, navNextEl: navNext, counterEl });
 
+    _syncExifPinBtn();
     _updateGalleryChrome(entry);
+    if (openExif || state.previewExifPinned) {
+        state.previewExifOpen = true;
+        _syncExifDrawerUi();
+        loadExifForCurrentImage(entry);
+    }
 
     img.addEventListener("load", () => {
         if (!imgState.active || imgState.imgEl !== img) return;
@@ -1064,7 +1009,7 @@ function openHexForEntry(entry) {
 
 const KNOWN_BINARY_EXTS = new Set(".bin .exe .dll .so .dylib .wasm .zip .tar .gz .tgz .bz2 .xz .zst .7z .rar .iso .img .dmg .deb .rpm .apk .whl .jar .pyc .o .a .sqlite .db .parquet .pt .pth .onnx .gguf .safetensors .ttf .otf .woff .woff2 .der .p12 .pfx .doc .docx .xls .xlsx .ppt .pptx".split(" "));
 
-async function openPreview(entry, { startInHex = false } = {}) {
+async function openPreview(entry, { startInHex = false, openExif = false } = {}) {
     state.previewEntry = entry;
     _resetPreviewChrome();
     const isKnownBin = KNOWN_BINARY_EXTS.has(entryExt(entry.name));
@@ -1085,6 +1030,7 @@ async function openPreview(entry, { startInHex = false } = {}) {
     el.previewSaveBtn.hidden = true;
     el.previewBody.innerHTML = "<p class='muted-meta'>Loading preview...</p>";
 
+    el.previewDialog.classList.toggle("has-exif-open", Boolean(entry.preview === "image" && !startInHex && (openExif || state.previewExifPinned)));
     if (!el.previewDialog.open) openDialog(el.previewDialog);
 
     if (startInHex) {
@@ -1094,7 +1040,7 @@ async function openPreview(entry, { startInHex = false } = {}) {
 
     const rawUrl = "/_tfb/raw" + entry.href;
     if (entry.preview === "image") {
-        mountImagePreview(entry, rawUrl);
+        mountImagePreview(entry, rawUrl, { openExif });
         return;
     }
     if (entry.preview === "video") {

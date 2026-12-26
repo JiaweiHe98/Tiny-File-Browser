@@ -468,6 +468,10 @@ function syncSelectionDom(visible = null) {
             if (cb) cb.checked = checked;
         }
     }
+    if (state.selected.size > 0 && state.focusedPath) {
+        state.focusedPath = null;
+        syncFocusDom();
+    }
     syncSelectAllState(items);
     updateBulkBar();
 }
@@ -491,14 +495,16 @@ function handleEntrySelectClick(ev, entry, idx, visible) {
         if (!ev.ctrlKey && !ev.metaKey) clearSelection();
         state.lastCheckedIndex = a;
         for (let i = Math.min(a, idx); i <= Math.max(a, idx); i += 1) selectEntry(visible[i]);
-        state.focusedPath = entry.path;
+        state.focusedPath = null;
         syncSelectionDom(visible);
         syncFocusDom();
-    } else if (ev.ctrlKey || ev.metaKey) {
+    } else if (ev.ctrlKey || ev.metaKey || state.selected.size > 0) {
         if (state.selected.has(entry.path)) deselectPath(entry.path);
         else selectEntry(entry);
-        setFocusedPath(entry.path, idx);
+        state.lastCheckedIndex = idx;
+        state.focusedPath = null;
         syncSelectionDom(visible);
+        syncFocusDom();
     } else {
         setFocusedPath(entry.path, idx);
     }
@@ -559,7 +565,8 @@ function _bindItemInteractions(node, entry, index, visible, cb) {
         if (ev.target.closest("a.name-link")) ev.preventDefault();
         ev.stopPropagation();
         if (isTouchInteraction(ev)) {
-            openEntry(entry);
+            if (state.selected.size > 0) handleEntrySelectClick(ev, entry, index, visible);
+            else openEntry(entry);
             return;
         }
         handleEntrySelectClick(ev, entry, index, visible);

@@ -1078,6 +1078,9 @@ tbody tr.focused {
 tbody tr.selected,
 tbody tr.selected.menu-open { background: var(--accent-soft); }
 tbody tr.selected.focused { box-shadow: inset 3px 0 0 var(--accent); }
+#table-shell.has-selection tbody tr[data-path],
+#table-shell.has-selection .folder-card,
+#table-shell.has-selection .file-card { cursor: pointer; }
 
 .name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .name-link {

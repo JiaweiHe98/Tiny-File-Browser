@@ -45,7 +45,8 @@ function _appendMenuButton(label, onClick, className = "") {
     btn.className = "menu-item" + (className ? " " + className : "");
     btn.setAttribute("role", "menuitem");
     btn.textContent = label;
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
         closeRowMenu();
         onClick();
     });

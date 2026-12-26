@@ -2291,32 +2291,87 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self.assertFalse(page.locator('input[aria-label="Select readme.txt"]').is_checked())
         self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').open"))
 
+        # Document-level blank-click clears .focused (e.g. header blank area / footer)
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/readme.txt"]').click()
+        self.assertEqual(page.locator("tr.focused").count(), 1)
+        page.locator(".app-header").click(position={"x": 640, "y": 12})
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/readme.txt"]').click()
+
         # 2) Focusing <a class="name-link"> and pressing Enter opens preview (never native download)
         page.locator('tr[data-path="/readme.txt"] a.name-link').focus()
         page.keyboard.press("Enter")
         page.wait_for_selector("#preview-dialog[open]")
         page.click("#preview-close-btn")
 
-        # 3) Right-click Select enters Selection Mode; re-opening shows Deselect; plain click keeps selection intact
+        # Capture-phase outside click closes List right-click menu (even when clicking another row/checkbox) & '...' still toggles
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('input[aria-label="Select alpha.png"]').click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        page.click("#bulk-clear-btn")
+        more_btn_r = page.locator('button[aria-label="Actions for readme.txt"]')
+        more_btn_r.click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        more_btn_r.click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+
+        # 3) Selection Mode: right-click Select clears stale .focused; plain click appends/toggles; 0 exits back to focus highlight
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator('tr[data-path="/alpha.png"]').evaluate("el => el.classList.contains('focused')"))
         page.locator('tr[data-path="/readme.txt"]').click(button="right")
         page.wait_for_selector('#row-menu .menu-item:has-text("Select")')
         page.locator('#row-menu .menu-item:has-text("Select")').click()
         self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (30 B)")
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        # Clicking interactive controls (#theme-btn, #bulk-summary) must NOT wipe selection
+        page.click("#theme-btn")
+        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
+        page.click("#theme-btn")
+        page.locator("#bulk-summary").click()
+        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
+        # Toggle off items via plain click -> last deselect auto-exits Selection Mode
         page.locator('tr[data-path="/alpha.png"]').click()
         self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (30 B)")
-        self.assertTrue(page.locator('tr[data-path="/alpha.png"]').evaluate("el => el.classList.contains('focused')"))
         page.locator('tr[data-path="/readme.txt"]').click(button="right")
         page.wait_for_selector('#row-menu .menu-item:has-text("Deselect")')
         page.keyboard.press("Escape")
-
-        # 4) Ctrl+Click, Ctrl+A, blank-click clear (clears selection + focus), layered Esc (menu -> selection -> focus)
-        page.locator('tr[data-path="/alpha.png"]').click(modifiers=["Control"])
-        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
-        page.keyboard.press("Control+a")
-        self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
-        page.locator("#table-wrap").click(position={"x": 400, "y": 500})
+        page.locator('tr[data-path="/readme.txt"]').click()
         self.assertTrue(page.locator("#bulk-bar").is_hidden())
         self.assertEqual(page.locator("tr.focused").count(), 0)
+        # Next plain click is back in Browse Mode (.focused highlight only)
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator('tr[data-path="/alpha.png"]').evaluate("el => el.classList.contains('focused')"))
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+
+        # 4) Ctrl+Click, Ctrl+A, document-level blank-click clear (footer/toolbar/canvas), layered Esc
+        page.locator('tr[data-path="/alpha.png"]').click(modifiers=["Control"])
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.keyboard.press("Control+a")
+        self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
+        # Option D1: 1st blank click closes open menu only (preserves selection); 2nd clears selection
+        page.locator('tr[data-path="/alpha.png"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        self.assertFalse(page.locator("#bulk-bar").is_hidden())
+        self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/alpha.png"]').click(modifiers=["Control"])
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator(".toolbar-panel").click(position={"x": 640, "y": 4})
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
         page.locator('tr[data-path="/readme.txt"]').click()
         page.keyboard.press("Enter")
         page.wait_for_selector("#preview-dialog[open]")
@@ -2365,6 +2420,13 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self.assertTrue(any("/_tfb/api/thumb" in u for u in reqs))
         self.assertTrue(any("snippet=1" in u for u in reqs))
 
+        # Card Mode: capture-phase outside click closes right-click menu
+        page.locator('.file-card[data-path="/alpha.png"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('.file-card[data-path="/camera.jpg"]').click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+
         # Single-click focus + Shift+Click spans Folders + Files; 0px shift on #bulk-bar reveal
         grid_before = page.locator("#card-grid-view").bounding_box()
         assert grid_before is not None
@@ -2376,6 +2438,12 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         assert grid_after is not None
         self.assertLessEqual(abs(grid_after["y"] - grid_before["y"]), 0.5)
 
+        # Card Mode Selection Mode toggle + auto-exit when last item unchecked
+        page.locator('.file-card[data-path="/readme.txt"]').click()
+        self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator('.file-card[data-path="/readme.txt"]').click()
+        self.assertIn("3 selected", page.locator("#bulk-summary").text_content() or "")
+
         # Bulk context menu Clear selection updates in-place (zero thumbnail/snippet reload)
         prev_reqs = len(reqs)
         page.locator('.file-card[data-path="/alpha.png"]').click(button="right")
@@ -2383,6 +2451,14 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.locator('#row-menu .menu-item:has-text("Clear selection")').click()
         self.assertTrue(page.locator("#bulk-bar").is_hidden())
         self.assertFalse(any(("/_tfb/api/thumb" in u or "snippet=1" in u) for u in reqs[prev_reqs:]))
+        # Card checkbox -> plain click toggle off exits Selection Mode -> next plain click highlights
+        page.locator('.file-card[data-path="/alpha.png"] .card-check').click(force=True)
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator('.file-card[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        page.locator('.file-card[data-path="/camera.jpg"]').click()
+        self.assertTrue(page.locator('.file-card[data-path="/camera.jpg"]').evaluate("el => el.classList.contains('focused')"))
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
 
         # Mouse-only blank-space Marquee selection inside Card Mode
         c_rect = page.locator('.file-card[data-path="/alpha.png"]').bounding_box()
@@ -2521,6 +2597,44 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.keyboard.press("f")
         page.click("#preview-close-btn")
 
+        # EXIF auto-widen (1440x800 -> ~1040px expands to ~1320px) + persistent Pin toggle
+        page.set_viewport_size({"width": 1440, "height": 800})
+        page.locator('.name-link:has-text("img_1.png")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self._wait_animations(page)
+        w_closed = page.locator("#preview-dialog").bounding_box()["width"]
+        page.click("#preview-exif-btn")
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        self._wait_animations(page)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('has-exif-open')"))
+        w_open = page.locator("#preview-dialog").bounding_box()["width"]
+        self.assertGreater(w_open, w_closed + 180)
+        self.assertAlmostEqual(w_open, 1320, delta=6)
+        page.click("#preview-exif-pin-btn")
+        self.assertTrue(page.locator("#preview-exif-pin-btn").evaluate("el => el.classList.contains('active')"))
+        self.assertIn("Pinned", page.locator("#preview-exif-pin-btn").text_content() or "")
+        self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_exif_pin_v2')"), "1")
+        page.click("#preview-close-btn")
+        page.locator('.name-link:has-text("img_2.png")').dblclick()
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('has-exif-open')"))
+        w_pinned_init = page.locator("#preview-dialog").bounding_box()["width"]
+        self.assertGreaterEqual(w_pinned_init, 1314)
+        page.click('#preview-exif-drawer button[aria-label="Close metadata drawer"]')
+        self.assertTrue(page.locator("#preview-exif-drawer").is_hidden())
+        self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_exif_pin_v2')"), "1")
+        page.click("#preview-close-btn")
+        page.locator('.name-link:has-text("img_1.png")').dblclick()
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        page.click("#preview-exif-pin-btn")
+        self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_exif_pin_v2')"), "0")
+        page.click("#preview-close-btn")
+        page.locator('.name-link:has-text("img_1.png")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self.assertTrue(page.locator("#preview-exif-drawer").is_hidden())
+        page.click("#preview-close-btn")
+        page.set_viewport_size({"width": 1280, "height": 800})
+
         # 2. Smart text vs binary detection (.pem & id_ed25519 -> text, DER .crt -> binary card, blob.bin -> 0 requests!)
         for txt_name in ("cert.pem", "id_ed25519"):
             page.locator(f'.name-link:has-text("{txt_name}")').dblclick()
@@ -2632,16 +2746,55 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(page)
 
-        # 1. Two-file #bulk-diff-btn -> #diff-summary-bar, CRLF↔LF badge, gap expand, controls, patch download
+        # 1. Two-file #bulk-diff-btn -> unified header (#diff-summary-bar, Swap/Reload in .modal-header), grouped Split headers
         page.locator('input[aria-label="Select v1.txt"]').click()
         page.locator('input[aria-label="Select v2.txt"]').click()
         page.wait_for_selector("#bulk-diff-btn:not([hidden])")
         page.click("#bulk-diff-btn")
         page.wait_for_selector("#diff-dialog[open]")
         page.wait_for_selector("#diff-summary-bar:not([hidden])")
+        self.assertTrue(page.locator("#diff-toolbar").is_visible())
+        self.assertTrue(page.locator("#diff-dialog .modal-header #diff-summary-bar").is_visible())
+        self.assertTrue(page.locator("#diff-dialog .modal-header .modal-actions #diff-swap-btn").is_visible())
+        self.assertTrue(page.locator("#diff-dialog .modal-header .modal-actions #diff-reload-btn").is_visible())
         sum_txt = page.locator("#diff-summary-bar").text_content() or ""
         self.assertIn("CRLF", sum_txt)
         self.assertEqual(page.locator("#diff-summary-bar .diff-stat-sq").count(), 5)
+        split_geom = page.evaluate(
+            """() => {
+                const tbl = document.querySelector('.diff-table');
+                const cols = tbl.querySelectorAll('colgroup col').length;
+                const ths = Array.from(tbl.querySelectorAll('thead th'));
+                const thA = tbl.querySelector('th.diff-pane-a');
+                const thB = tbl.querySelector('th.diff-pane-b');
+                const tdCodeA = tbl.querySelector('tbody td.diff-code-a');
+                const tdLnB = tbl.querySelector('tbody td.diff-ln-b');
+                const lnA = tbl.querySelector('tbody td.diff-ln');
+                return {
+                    cols,
+                    thCount: ths.length,
+                    colSpanA: thA.colSpan,
+                    colSpanB: thB.colSpan,
+                    badgeA: Boolean(thA.querySelector('.diff-side-badge.is-a')),
+                    badgeB: Boolean(thB.querySelector('.diff-side-badge.is-b')),
+                    thARight: thA.getBoundingClientRect().right,
+                    thBLeft: thB.getBoundingClientRect().left,
+                    codeARight: tdCodeA.getBoundingClientRect().right,
+                    lnBLeft: tdLnB.getBoundingClientRect().left,
+                    centerBw: parseFloat(getComputedStyle(thA).borderRightWidth),
+                    innerBw: parseFloat(getComputedStyle(lnA).borderRightWidth),
+                };
+            }"""
+        )
+        self.assertEqual(split_geom["cols"], 4)
+        self.assertEqual(split_geom["thCount"], 2)
+        self.assertEqual(split_geom["colSpanA"], 2)
+        self.assertEqual(split_geom["colSpanB"], 2)
+        self.assertTrue(split_geom["badgeA"] and split_geom["badgeB"])
+        self.assertLessEqual(abs(split_geom["thARight"] - split_geom["codeARight"]), 1.0)
+        self.assertLessEqual(abs(split_geom["thBLeft"] - split_geom["lnBLeft"]), 1.0)
+        self.assertLessEqual(abs(split_geom["thARight"] - split_geom["thBLeft"]), 1.0)
+        self.assertGreater(split_geom["centerBw"], split_geom["innerBw"])
 
         # Expand collapsed gap via colon-delimited slice_a/slice_b
         gap_btn = page.locator(".diff-gap-btn").first
@@ -2657,6 +2810,8 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v2.txt')")
         page.click("#diff-unified-btn")
         self.assertTrue(page.locator("#diff-unified-btn").evaluate("el => el.classList.contains('active')"))
+        self.assertGreaterEqual(page.locator(".diff-table thead .diff-side-badge.is-a").count(), 1)
+        self.assertGreaterEqual(page.locator(".diff-table thead .diff-side-badge.is-b").count(), 1)
         page.click("#diff-split-btn")
         page.locator(".diff-code-a").first.click()
         self.assertTrue(page.locator(".diff-table").evaluate("el => el.classList.contains('select-side-a')"))
@@ -2696,11 +2851,34 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v3.txt')")
         page.click("#diff-close-btn")
 
-        # 3. Binary diff aligned .diff-meta-table + soft rose mismatch + neutral Modified + SHA copy + Hex return
+        # Dedicated context for intentional 404 reload error (keeps main page strict on console errors)
+        err_page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
+        err_page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(err_page)
+        err_page.click('button[aria-label="Actions for v1.txt"]')
+        err_page.locator('#row-menu .menu-item:has-text("Compare with...")').click()
+        err_page.wait_for_selector("#picker-dialog[open]")
+        err_page.locator('.picker-row:has-text("other")').click()
+        err_page.wait_for_selector('.picker-row:has-text("v3.txt")')
+        err_page.locator('.picker-row:has-text("v3.txt")').click()
+        err_page.click("#picker-submit-btn")
+        err_page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v3.txt')")
+        (sub / "v3.txt").unlink()
+        err_page.click("#diff-reload-btn")
+        err_page.wait_for_function("() => { const p = document.querySelector('#diff-body .muted-meta'); return p && !p.textContent.includes('Computing diff'); }")
+        self.assertTrue(err_page.locator("#diff-toolbar").is_hidden())
+        self.assertTrue(err_page.locator("#diff-summary-bar").is_hidden())
+        err_page.click("#diff-close-btn")
+
+        # 3. Binary diff single header bar (toolbar hidden), aligned .diff-meta-table, no View EXIF, SHA copy + Hex return
         page.locator('input[aria-label="Select bin_a.bin"]').click()
         page.locator('input[aria-label="Select bin_b.bin"]').click()
         page.click("#bulk-diff-btn")
         page.wait_for_selector(".diff-meta-table")
+        self.assertTrue(page.locator("#diff-toolbar").is_hidden())
+        self.assertIn("Files differ", page.locator("#diff-summary-bar").text_content() or "")
+        self.assertIn("Binary comparison", page.locator("#diff-subtitle").text_content() or "")
+        self.assertEqual(page.locator('.diff-meta-table button:has-text("View EXIF")').count(), 0)
         bin_rows = page.evaluate(
             """() => Array.from(document.querySelectorAll('.diff-meta-table tbody tr')).map(tr => ({
                 prop: tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim(),
@@ -2723,21 +2901,44 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.click("#diff-close-btn")
         page.click("#bulk-clear-btn")
 
-        # 4. Side-by-side image diff (PNG 1x1 vs JPEG 8x8) + .diff-meta-table + Image Hex return
+        # 4. Side-by-side image diff inside unified .diff-meta-table (0.5px aligned centerline), single header bar, View EXIF + Hex return
         page.locator('input[aria-label="Select pic_a.png"]').click()
         page.locator('input[aria-label="Select pic_b.jpg"]').click()
         page.click("#bulk-diff-btn")
-        page.wait_for_selector(".diff-image-grid .diff-img-box.has-grid")
-        page.wait_for_selector(".diff-meta-table")
+        page.wait_for_selector(".diff-meta-table .diff-img-box.has-grid")
+        self.assertTrue(page.locator("#diff-toolbar").is_hidden())
+        self.assertIn("Image comparison", page.locator("#diff-subtitle").text_content() or "")
+        img_align = page.evaluate(
+            """() => {
+                const pr = document.querySelector('.diff-meta-preview-row').querySelectorAll('td');
+                const fr = Array.from(document.querySelectorAll('.diff-meta-table tbody tr'))
+                    .find(tr => tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim() === 'Filename')
+                    .querySelectorAll('td');
+                return {
+                    dA: Math.abs(pr[1].getBoundingClientRect().right - fr[1].getBoundingClientRect().right),
+                    dB: Math.abs(pr[2].getBoundingClientRect().left - fr[2].getBoundingClientRect().left),
+                };
+            }"""
+        )
+        self.assertLessEqual(img_align["dA"], 0.5)
+        self.assertLessEqual(img_align["dB"], 0.5)
         img_props = page.evaluate(
-            """() => Object.fromEntries(Array.from(document.querySelectorAll('.diff-meta-table tbody tr')).map(tr => [
-                tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim(),
-                tr.classList.contains('is-diff-mismatch'),
-            ]))"""
+            """() => Object.fromEntries(Array.from(document.querySelectorAll('.diff-meta-table tbody tr'))
+                .filter(tr => !tr.classList.contains('diff-meta-preview-row'))
+                .map(tr => [
+                    tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim(),
+                    tr.classList.contains('is-diff-mismatch'),
+                ]))"""
         )
         for p in ("Filename", "Path", "Size", "Format / MIME", "Dimensions", "SHA-256"):
             self.assertTrue(img_props[p], p)
         self.assertFalse(img_props["Modified"])
+        page.locator('.diff-meta-table button:has-text("View EXIF")').first.click()
+        page.wait_for_selector("#preview-dialog[open] #preview-exif-drawer:not([hidden])")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('has-exif-open')"))
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        self.assertTrue(page.evaluate("() => document.getElementById('diff-dialog').open"))
         page.locator('.diff-meta-table button:has-text("Open in Hex Viewer")').first.click()
         page.wait_for_selector("#preview-dialog[open] .hex-row")
         self.assertEqual(page.locator("#preview-hex-btn").text_content(), "Image")
@@ -2747,7 +2948,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.click("#diff-close-btn")
         page.click("#bulk-clear-btn")
 
-        # 5. Mobile 360x640 auto-Unified text + binary .diff-meta-table zero horizontal overflow (Light & Dark)
+        # 5. Mobile 360x640 auto-Unified text + image .diff-meta-table zero horizontal overflow (Light & Dark)
         mob = self._open_page(viewport=(360, 640))
         mob.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(mob)
@@ -2758,6 +2959,18 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self._wait_raf(mob, 2)
         ov = mob.evaluate("() => { const d = document.getElementById('diff-dialog'); return d.scrollWidth - d.clientWidth; }")
         self.assertLessEqual(ov, 1)
+        mob.click("#diff-split-btn")
+        mob.wait_for_selector("#diff-split-btn.active")
+        self._wait_raf(mob, 2)
+        col4 = mob.evaluate(
+            """() => {
+                const td = document.querySelector('.diff-table tbody td.diff-code-b');
+                return td ? { display: getComputedStyle(td).display, width: td.getBoundingClientRect().width } : null;
+            }"""
+        )
+        self.assertIsNotNone(col4)
+        self.assertNotEqual(col4["display"], "none")
+        self.assertGreater(col4["width"], 20)
         mob.click("#diff-close-btn")
         mob.click("#bulk-clear-btn")
         mob.locator('input[aria-label="Select pic_a.png"]').click()

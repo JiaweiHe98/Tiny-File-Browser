@@ -306,8 +306,15 @@
     <dialog id="diff-dialog" class="modal preview-modal diff-modal">
         <div class="modal-header">
             <div class="modal-title-group">
-                <strong id="diff-title">Diff</strong>
+                <div class="preview-title-line diff-title-line">
+                    <strong id="diff-title">Diff</strong>
+                    <div id="diff-summary-bar" class="diff-summary-bar" hidden></div>
+                </div>
                 <span id="diff-subtitle" class="muted-meta"></span>
+            </div>
+            <div class="modal-actions">
+                <button class="button compact-btn" id="diff-swap-btn" type="button" title="Swap A and B">Swap A&#8596;B</button>
+                <button class="button compact-btn" id="diff-reload-btn" type="button" title="Reload comparison">&#8635; Reload</button>
             </div>
             <div class="modal-window-controls">
                 <button class="icon-button" id="diff-fullscreen-btn" type="button" title="Fullscreen (f)" aria-label="Enter fullscreen" aria-pressed="false">
@@ -317,8 +324,7 @@
                 <button class="icon-button modal-close-btn" id="diff-close-btn" type="button" aria-label="Close diff">&times;</button>
             </div>
         </div>
-        <div id="diff-summary-bar" class="diff-summary-bar" hidden></div>
-        <div class="diff-toolbar">
+        <div id="diff-toolbar" class="diff-toolbar" hidden>
             <div class="diff-tb-group">
                 <button class="button compact-btn active" id="diff-split-btn" type="button" aria-pressed="true">Split</button>
                 <button class="button compact-btn" id="diff-unified-btn" type="button" aria-pressed="false">Unified</button>
@@ -329,13 +335,11 @@
                 <button class="button compact-btn" id="diff-ws-btn" type="button" aria-pressed="false" title="Ignore whitespace changes">Ignore spaces</button>
             </div>
             <div class="diff-tb-group">
-                <button class="button compact-btn" id="diff-swap-btn" type="button" title="Swap A and B">Swap A&#8596;B</button>
                 <button class="button compact-btn" id="diff-prev-btn" type="button" title="Previous change ([)">&#8593;</button>
                 <span id="diff-hunk-pos" class="diff-hunk-pos">0/0</span>
                 <button class="button compact-btn" id="diff-next-btn" type="button" title="Next change (])">&#8595;</button>
                 <button class="button compact-btn" id="diff-copy-patch-btn" type="button">Copy patch</button>
                 <button class="button compact-btn" id="diff-dl-patch-btn" type="button">.patch</button>
-                <button class="button compact-btn" id="diff-reload-btn" type="button" title="Reload comparison">&#8635; Reload</button>
             </div>
         </div>
         <div id="diff-stale-banner" class="diff-stale-banner" hidden>
