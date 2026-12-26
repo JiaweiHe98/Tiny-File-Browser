@@ -90,7 +90,20 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
     activeRowMenuTr = itemEl || (anchorOrPoint instanceof Element ? anchorOrPoint.closest("tr, .folder-card, .file-card") : null);
     el.rowMenu.innerHTML = "";
 
-    if (!entry.broken && !entry.escaped) {
+    const accessible = !entry.broken && !entry.escaped;
+    if (!state.info.read_only || accessible) {
+        const isSel = state.selected.has(entry.path);
+        _appendMenuButton(isSel ? "Deselect" : "Select", () => {
+            const visible = getVisibleEntries();
+            if (isSel) deselectPath(entry.path);
+            else selectEntry(entry);
+            state.lastCheckedIndex = visible.findIndex((e) => e.path === entry.path);
+            if (typeof syncSelectionDom === "function") syncSelectionDom(visible);
+        });
+        if (accessible || !state.info.read_only) _appendMenuSep();
+    }
+
+    if (accessible) {
         if (!entry.is_dir) {
             _appendMenuButton("Preview", () => openPreview(entry));
             _appendMenuLink("Download", "/_tfb/download" + entry.href);
@@ -108,12 +121,17 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
     }
 
     if (!state.info.read_only) {
-        if (el.rowMenu.children.length) _appendMenuSep();
+        if (accessible) _appendMenuSep();
         _appendMenuButton("Rename", () => renameEntry(entry));
         _appendMenuButton("Move...", () => moveOrCopyEntries([entry.path], "move"));
         _appendMenuButton("Copy...", () => moveOrCopyEntries([entry.path], "copy"));
         _appendMenuSep();
         _appendMenuButton("Delete", () => deleteEntries([entry.path], entry), "danger");
+    }
+
+    if (!el.rowMenu.children.length) {
+        closeRowMenu();
+        return;
     }
 
     if (activeRowMenuAnchor) activeRowMenuAnchor.setAttribute("aria-expanded", "true");
@@ -153,8 +171,11 @@ function openBulkContextMenu(point, itemEl = null) {
     _appendMenuSep();
     _appendMenuButton("Clear selection", () => {
         clearSelection();
-        renderTable();
-        updateBulkBar();
+        if (typeof syncSelectionDom === "function") syncSelectionDom();
+        else {
+            renderTable();
+            updateBulkBar();
+        }
     });
 
     if (activeRowMenuTr) activeRowMenuTr.classList.add("menu-open");

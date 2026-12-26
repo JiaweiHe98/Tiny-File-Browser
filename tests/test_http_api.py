@@ -598,6 +598,19 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertTrue(db["binary"])
         self.assertEqual(db["content"], "")
 
+        # Smart text/binary detection: PEM, extensionless key, DER binary .crt, and CJK tail=1
+        (self.root / "cert.pem").write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        (self.root / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n", encoding="utf-8")
+        (self.root / "der.crt").write_bytes(b"\x30\x82\x01\x0a\x02\x82\x01\x01\xff\xfe")
+        (self.root / "cjk_big.txt").write_text("你好世界\n" * 30000, encoding="utf-8")
+        self.assertFalse(self.json_request("GET", "/_tfb/api/text?path=/cert.pem")[2]["binary"])
+        self.assertFalse(self.json_request("GET", "/_tfb/api/text?path=/id_ed25519")[2]["binary"])
+        d_der = self.json_request("GET", "/_tfb/api/text?path=/der.crt")[2]
+        self.assertTrue(d_der["binary"])
+        self.assertEqual(d_der["content"], "")
+        d_cjk_tail = self.json_request("GET", "/_tfb/api/text?path=/cjk_big.txt&tail=1")[2]
+        self.assertFalse(d_cjk_tail["binary"])
+
     def test_api_diff_text_eol_bom_marks_gaps_truncated_binary_image_and_errors(self) -> None:
         # 1. Identical text
         (self.root / "same1.txt").write_text("alpha\nbeta\n", encoding="utf-8")
@@ -607,6 +620,10 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertEqual(d["mode"], "text")
         self.assertTrue(d["identical"])
         self.assertEqual(d["hunks"], [])
+        self.assertTrue(d["a"]["mtime_str"])
+        self.assertEqual(d["a"]["preview"], "text")
+        self.assertTrue(d["b"]["mtime_str"])
+        self.assertEqual(d["b"]["preview"], "text")
 
         # 2. Modified text + intra-line marks + noise suppression (<0.25 & >500 chars)
         (self.root / "a.txt").write_text(
@@ -694,7 +711,7 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertFalse(dt["full_identical"])
         self.assertGreater(dt["stats"]["added"], 0)
 
-        # 6. Binary mode & SHA-256
+        # 6. Binary mode & SHA-256 + NUL-free DER binary routing
         bin1 = b"\x00\x01\x02\x03"
         bin2 = b"\x00\x01\x02\x04"
         (self.root / "bin1.bin").write_bytes(bin1)
@@ -705,8 +722,17 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertFalse(db1["identical"])
         self.assertEqual(db1["a"]["sha256"], hashlib.sha256(bin1).hexdigest())
         self.assertEqual(db1["b"]["sha256"], hashlib.sha256(bin2).hexdigest())
+        self.assertTrue(db1["a"]["mtime_str"])
+        self.assertIsNone(db1["a"]["preview"])
 
-        # 7. Image mode with dimensions
+        (self.root / "der_a.crt").write_bytes(b"\x30\x82\x01\x0a\xff\xfe")
+        (self.root / "der_b.crt").write_bytes(b"\x30\x82\x01\x0b\xff\xfe")
+        s_der, _h_der, d_der = self.json_request("GET", "/_tfb/api/diff?a=/der_a.crt&b=/der_b.crt")
+        self.assertEqual(s_der, 200)
+        self.assertEqual(d_der["mode"], "binary")
+        self.assertFalse(d_der["identical"])
+
+        # 7. Image mode with dimensions, mtime_str, and preview=="image"
         png_a = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x20\x00\x00\x00\x10\x08\x02\x00\x00\x00\x00\x00\x00\x00"
         png_b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x40\x00\x00\x00\x30\x08\x02\x00\x00\x00\x00\x00\x00\x00"
         (self.root / "img_a.png").write_bytes(png_a)
@@ -716,6 +742,10 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertEqual(di["mode"], "image")
         self.assertEqual((di["a"]["width"], di["a"]["height"]), (32, 16))
         self.assertEqual((di["b"]["width"], di["b"]["height"]), (64, 48))
+        self.assertEqual(di["a"]["preview"], "image")
+        self.assertEqual(di["b"]["preview"], "image")
+        self.assertTrue(di["a"]["mtime_str"])
+        self.assertTrue(di["b"]["mtime_str"])
         self.assertFalse(di["identical"])
         self.assertEqual(di["size_delta"], 0)
 

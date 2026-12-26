@@ -281,6 +281,7 @@ if (el.tableWrap) {
             clearSelection();
             syncSelectionDom();
         }
+        if (typeof clearFocus === "function") clearFocus();
     });
     el.tableWrap.addEventListener("contextmenu", (ev) => {
         if (ev.shiftKey) return;
@@ -296,12 +297,20 @@ if (el.tableWrap) {
 const TFB_DRAG_MIME = "application/x-tfb-entries";
 let dragDepth = 0;
 let internalDragPaths = [];
+let internalDragEls = [];
 let activeDropTargetEl = null;
 let dropAltHeld = false;
 
 const _dragTypes = (ev) => Array.from((ev.dataTransfer && ev.dataTransfer.types) || []);
 const _isInternalDrag = (ev) => internalDragPaths.length > 0 || _dragTypes(ev).includes(TFB_DRAG_MIME);
 const _isExternalFileDrag = (ev) => !internalDragPaths.length && _dragTypes(ev).includes("Files");
+
+function _syncDragSourceClasses(copyMode) {
+    for (const node of internalDragEls) {
+        node.classList.toggle("is-drag-source", !copyMode);
+        node.classList.toggle("is-drag-copy-source", copyMode);
+    }
+}
 
 function _setDropPill(text, mode = "") {
     if (!el.dropPill) return;
@@ -326,6 +335,10 @@ function _clearDropTarget() {
 
 function clearDragState() {
     dragDepth = 0;
+    for (const node of internalDragEls) {
+        node.classList.remove("is-drag-source", "is-drag-copy-source");
+    }
+    internalDragEls = [];
     internalDragPaths = [];
     dropAltHeld = false;
     _clearDropTarget();
@@ -347,6 +360,7 @@ function _internalDropIssue(dest, paths, copyMode) {
 }
 
 function _paintDragFeedback(targetEl, isInternal, copyMode) {
+    if (isInternal) _syncDragSourceClasses(copyMode);
     if (targetEl !== activeDropTargetEl) {
         _clearDropTarget();
         activeDropTargetEl = targetEl;
@@ -384,11 +398,26 @@ function beginInternalDrag(ev, paths) {
     if (state.info.read_only || !paths || !paths.length) return;
     internalDragPaths = paths.slice();
     dropAltHeld = Boolean(ev.altKey);
+    const pathSet = new Set(internalDragPaths);
+    internalDragEls = Array.from(
+        document.querySelectorAll("#file-tbody tr[data-path], #card-grid-view [data-path]")
+    ).filter((n) => pathSet.has(n.dataset.path));
+    _syncDragSourceClasses(dropAltHeld);
     if (ev.dataTransfer) {
         try {
             ev.dataTransfer.setData(TFB_DRAG_MIME, JSON.stringify(internalDragPaths));
             ev.dataTransfer.setData("text/plain", internalDragPaths.join("\n"));
             ev.dataTransfer.effectAllowed = "copyMove";
+            if (typeof ev.dataTransfer.setDragImage === "function") {
+                const ghost = document.createElement("div");
+                ghost.className = "drag-ghost";
+                ghost.textContent = internalDragPaths.length === 1
+                    ? (internalDragPaths[0].split("/").pop() || internalDragPaths[0])
+                    : `${internalDragPaths.length} items`;
+                document.body.appendChild(ghost);
+                ev.dataTransfer.setDragImage(ghost, 14, 14);
+                requestAnimationFrame(() => ghost.remove());
+            }
         } catch (_) {}
     }
 }
@@ -464,7 +493,10 @@ document.addEventListener("drop", async (ev) => {
         try {
             const op = copyMode ? "copy" : "move";
             const res = await apiPost("/_tfb/api/" + op, { sources: paths, destination: dest });
-            clearSelection();
+            if (paths.some((p) => state.selected.has(p))) {
+                for (const p of paths) deselectPath(p);
+                syncSelectionDom();
+            }
             const past = copyMode ? "Copied" : "Moved";
             toast(`${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`, "ok");
             await loadDirectory(state.currentPath, { preserveScroll: true });
@@ -569,13 +601,18 @@ document.addEventListener("keydown", (ev) => {
     }
     if (ev.key === "Escape") {
         const closedMenu = closeAllDropdowns();
-        if (!closedMenu && !hasOpenModal() && state.selected.size) {
-            clearSelection();
-            syncSelectionDom();
+        if (!closedMenu && !hasOpenModal()) {
+            if (state.selected.size) {
+                clearSelection();
+                syncSelectionDom();
+            } else if (typeof clearFocus === "function") {
+                clearFocus();
+            }
         }
         return;
     }
-    const tag = document.activeElement && document.activeElement.tagName;
+    const activeEl = document.activeElement;
+    const tag = activeEl && activeEl.tagName;
     const inInput = tag === "INPUT" || tag === "TEXTAREA";
     if (inInput || hasOpenModal()) return;
 
@@ -594,11 +631,22 @@ document.addEventListener("keydown", (ev) => {
     } else if (ev.key.toLowerCase() === "v") {
         ev.preventDefault();
         setViewMode(state.viewMode === "card" ? "list" : "card");
-    } else if (ev.key === "Enter" && tag !== "BUTTON" && tag !== "A" && state.selected.size === 1) {
-        const sole = resolveEntry(Array.from(state.selected)[0]);
-        if (sole) {
+    } else if (ev.key === "Enter") {
+        const isNameLink = Boolean(activeEl && activeEl.classList && activeEl.classList.contains("name-link"));
+        if (tag === "BUTTON" || (tag === "A" && !isNameLink)) return;
+        let targetEntry = null;
+        if (state.selected.size === 1) {
+            targetEntry = resolveEntry(Array.from(state.selected)[0]);
+        } else if (state.selected.size === 0 && state.focusedPath) {
+            targetEntry = resolveEntry(state.focusedPath);
+        }
+        if (!targetEntry && isNameLink) {
+            const holder = activeEl.closest("[data-path]");
+            if (holder) targetEntry = resolveEntry(holder.dataset.path);
+        }
+        if (targetEntry) {
             ev.preventDefault();
-            openEntry(sole);
+            openEntry(targetEntry);
         }
     } else if (ev.key === "Backspace" && state.parentPath !== null) {
         ev.preventDefault();

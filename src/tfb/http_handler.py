@@ -29,6 +29,7 @@ from .fs import (
     disk_usage_info,
     display_path_for,
     guess_mime,
+    is_binary_bytes,
     list_directory,
     make_etag,
     parse_range_header,
@@ -567,7 +568,14 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
             return
 
-        is_binary = b"\x00" in raw[:8192]
+        check_raw = raw
+        if truncated and tail_mode and not snippet_mode:
+            lead = 0
+            while lead < 3 and lead < len(check_raw) and 0x80 <= check_raw[lead] < 0xC0:
+                lead += 1
+            if lead:
+                check_raw = check_raw[lead:]
+        is_binary = is_binary_bytes(check_raw)
         content = "" if is_binary else raw.decode("utf-8", errors="replace")
         if snippet_mode and not is_binary:
             lines = content.splitlines()

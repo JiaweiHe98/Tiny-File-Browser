@@ -551,80 +551,95 @@ function _renderTextDiff(data) {
     _syncDiffToolbar();
 }
 
-function _buildDiffMetaCard(label, meta, isImage = false) {
-    const card = document.createElement("div");
-    card.className = "diff-card";
-
-    const title = document.createElement("div");
-    title.className = "diff-card-title";
-    title.textContent = `${label}: ${meta.name}`;
-    title.title = meta.path;
-    card.appendChild(title);
-
-    if (isImage) {
-        const box = document.createElement("div");
-        box.className = "diff-img-box" + (DIFF_ALPHA_EXTS.has(entryExt(meta.name)) ? " has-grid" : "");
-        const img = document.createElement("img");
-        img.src = "/_tfb/raw" + meta.href;
-        img.alt = meta.name;
-        img.draggable = false;
-        box.appendChild(img);
-        card.appendChild(box);
-    }
-
-    const facts = [
-        meta.path,
-        [meta.size_human, meta.mime].filter(Boolean).join(" \u00b7 "),
-    ];
-    if (isImage && meta.width && meta.height) {
-        facts.push(`${meta.width} \u00d7 ${meta.height} px` + (meta.format ? ` \u00b7 ${meta.format}` : ""));
-    }
-    const metaP = document.createElement("p");
-    metaP.className = "muted-meta";
-    metaP.textContent = facts.filter(Boolean).join(" \u00b7 ");
-    card.appendChild(metaP);
-
-    const hashDiv = document.createElement("div");
-    hashDiv.className = "diff-card-hash";
-    hashDiv.textContent = meta.sha256 ? ("SHA-256: " + meta.sha256) : "SHA-256: skipped (>100 MB)";
-    card.appendChild(hashDiv);
-
-    const actions = document.createElement("div");
-    actions.className = "diff-tb-group";
-    const dl = document.createElement("a");
-    dl.className = "button compact-btn";
-    dl.href = "/_tfb/download" + meta.href;
-    dl.textContent = "Download";
-    actions.appendChild(dl);
-
-    const hexBtn = document.createElement("button");
-    hexBtn.type = "button";
-    hexBtn.className = "button compact-btn";
-    hexBtn.textContent = "Open in Hex Viewer";
-    hexBtn.addEventListener("click", () => {
-        if (typeof openHexForEntry === "function") openHexForEntry(meta);
-    });
-    actions.appendChild(hexBtn);
-    card.appendChild(actions);
-
-    return card;
-}
-
 function _renderNonTextDiff(data) {
     el.diffBody.innerHTML = "";
-    diffState.tableEl = null;
-    diffState.tbodyEl = null;
-    diffState.loadMoreEl = null;
+    diffState.tableEl = diffState.tbodyEl = diffState.loadMoreEl = null;
     diffState.flatItems = [];
     diffState.changedHunks = [];
     if (el.diffMinimap) el.diffMinimap.hidden = true;
 
     const isImage = data.mode === "image";
-    const grid = document.createElement("div");
-    grid.className = isImage ? "diff-image-grid" : "diff-binary-grid";
-    grid.appendChild(_buildDiffMetaCard("A", data.a, isImage));
-    grid.appendChild(_buildDiffMetaCard("B", data.b, isImage));
-    el.diffBody.appendChild(grid);
+    const { a, b } = data;
+    const wrap = mkEl("div", "diff-non-text");
+
+    if (isImage) {
+        const grid = mkEl("div", "diff-image-grid");
+        for (const [lbl, m] of [["A", a], ["B", b]]) {
+            const col = mkEl("div", "diff-img-col");
+            const cap = mkEl("div", "diff-img-cap", `${lbl}: ${m.name}`);
+            cap.title = m.path;
+            const box = mkEl("div", "diff-img-box" + (DIFF_ALPHA_EXTS.has(entryExt(m.name)) ? " has-grid" : ""));
+            const img = mkEl("img");
+            img.src = "/_tfb/raw" + m.href;
+            img.alt = m.name;
+            img.draggable = false;
+            box.append(img);
+            col.append(cap, box);
+            grid.append(col);
+        }
+        wrap.append(grid);
+    }
+
+    const fmtMime = (m) => [m.format, m.mime].filter(Boolean).join(" \u00b7 ") || "\u2014";
+    const fmtSize = (m) => `${m.size_human || "0 B"} (${Number(m.size || 0).toLocaleString()} B)`;
+    const fmtDim = (m) => (m.width && m.height ? `${m.width} \u00d7 ${m.height} px` : "Unknown");
+
+    const rows = [
+        ["Filename", a.name, b.name, a.name !== b.name],
+        ["Path", a.path, b.path, a.path !== b.path],
+        ["Size", fmtSize(a), fmtSize(b), a.size !== b.size],
+        ["Format / MIME", fmtMime(a), fmtMime(b), (a.format || "") !== (b.format || "") || (a.mime || "") !== (b.mime || "")],
+    ];
+    if (isImage) rows.push(["Dimensions", fmtDim(a), fmtDim(b), (a.width || 0) !== (b.width || 0) || (a.height || 0) !== (b.height || 0)]);
+    rows.push(
+        ["Modified", a.mtime_str || "\u2014", b.mtime_str || "\u2014", false],
+        ["SHA-256", a.sha256, b.sha256, Boolean(a.sha256 && b.sha256 && a.sha256 !== b.sha256), "h"],
+        ["Actions", a, b, false, "a"],
+    );
+
+    const table = mkEl("table", "diff-meta-table");
+    const htr = mkEl("tr");
+    for (const [cls, txt] of [["diff-meta-prop", "Property"], ["", "File A"], ["", "File B"]]) htr.append(mkEl("th", cls, txt));
+    const thead = mkEl("thead");
+    thead.append(htr);
+    const tbody = mkEl("tbody");
+
+    for (const [prop, va, vb, diff, kind] of rows) {
+        const tr = mkEl("tr", diff ? "is-diff-mismatch" : "");
+        const ptd = mkEl("td", "diff-meta-prop", prop);
+        if (diff) ptd.append(mkEl("span", "diff-mismatch-badge", "Differs"));
+        tr.append(ptd);
+        for (const v of [va, vb]) {
+            const td = mkEl("td", kind === "a" ? "" : "diff-meta-val");
+            if (kind === "h") {
+                const hw = mkEl("div", "diff-meta-hash");
+                hw.append(mkEl("code", "", v || "Skipped (>100 MB)"));
+                if (v) {
+                    const cp = mkEl("button", "button compact-btn", "Copy");
+                    cp.type = "button";
+                    cp.onclick = async () => { if (await copyText(v, "SHA-256 copied")) flashButtonCopied(cp); };
+                    hw.append(cp);
+                }
+                td.append(hw);
+            } else if (kind === "a") {
+                const grp = mkEl("div", "diff-tb-group");
+                const dl = mkEl("a", "button compact-btn", "Download");
+                dl.href = "/_tfb/download" + v.href;
+                const hx = mkEl("button", "button compact-btn", "Open in Hex Viewer");
+                hx.type = "button";
+                hx.onclick = () => { if (typeof openHexForEntry === "function") openHexForEntry(v); };
+                grp.append(dl, hx);
+                td.append(grp);
+            } else {
+                td.textContent = v;
+            }
+            tr.append(td);
+        }
+        tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    wrap.append(table);
+    el.diffBody.append(wrap);
     _syncDiffToolbar();
 }
 

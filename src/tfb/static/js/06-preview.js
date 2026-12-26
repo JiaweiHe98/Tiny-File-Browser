@@ -100,7 +100,8 @@ function _syncHexBtn() {
     if (!el.previewHexBtn) return;
     el.previewHexBtn.classList.toggle("active", hexState.active);
     el.previewHexBtn.setAttribute("aria-pressed", hexState.active ? "true" : "false");
-    el.previewHexBtn.textContent = hexState.active ? (state.previewIsBinary ? "Summary" : "Text") : "Hex";
+    const isImg = state.previewEntry && state.previewEntry.preview === "image";
+    el.previewHexBtn.textContent = hexState.active ? (isImg ? "Image" : (state.previewIsBinary ? "Summary" : "Text")) : "Hex";
 }
 
 async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = {}) {
@@ -1061,10 +1062,13 @@ function openHexForEntry(entry) {
     openPreview(entry, { startInHex: true });
 }
 
+const KNOWN_BINARY_EXTS = new Set(".bin .exe .dll .so .dylib .wasm .zip .tar .gz .tgz .bz2 .xz .zst .7z .rar .iso .img .dmg .deb .rpm .apk .whl .jar .pyc .o .a .sqlite .db .parquet .pt .pth .onnx .gguf .safetensors .ttf .otf .woff .woff2 .der .p12 .pfx .doc .docx .xls .xlsx .ppt .pptx".split(" "));
+
 async function openPreview(entry, { startInHex = false } = {}) {
     state.previewEntry = entry;
     _resetPreviewChrome();
-    state.previewIsBinary = startInHex ? entry.preview !== "text" : entry.preview === null;
+    const isKnownBin = KNOWN_BINARY_EXTS.has(entryExt(entry.name));
+    state.previewIsBinary = entry.preview === null && (startInHex || isKnownBin);
 
     el.previewTitle.textContent = entry.name;
     el.previewTitle.title = entry.name;
@@ -1105,7 +1109,7 @@ async function openPreview(entry, { startInHex = false } = {}) {
         el.previewBody.innerHTML = `<iframe class="preview-iframe" src="${rawUrl}"></iframe>`;
         return;
     }
-    if (entry.preview === null) {
+    if (entry.preview === null && isKnownBin) {
         renderBinarySummaryCard(entry);
         return;
     }
@@ -1291,7 +1295,12 @@ if (el.previewHexBtn) {
     el.previewHexBtn.addEventListener("click", () => {
         if (!state.previewEntry) return;
         if (hexState.active) {
-            if (state.previewIsBinary) renderBinarySummaryCard(state.previewEntry);
+            if (state.previewEntry.preview === "image") {
+                teardownHexViewer();
+                mountImagePreview(state.previewEntry, "/_tfb/raw" + state.previewEntry.href);
+                el.previewHexBtn.hidden = false;
+                _syncHexBtn();
+            } else if (state.previewIsBinary) renderBinarySummaryCard(state.previewEntry);
             else loadTextPreview(state.previewEntry, state.previewTail);
         } else {
             requestExitPreview("switch-hex");

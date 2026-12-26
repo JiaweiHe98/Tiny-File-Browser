@@ -2111,27 +2111,58 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.wait_for_selector('.name-link:has-text("into_root.txt")')
         self.assertTrue((root / "into_root.txt").exists())
 
-        # Internal single drag-to-move onto subfolder row
-        page.evaluate(
+        # Internal single drag-to-move on unselected item keeps #bulk-bar hidden,
+        # applies .is-drag-source -> .is-drag-copy-source on Alt, and cleans up on drop/dragend.
+        drag_vis = page.evaluate(
             """() => {
                 const src = document.querySelector('tr[data-path="/move_me.txt"]');
                 const dst = document.querySelector('tr[data-drop-dir="/dest"]');
                 const dt = new DataTransfer();
                 src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                const bulkHidden = document.getElementById('bulk-bar').hidden;
+                const moveCls = src.classList.contains('is-drag-source');
                 dst.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: true }));
+                const copyCls = src.classList.contains('is-drag-copy-source') && !src.classList.contains('is-drag-source');
+                dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: false }));
+                dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: false }));
+                src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+                const cleared = !src.classList.contains('is-drag-source') && !src.classList.contains('is-drag-copy-source');
+                return { bulkHidden, moveCls, copyCls, cleared };
+            }"""
+        )
+        self.assertEqual(drag_vis, {"bulkHidden": True, "moveCls": True, "copyCls": True, "cleared": True})
+        page.wait_for_selector('#toast-container .toast:has-text("Moved 1 item to /dest")')
+        self.assertTrue((dest / "move_me.txt").exists())
+        self.assertFalse((root / "move_me.txt").exists())
+        self.assertTrue(page.locator("#drop-pill").is_hidden())
+
+        # Dragging a different unselected item while batch_1.txt is selected preserves selection
+        page.locator('input[aria-label="Select batch_1.txt"]').click()
+        (root / "solo_card.txt").write_text("card drag\n", encoding="utf-8")
+        page.click("#refresh-btn")
+        page.wait_for_selector('tr[data-path="/solo_card.txt"]')
+        page.click("#view-card-btn")
+        page.wait_for_selector('.file-card[data-path="/solo_card.txt"] .card-snippet-pre')
+        page.evaluate(
+            """() => {
+                const src = document.querySelector('.file-card[data-path="/solo_card.txt"]');
+                const dst = document.querySelector('.folder-card[data-drop-dir="/dest"]');
+                const dt = new DataTransfer();
+                src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
                 dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
                 dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
                 src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
             }"""
         )
         page.wait_for_selector('#toast-container .toast:has-text("Moved 1 item to /dest")')
-        self.assertTrue((dest / "move_me.txt").exists())
-        self.assertFalse((root / "move_me.txt").exists())
-        self.assertTrue(page.locator("#drop-pill").is_hidden())
+        self.assertTrue((dest / "solo_card.txt").exists())
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.click("#view-list-btn")
+        page.wait_for_selector("#file-table:not([hidden])")
 
         # Internal multi-select Alt-drag-to-copy onto subfolder row
-        page.locator('input[aria-label="Select batch_1.txt"]').click()
-        page.locator('input[aria-label="Select batch_2.txt"]').click()
+        page.locator('#file-tbody input[aria-label="Select batch_2.txt"]').click()
         page.evaluate(
             """() => {
                 const src = document.querySelector('tr[data-path="/batch_1.txt"]');
@@ -2163,10 +2194,10 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self.assertTrue(page.locator("#drop-pill").is_hidden())
 
         # Navigate into /dest/nested -> drop onto breadcrumb root and #back-btn
-        page.locator('.name-link:has-text("dest")').dblclick()
+        page.locator('#file-tbody .name-link:has-text("dest")').dblclick()
         page.wait_for_url("**/dest")
         self._wait_ready(page)
-        page.locator('.name-link:has-text("nested")').dblclick()
+        page.locator('#file-tbody .name-link:has-text("nested")').dblclick()
         page.wait_for_url("**/dest/nested")
         self._wait_ready(page)
         _ext_drop('.crumb-item[data-drop-dir="/"]', "to_root_crumb.txt", "crumb")
@@ -2235,7 +2266,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(page)
 
-        # #view-toggle sits in .header-row right of #address-bar and left of ZIP
+        # #view-toggle sits in .header-row right of #address-bar and left of ZIP; check Day/Dark active tint swap
         pos = page.evaluate(
             """() => {
                 const ab = document.getElementById('address-bar').getBoundingClientRect();
@@ -2246,22 +2277,52 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         )
         self.assertLessEqual(pos["abRight"], pos["vtLeft"] + 2)
         self.assertLessEqual(pos["vtRight"], pos["zLeft"] + 2)
+        vt_light = page.evaluate(
+            """() => [getComputedStyle(document.getElementById('view-list-btn')).backgroundColor,
+                      getComputedStyle(document.getElementById('view-card-btn')).backgroundColor]"""
+        )
+        self.assertNotEqual(vt_light[0], vt_light[1])
 
-        # Unified desktop interaction in List mode: single click selects, Ctrl toggles, Enter opens, Ctrl+A selects all
+        # Two-state desktop interaction in List mode:
+        # 1) Plain single-click only focuses (.focused) — #bulk-bar stays hidden, checkbox unchecked
         page.locator('tr[data-path="/readme.txt"]').click()
-        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (30 B)")
+        self.assertTrue(page.locator('tr[data-path="/readme.txt"]').evaluate("el => el.classList.contains('focused')"))
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertFalse(page.locator('input[aria-label="Select readme.txt"]').is_checked())
         self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').open"))
+
+        # 2) Focusing <a class="name-link"> and pressing Enter opens preview (never native download)
+        page.locator('tr[data-path="/readme.txt"] a.name-link').focus()
+        page.keyboard.press("Enter")
+        page.wait_for_selector("#preview-dialog[open]")
+        page.click("#preview-close-btn")
+
+        # 3) Right-click Select enters Selection Mode; re-opening shows Deselect; plain click keeps selection intact
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector('#row-menu .menu-item:has-text("Select")')
+        page.locator('#row-menu .menu-item:has-text("Select")').click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (30 B)")
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (30 B)")
+        self.assertTrue(page.locator('tr[data-path="/alpha.png"]').evaluate("el => el.classList.contains('focused')"))
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector('#row-menu .menu-item:has-text("Deselect")')
+        page.keyboard.press("Escape")
+
+        # 4) Ctrl+Click, Ctrl+A, blank-click clear (clears selection + focus), layered Esc (menu -> selection -> focus)
         page.locator('tr[data-path="/alpha.png"]').click(modifiers=["Control"])
         self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
         page.keyboard.press("Control+a")
         self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
         page.locator("#table-wrap").click(position={"x": 400, "y": 500})
         self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertEqual(page.locator("tr.focused").count(), 0)
         page.locator('tr[data-path="/readme.txt"]').click()
         page.keyboard.press("Enter")
         page.wait_for_selector("#preview-dialog[open]")
         page.click("#preview-close-btn")
-        page.click("#bulk-clear-btn")
+        page.keyboard.press("Escape")
+        self.assertEqual(page.locator("tr.focused").count(), 0)
 
         # Blank-canvas right-click context menu in List mode
         page.locator("#table-wrap").click(button="right", position={"x": 400, "y": 500})
@@ -2272,6 +2333,27 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.locator('#row-menu .menu-item:has-text("Switch to Card view")').click()
         page.wait_for_selector("#card-grid-view:not([hidden])")
         self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_view_v2')"), "card")
+        page.evaluate("() => Promise.all(document.getElementById('view-toggle').getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})))")
+        vt_light_card = page.evaluate(
+            """() => [getComputedStyle(document.getElementById('view-list-btn')).backgroundColor,
+                      getComputedStyle(document.getElementById('view-card-btn')).backgroundColor]"""
+        )
+        self.assertEqual(vt_light_card, [vt_light[1], vt_light[0]])
+
+        # Joined .sort-control-group alignment and Asc <-> Desc label toggle
+        sort_gap = page.evaluate(
+            """() => {
+                const t = document.getElementById('sort-trigger').getBoundingClientRect();
+                const d = document.getElementById('sort-dir-btn').getBoundingClientRect();
+                return Math.abs(d.left - t.right);
+            }"""
+        )
+        self.assertLessEqual(sort_gap, 2)
+        self.assertIn("Asc", page.locator("#sort-dir-btn").text_content() or "")
+        page.click("#sort-dir-btn")
+        self.assertIn("Desc", page.locator("#sort-dir-btn").text_content() or "")
+        page.click("#sort-dir-btn")
+        self.assertIn("Asc", page.locator("#sort-dir-btn").text_content() or "")
 
         # Lazy IFD1 thumb + text snippet loaded; JPEG is-cover vs PNG is-contain + .has-grid
         page.wait_for_selector('.file-card[data-path="/camera.jpg"] img.card-thumb-img.is-cover')
@@ -2283,16 +2365,24 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self.assertTrue(any("/_tfb/api/thumb" in u for u in reqs))
         self.assertTrue(any("snippet=1" in u for u in reqs))
 
-        # Shift+Click spans Folders + Files; 0px shift on #bulk-bar reveal
+        # Single-click focus + Shift+Click spans Folders + Files; 0px shift on #bulk-bar reveal
         grid_before = page.locator("#card-grid-view").bounding_box()
         assert grid_before is not None
         page.locator('.folder-card[data-path="/dir_one"]').click()
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
         page.locator('.file-card[data-path="/camera.jpg"]').click(modifiers=["Shift"])
         self.assertIn("3 selected", page.locator("#bulk-summary").text_content() or "")
         grid_after = page.locator("#card-grid-view").bounding_box()
         assert grid_after is not None
         self.assertLessEqual(abs(grid_after["y"] - grid_before["y"]), 0.5)
-        page.click("#bulk-clear-btn")
+
+        # Bulk context menu Clear selection updates in-place (zero thumbnail/snippet reload)
+        prev_reqs = len(reqs)
+        page.locator('.file-card[data-path="/alpha.png"]').click(button="right")
+        page.wait_for_selector('#row-menu .menu-item:has-text("Clear selection")')
+        page.locator('#row-menu .menu-item:has-text("Clear selection")').click()
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertFalse(any(("/_tfb/api/thumb" in u or "snippet=1" in u) for u in reqs[prev_reqs:]))
 
         # Mouse-only blank-space Marquee selection inside Card Mode
         c_rect = page.locator('.file-card[data-path="/alpha.png"]').bounding_box()
@@ -2311,6 +2401,13 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(page.locator(".file-card.selected").count(), 2)
         page.click("#bulk-clear-btn")
 
+        # Card Mode vertical scroll footer Showing X–Y of N parity
+        page.set_viewport_size({"width": 1280, "height": 300})
+        self._wait_raf(page, 3)
+        self.assertRegex(page.locator("#footer-stats").text_content() or "", r"^Showing \d+\u2013\d+ of 4 items")
+        page.set_viewport_size({"width": 1280, "height": 800})
+        self._wait_raf(page, 2)
+
         # Toggle back via 'v' shortcut & verify reload persistence of card mode after pressing 'v' again
         page.keyboard.press("v")
         page.wait_for_selector("#file-table:not([hidden])")
@@ -2319,14 +2416,32 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.reload(wait_until="networkidle")
         page.wait_for_selector("#card-grid-view:not([hidden])")
 
-        # Mobile 360x640 2-col card grid zero horizontal overflow + Dark mode
+        # Mobile 360x640 2-col card grid zero horizontal overflow + compact .sort-dir-label hidden + Dark mode
         for vp in ((680, 700), (480, 700), (360, 640)):
             page.set_viewport_size({"width": vp[0], "height": vp[1]})
             self._wait_raf(page, 2)
             ov = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
             self.assertLessEqual(ov, 1, f"overflow at {vp}: {ov}")
+        self.assertEqual(
+            page.evaluate("() => getComputedStyle(document.querySelector('.sort-dir-label')).display"),
+            "none",
+        )
         page.click("#theme-btn")
         self.assertEqual(page.evaluate("() => document.documentElement.dataset.theme"), "dark")
+        vt_dark = page.evaluate(
+            """() => [getComputedStyle(document.getElementById('view-list-btn')).backgroundColor,
+                      getComputedStyle(document.getElementById('view-card-btn')).backgroundColor]"""
+        )
+        self.assertNotEqual(vt_dark[0], vt_dark[1])
+
+        # Read-only right-click on broken symlink never opens empty #row-menu
+        (root / "broken_ro").symlink_to(root / "does_not_exist")
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800))
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('tr[data-path="/broken_ro"]').click(button="right")
+        self.assertTrue(ro_page.locator("#row-menu").is_hidden())
 
         # Touch context opens on single tap with visible checkboxes
         touch = self._open_page(viewport=(390, 844), has_touch=True)
@@ -2347,11 +2462,20 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         (root / "blob.bin").write_bytes(bytes(range(256)) * 100)  # 25.6 KB (> 16 KB)
         (root / "empty.bin").write_bytes(b"")
         (root / "note.txt").write_text("Hello Hex!\n", encoding="utf-8")
+        (root / "cert.pem").write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        (root / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n", encoding="utf-8")
+        (root / "der.crt").write_bytes(b"\x30\x82\x01\x0a\x02\x82\x01\x01\xff\xfe")
 
         srv = self._start_bundle_server(root)
         page = self._open_page(viewport=(1280, 800))
         raw_reqs: list[tuple[str, str]] = []
-        page.on("request", lambda r: raw_reqs.append((r.url, r.headers.get("range", ""))) if "/_tfb/raw/" in r.url else None)
+        text_reqs: list[str] = []
+        def _on_req(r) -> None:
+            if "/_tfb/raw/" in r.url:
+                raw_reqs.append((r.url, r.headers.get("range", "")))
+            elif "/_tfb/api/text" in r.url:
+                text_reqs.append(r.url)
+        page.on("request", _on_req)
         page.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(page)
 
@@ -2397,10 +2521,30 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.keyboard.press("f")
         page.click("#preview-close-btn")
 
-        # 2. Strictly opt-in Hex Mode on binary .bin (0 Range fetches before click!)
+        # 2. Smart text vs binary detection (.pem & id_ed25519 -> text, DER .crt -> binary card, blob.bin -> 0 requests!)
+        for txt_name in ("cert.pem", "id_ed25519"):
+            page.locator(f'.name-link:has-text("{txt_name}")').dblclick()
+            page.wait_for_selector("pre.preview-code")
+            page.click("#preview-hex-btn")
+            page.wait_for_selector(".hex-row")
+            page.click("#preview-hex-btn")
+            page.wait_for_selector("pre.preview-code")
+            page.click("#preview-close-btn")
+
         raw_reqs.clear()
+        text_reqs.clear()
+        page.locator('.name-link:has-text("der.crt")').dblclick()
+        page.wait_for_selector("#preview-binary-card")
+        self.assertTrue(any("der.crt" in u for u in text_reqs))
+        self.assertEqual([r for r in raw_reqs if "der.crt" in r[0]], [])
+        page.click("#preview-close-btn")
+
+        # 3. Strictly opt-in Hex Mode on known binary .bin (0 api/text AND 0 Range fetches before click!)
+        raw_reqs.clear()
+        text_reqs.clear()
         page.locator('.name-link:has-text("blob.bin")').dblclick()
         page.wait_for_selector("#preview-binary-card")
+        self.assertEqual([u for u in text_reqs if "blob.bin" in u], [])
         self.assertEqual([r for r in raw_reqs if "blob.bin" in r[0]], [])
         page.click("#preview-open-hex-btn")
         page.wait_for_selector(".hex-row")
@@ -2446,6 +2590,24 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
             "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
         )
+        jpg_8x8 = bytes.fromhex(
+            "ffd8ffe000104a46494600010100000100010000ffdb00430006040506050406060506070706080a"
+            "100a0a09090a140e0f0c1017141818171416161a1d251f1a1b231c1616202c20232627292a29191f"
+            "2d302d283025282928ffdb0043010707070a080a130a0a13281a161a282828282828282828282828"
+            "2828282828282828282828282828282828282828282828282828282828282828282828282828ffc0"
+            "0011080008000803012200021101031101ffc4001f00000105010101010101000000000000000001"
+            "02030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221"
+            "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526272829"
+            "2a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a"
+            "838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6"
+            "c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003"
+            "0101010101010101010000000000000102030405060708090a0bffc400b511000201020404030407"
+            "05040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015"
+            "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a53545556575859"
+            "5a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6"
+            "a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9ea"
+            "f2f3f4f5f6f7f8f9faffda000c03010002110311003f006514515f7a7c61ffd9"
+        )
         root = self._make_temp_dir()
         lines_a = [f"ctx {i:03d}" for i in range(45)]
         lines_b = list(lines_a)
@@ -2457,9 +2619,13 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         sub.mkdir()
         (sub / "v3.txt").write_text("\n".join(lines_a) + "\n", encoding="utf-8")
         (root / "bin_a.bin").write_bytes(b"\x00\x01\x02\x03")
-        (root / "bin_b.bin").write_bytes(b"\x00\x01\x02\x09")
+        (root / "bin_b.bin").write_bytes(b"\x00\x01\x02\x09\x0a")
+        os.utime(root / "bin_a.bin", (1700000000, 1700000000))
+        os.utime(root / "bin_b.bin", (1710000000, 1710000000))
         (root / "pic_a.png").write_bytes(png_1x1)
-        (root / "pic_b.png").write_bytes(png_1x1)
+        (root / "pic_b.jpg").write_bytes(jpg_8x8)
+        os.utime(root / "pic_a.png", (1700000000, 1700000000))
+        os.utime(root / "pic_b.jpg", (1710000000, 1710000000))
 
         srv = self._start_bundle_server(root)
         page = self._open_page(viewport=(1280, 800))
@@ -2530,26 +2696,58 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v3.txt')")
         page.click("#diff-close-btn")
 
-        # 3. Binary diff card + opt-in Open in Hex Viewer
+        # 3. Binary diff aligned .diff-meta-table + soft rose mismatch + neutral Modified + SHA copy + Hex return
         page.locator('input[aria-label="Select bin_a.bin"]').click()
         page.locator('input[aria-label="Select bin_b.bin"]').click()
         page.click("#bulk-diff-btn")
-        page.wait_for_selector(".diff-binary-grid")
-        page.locator('.diff-binary-grid button:has-text("Open in Hex Viewer")').first.click()
+        page.wait_for_selector(".diff-meta-table")
+        bin_rows = page.evaluate(
+            """() => Array.from(document.querySelectorAll('.diff-meta-table tbody tr')).map(tr => ({
+                prop: tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim(),
+                diff: tr.classList.contains('is-diff-mismatch'),
+                bg: getComputedStyle(tr.querySelector('td.diff-meta-val') || tr.firstElementChild).backgroundColor,
+            }))"""
+        )
+        by_prop = {r["prop"]: r for r in bin_rows}
+        for p in ("Filename", "Path", "Size", "SHA-256"):
+            self.assertTrue(by_prop[p]["diff"], p)
+            self.assertNotEqual(by_prop[p]["bg"], "rgb(255, 0, 0)")
+        self.assertFalse(by_prop["Modified"]["diff"])
+        page.locator('.diff-meta-hash button:has-text("Copy")').first.click()
+        page.wait_for_selector('.diff-meta-hash button.is-copied')
+        page.locator('.diff-meta-table button:has-text("Open in Hex Viewer")').first.click()
         page.wait_for_selector("#preview-dialog[open] .hex-row")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#preview-binary-card")
         page.click("#preview-close-btn")
         page.click("#diff-close-btn")
         page.click("#bulk-clear-btn")
 
-        # 4. Side-by-side image diff
+        # 4. Side-by-side image diff (PNG 1x1 vs JPEG 8x8) + .diff-meta-table + Image Hex return
         page.locator('input[aria-label="Select pic_a.png"]').click()
-        page.locator('input[aria-label="Select pic_b.png"]').click()
+        page.locator('input[aria-label="Select pic_b.jpg"]').click()
         page.click("#bulk-diff-btn")
         page.wait_for_selector(".diff-image-grid .diff-img-box.has-grid")
+        page.wait_for_selector(".diff-meta-table")
+        img_props = page.evaluate(
+            """() => Object.fromEntries(Array.from(document.querySelectorAll('.diff-meta-table tbody tr')).map(tr => [
+                tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim(),
+                tr.classList.contains('is-diff-mismatch'),
+            ]))"""
+        )
+        for p in ("Filename", "Path", "Size", "Format / MIME", "Dimensions", "SHA-256"):
+            self.assertTrue(img_props[p], p)
+        self.assertFalse(img_props["Modified"])
+        page.locator('.diff-meta-table button:has-text("Open in Hex Viewer")').first.click()
+        page.wait_for_selector("#preview-dialog[open] .hex-row")
+        self.assertEqual(page.locator("#preview-hex-btn").text_content(), "Image")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#preview-image")
+        page.click("#preview-close-btn")
         page.click("#diff-close-btn")
         page.click("#bulk-clear-btn")
 
-        # 5. Mobile 360x640 auto-Unified zero horizontal overflow
+        # 5. Mobile 360x640 auto-Unified text + binary .diff-meta-table zero horizontal overflow (Light & Dark)
         mob = self._open_page(viewport=(360, 640))
         mob.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(mob)
@@ -2560,6 +2758,18 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self._wait_raf(mob, 2)
         ov = mob.evaluate("() => { const d = document.getElementById('diff-dialog'); return d.scrollWidth - d.clientWidth; }")
         self.assertLessEqual(ov, 1)
+        mob.click("#diff-close-btn")
+        mob.click("#bulk-clear-btn")
+        mob.locator('input[aria-label="Select pic_a.png"]').click()
+        mob.locator('input[aria-label="Select pic_b.jpg"]').click()
+        mob.click("#bulk-diff-btn")
+        mob.wait_for_selector(".diff-meta-table")
+        for dark in (False, True):
+            if dark:
+                mob.evaluate("() => document.documentElement.dataset.theme = 'dark'")
+            self._wait_raf(mob, 2)
+            ov2 = mob.evaluate("() => { const d = document.getElementById('diff-dialog'); return d.scrollWidth - d.clientWidth; }")
+            self.assertLessEqual(ov2, 1)
 
     def test_v221_edit_mode_cancel_ctrl_s_and_dirty_guards(self) -> None:
         root = self._make_temp_dir()

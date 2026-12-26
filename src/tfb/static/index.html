@@ -124,19 +124,21 @@
             <div class="table-wrap" id="table-wrap">
                 <div class="card-header-bar" id="card-header-bar" hidden>
                     <div class="card-check-slot"><input id="card-select-all" type="checkbox" aria-label="Select all items"></div>
-                    <div class="tfb-dropdown" id="sort-dropdown" data-value="name">
-                        <button class="dropdown-trigger compact-btn" id="sort-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" title="Sort items">
-                            <span class="dropdown-prefix">Sort:</span>
-                            <span class="dropdown-value" id="sort-label">Name</span>
-                            <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                        </button>
-                        <div class="dropdown-panel" id="sort-panel" role="listbox" aria-label="Sort field" hidden>
-                            <button class="menu-item is-selected" type="button" role="option" data-value="name" aria-selected="true"><span>Name</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                            <button class="menu-item" type="button" role="option" data-value="size" aria-selected="false"><span>Size</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                            <button class="menu-item" type="button" role="option" data-value="mtime" aria-selected="false"><span>Modified</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                    <div class="sort-control-group">
+                        <div class="tfb-dropdown" id="sort-dropdown" data-value="name">
+                            <button class="dropdown-trigger compact-btn" id="sort-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" title="Sort items">
+                                <span class="dropdown-prefix">Sort:</span>
+                                <span class="dropdown-value" id="sort-label">Name</span>
+                                <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            </button>
+                            <div class="dropdown-panel" id="sort-panel" role="listbox" aria-label="Sort field" hidden>
+                                <button class="menu-item is-selected" type="button" role="option" data-value="name" aria-selected="true"><span>Name</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                                <button class="menu-item" type="button" role="option" data-value="size" aria-selected="false"><span>Size</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                                <button class="menu-item" type="button" role="option" data-value="mtime" aria-selected="false"><span>Modified</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                            </div>
                         </div>
+                        <button class="sort-dir-btn" id="sort-dir-btn" type="button" title="Toggle sort direction" aria-label="Sort ascending"><span class="sort-dir-arrow" aria-hidden="true">&#8593;</span><span class="sort-dir-label"> Asc</span></button>
                     </div>
-                    <button class="icon-button sort-dir-btn" id="sort-dir-btn" type="button" title="Toggle sort direction" aria-label="Sort ascending">&#9650;</button>
                 </div>
                 <table class="file-table" id="file-table">
                     <colgroup>
@@ -356,7 +358,7 @@
             <dl class="shortcuts-list">
                 <div><dt><kbd>/</kbd></dt><dd>Focus filter / search</dd></div>
                 <div><dt><kbd>v</kbd></dt><dd>Toggle List / Card view</dd></div>
-                <div><dt><kbd>Enter</kbd></dt><dd>Open selected folder or preview file</dd></div>
+                <div><dt><kbd>Enter</kbd></dt><dd>Open focused or selected item</dd></div>
                 <div><dt><kbd>Backspace</kbd></dt><dd>Go to parent folder</dd></div>
                 <div><dt><kbd>r</kbd></dt><dd>Refresh current folder</dd></div>
                 <div><dt><kbd>u</kbd></dt><dd>Upload files</dd></div>
@@ -370,7 +372,7 @@
                 <div><dt><kbd>[ / ]</kbd></dt><dd>Previous / next diff change</dd></div>
                 <div><dt><kbd>Shift+Click</kbd></dt><dd>Select range of items</dd></div>
                 <div><dt><kbd>Right-click</kbd></dt><dd>Item, bulk, or blank-canvas menu</dd></div>
-                <div><dt><kbd>Esc</kbd></dt><dd>Close modal, exit fullscreen, menus, or clear selection</dd></div>
+                <div><dt><kbd>Esc</kbd></dt><dd>Close modal, exit fullscreen, menus, or clear selection / focus</dd></div>
             </dl>
         </div>
     </dialog>

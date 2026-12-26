@@ -11,8 +11,10 @@ from .exif import extract_image_exif
 from .fs import (
     compute_sha256,
     display_path_for,
+    format_time,
     guess_mime,
     human_size,
+    is_binary_bytes,
     preview_kind_for,
     web_path_for,
 )
@@ -144,7 +146,14 @@ def _diff_maybe_sha256(path: Path, size: int) -> str | None:
         return None
 
 
-def _diff_file_meta(root: Path, path: Path, mime: str, size: int) -> dict[str, object]:
+def _diff_file_meta(
+    root: Path,
+    path: Path,
+    mime: str,
+    size: int,
+    mtime: float | None = None,
+    preview: str | None = None,
+) -> dict[str, object]:
     return {
         "name": path.name,
         "path": display_path_for(root, path),
@@ -152,7 +161,20 @@ def _diff_file_meta(root: Path, path: Path, mime: str, size: int) -> dict[str, o
         "mime": mime,
         "size": size,
         "size_human": human_size(size),
+        "mtime_str": format_time(mtime) if mtime is not None else "",
+        "preview": preview,
     }
+
+
+def _diff_is_binary(raw: bytes, sliced_tail: bool) -> bool:
+    check_raw = raw
+    if sliced_tail:
+        lead = 0
+        while lead < 3 and lead < len(check_raw) and 0x80 <= check_raw[lead] < 0xC0:
+            lead += 1
+        if lead:
+            check_raw = check_raw[lead:]
+    return is_binary_bytes(check_raw)
 
 
 def _diff_build_hunk_rows(
@@ -324,13 +346,14 @@ def compute_file_diff(
     """Compare two regular files in image, binary, or text mode using pure Python stdlib."""
     mime_a = guess_mime(path_a)
     mime_b = guess_mime(path_b)
-    size_a = path_a.stat().st_size
-    size_b = path_b.stat().st_size
-    meta_a = _diff_file_meta(root, path_a, mime_a, size_a)
-    meta_b = _diff_file_meta(root, path_b, mime_b, size_b)
-
+    st_a = path_a.stat()
+    st_b = path_b.stat()
+    size_a = st_a.st_size
+    size_b = st_b.st_size
     kind_a = preview_kind_for(path_a, mime_a)
     kind_b = preview_kind_for(path_b, mime_b)
+    meta_a = _diff_file_meta(root, path_a, mime_a, size_a, mtime=st_a.st_mtime, preview=kind_a)
+    meta_b = _diff_file_meta(root, path_b, mime_b, size_b, mtime=st_b.st_mtime, preview=kind_b)
     if kind_a == "image" and kind_b == "image":
         exif_a = extract_image_exif(path_a)
         exif_b = extract_image_exif(path_b)
@@ -350,7 +373,7 @@ def compute_file_diff(
 
     raw_a, total_a, trunc_a = _diff_read_window(path_a, tail=tail)
     raw_b, total_b, trunc_b = _diff_read_window(path_b, tail=tail)
-    if b"\x00" in raw_a[:8192] or b"\x00" in raw_b[:8192]:
+    if _diff_is_binary(raw_a, trunc_a and tail) or _diff_is_binary(raw_b, trunc_b and tail):
         sha_a = _diff_maybe_sha256(path_a, total_a)
         sha_b = _diff_maybe_sha256(path_b, total_b)
         meta_a["sha256"] = sha_a

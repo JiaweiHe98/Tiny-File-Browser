@@ -90,6 +90,7 @@ async function recoverDeletedDirectory(missingPath, reqId = null) {
             state.searchEntries = null;
             state.searchTruncated = false;
             clearSelection();
+            state.focusedPath = null;
             window.history.replaceState({ path: state.currentPath }, "", encodePathSegments(state.currentPath));
             document.title = (state.currentPath === "/" ? "/" : state.currentPath.split("/").pop()) + " \u2014 Tiny File Browser";
             renderHeader();
@@ -128,6 +129,7 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
 
         if (!preserveScroll) {
             clearSelection();
+            state.focusedPath = null;
         } else {
             const byPath = new Map(state.entries.map((e) => [e.path, e]));
             for (const p of Array.from(state.selected)) {
@@ -470,23 +472,36 @@ function syncSelectionDom(visible = null) {
     updateBulkBar();
 }
 
-function handleEntrySelectClick(ev, entry, index, visible) {
-    if (ev.shiftKey && state.lastCheckedIndex >= 0 && visible.length) {
+function syncFocusDom() {
+    for (const n of document.querySelectorAll("#file-tbody tr[data-path], #card-grid-view [data-path]")) {
+        n.classList.toggle("focused", Boolean(state.focusedPath && n.dataset.path === state.focusedPath));
+    }
+}
+function setFocusedPath(p, i = -1) {
+    state.focusedPath = p || null;
+    if (i >= 0) state.lastCheckedIndex = i;
+    syncFocusDom();
+}
+function clearFocus() {
+    if (state.focusedPath) setFocusedPath(null);
+}
+function handleEntrySelectClick(ev, entry, idx, visible) {
+    if (ev.shiftKey && visible.length) {
+        const a = Math.min(visible.length - 1, Math.max(0, state.lastCheckedIndex >= 0 ? state.lastCheckedIndex : idx));
         if (!ev.ctrlKey && !ev.metaKey) clearSelection();
-        const last = Math.min(visible.length - 1, Math.max(0, state.lastCheckedIndex));
-        const start = Math.min(last, index);
-        const end = Math.max(last, index);
-        for (let i = start; i <= end; i += 1) selectEntry(visible[i]);
+        state.lastCheckedIndex = a;
+        for (let i = Math.min(a, idx); i <= Math.max(a, idx); i += 1) selectEntry(visible[i]);
+        state.focusedPath = entry.path;
+        syncSelectionDom(visible);
+        syncFocusDom();
     } else if (ev.ctrlKey || ev.metaKey) {
         if (state.selected.has(entry.path)) deselectPath(entry.path);
         else selectEntry(entry);
-        state.lastCheckedIndex = index;
+        setFocusedPath(entry.path, idx);
+        syncSelectionDom(visible);
     } else {
-        clearSelection();
-        selectEntry(entry);
-        state.lastCheckedIndex = index;
+        setFocusedPath(entry.path, idx);
     }
-    syncSelectionDom(visible);
 }
 
 function _bindItemInteractions(node, entry, index, visible, cb) {
@@ -498,14 +513,9 @@ function _bindItemInteractions(node, entry, index, visible, cb) {
     if (canDrag) {
         node.draggable = true;
         node.addEventListener("dragstart", (ev) => {
-            if (!state.selected.has(entry.path)) {
-                clearSelection();
-                selectEntry(entry);
-                state.lastCheckedIndex = index;
-                syncSelectionDom(visible);
-            }
+            const dragPaths = state.selected.has(entry.path) ? Array.from(state.selected) : [entry.path];
             if (typeof beginInternalDrag === "function") {
-                beginInternalDrag(ev, Array.from(state.selected));
+                beginInternalDrag(ev, dragPaths);
             }
         });
     }
@@ -599,8 +609,11 @@ function renderSortIndicators() {
         }
     }
     if (el.sortDirBtn) {
-        el.sortDirBtn.textContent = state.sortAsc ? "\u25b2" : "\u25bc";
+        const arrow = state.sortAsc ? "\u2191" : "\u2193";
+        const dirText = state.sortAsc ? "Asc" : "Desc";
+        el.sortDirBtn.innerHTML = `<span class="sort-dir-arrow" aria-hidden="true">${arrow}</span><span class="sort-dir-label"> ${dirText}</span>`;
         el.sortDirBtn.setAttribute("aria-label", state.sortAsc ? "Sort ascending" : "Sort descending");
+        el.sortDirBtn.title = state.sortAsc ? "Sort ascending (click for descending)" : "Sort descending (click for ascending)";
     }
 }
 
@@ -887,6 +900,7 @@ function renderCards(visible) {
             const card = document.createElement("div");
             card.className = "folder-card";
             if (state.selected.has(entry.path)) card.classList.add("selected");
+            if (state.focusedPath === entry.path) card.classList.add("focused");
 
             const cb = document.createElement("input");
             cb.type = "checkbox";
@@ -918,6 +932,7 @@ function renderCards(visible) {
             const card = document.createElement("div");
             card.className = "file-card";
             if (state.selected.has(entry.path)) card.classList.add("selected");
+            if (state.focusedPath === entry.path) card.classList.add("focused");
 
             const head = document.createElement("div");
             head.className = "card-head";
@@ -969,6 +984,9 @@ function renderTable() {
     _syncViewChrome();
     renderSortIndicators();
     const visible = getVisibleEntries();
+    if (state.focusedPath && !visible.some((e) => e.path === state.focusedPath)) {
+        state.focusedPath = null;
+    }
 
     if (state.viewMode === "card") {
         renderCards(visible);
@@ -997,6 +1015,7 @@ function renderTable() {
     visible.forEach((entry, index) => {
         const tr = document.createElement("tr");
         if (state.selected.has(entry.path)) tr.classList.add("selected");
+        if (state.focusedPath === entry.path) tr.classList.add("focused");
 
         // Checkbox
         const checkTd = document.createElement("td");
@@ -1269,6 +1288,30 @@ function updateTableScrollIndicators() {
     shell.classList.toggle("can-scroll-up", canUp);
     shell.classList.toggle("can-scroll-down", canDown);
 
+    if (isCard && (canUp || canDown) && footerTotalCount > 0 && el.cardGridView) {
+        const cards = el.cardGridView.querySelectorAll(".folder-card, .file-card");
+        if (cards.length === footerTotalCount) {
+            const wr = wrap.getBoundingClientRect();
+            const topEdge = wr.top + theadH;
+            const botEdge = wr.bottom;
+            let firstIdx = -1;
+            let lastIdx = -1;
+            for (let i = 0; i < cards.length; i += 1) {
+                const r = cards[i].getBoundingClientRect();
+                const midY = r.top + r.height / 2;
+                if (midY >= topEdge && firstIdx === -1) firstIdx = i;
+                if (midY <= botEdge) lastIdx = i;
+            }
+            if (firstIdx < 0) firstIdx = 0;
+            if (lastIdx < firstIdx) lastIdx = firstIdx;
+            if (firstIdx > 0 || lastIdx < cards.length - 1) {
+                const rangeText = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
+                el.footerStats.textContent = rangeText;
+                el.footerStats.title = rangeText;
+                return;
+            }
+        }
+    }
     const rows = isCard ? [] : el.tbody.rows;
     if (!isCard && (canUp || canDown) && footerTotalCount > 0 && rows.length === footerTotalCount) {
         const n = rows.length;
