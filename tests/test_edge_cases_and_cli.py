@@ -59,11 +59,52 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         self.assertIn('id="preview-fullscreen-btn"', bundle_html)
         self.assertIn("preview-exif-drawer", bundle_html)
         self.assertIn('id="floating-dock"', bundle_html)
+        for required_id in (
+            'id="diff-dialog"',
+            'id="diff-summary-bar"',
+            'id="diff-stale-banner"',
+            'id="diff-minimap"',
+            'id="card-grid-view"',
+            'id="marquee-box"',
+            'id="view-toggle"',
+            'id="preview-hex-btn"',
+            'id="preview-cancel-edit-btn"',
+            'id="preview-dirty-badge"',
+            'id="confirm-alt-btn"',
+            'id="drop-pill"',
+            'sort-control-group',
+            'id="sort-dir-btn"',
+            'sort-dir-label',
+        ):
+            self.assertIn(required_id, bundle_html)
 
         self.assertNotIn("selection.zip", js_raw)
         js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", js_raw)
         native_calls = re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments)
         self.assertEqual(native_calls, [], f"Unexpected native browser dialogs in js/*.js: {native_calls}")
+
+    def test_is_binary_bytes_matrix_and_expanded_preview_kinds(self) -> None:
+        self.assertFalse(BUNDLE.is_binary_bytes(b""))
+        self.assertTrue(BUNDLE.is_binary_bytes(b"abc\x00def"))
+        self.assertTrue(BUNDLE.is_binary_bytes(b"\x01" * 3 + b"a" * 97))
+        self.assertFalse(BUNDLE.is_binary_bytes(b"\x01" * 2 + b"a" * 98))
+        self.assertFalse(BUNDLE.is_binary_bytes(b"\x1b[31mred\x1b[0m\n"))
+        self.assertTrue(BUNDLE.is_binary_bytes(b"hello\xff\xfe"))
+        # 8,192 B boundary splitting 3-byte CJK and 4-byte emoji UTF-8 sequences
+        cjk_split = (b"a" * 8190) + "中".encode("utf-8")
+        emoji_split = (b"a" * 8191) + "😀".encode("utf-8")
+        self.assertFalse(BUNDLE.is_binary_bytes(cjk_split))
+        self.assertFalse(BUNDLE.is_binary_bytes(emoji_split))
+        self.assertTrue(BUNDLE.is_binary_bytes(b"a" * 8191 + b"\xff"))
+
+        for fname in (
+            "cert.pem", "ca.crt", "id_rsa.key", "id_ed25519.pub",
+            "playlist.m3u", "main.nim", "authorized_keys", "Caddyfile",
+        ):
+            self.assertEqual(BUNDLE.preview_kind_for(Path(fname), BUNDLE.guess_mime(Path(fname))), "text", fname)
+        self.assertEqual(BUNDLE.preview_kind_for(Path("logo.svg"), "image/svg+xml"), "image")
+        for fname in ("weights.bin", "cert.der", "blob.unknown"):
+            self.assertIsNone(BUNDLE.preview_kind_for(Path(fname), BUNDLE.guess_mime(Path(fname))), fname)
 
     def test_breadcrumbs_preview_kind_and_inspect_entry_variants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:

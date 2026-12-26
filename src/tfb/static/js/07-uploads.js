@@ -170,7 +170,17 @@ async function createEmptyDirs(emptyDirs, targetDir, signal) {
     return data;
 }
 
-async function uploadQueue(files, emptyDirs = []) {
+function downloadSingleFile(entry) {
+    if (!entry || entry.broken || entry.escaped) return;
+    const a = document.createElement("a");
+    a.href = "/_tfb/download" + entry.href;
+    a.download = entry.name || "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+}
+
+async function uploadQueue(files, emptyDirs = [], targetDir = "") {
     if (state.info.read_only) {
         toast("Server is read-only", "error");
         return;
@@ -179,12 +189,17 @@ async function uploadQueue(files, emptyDirs = []) {
     const batchDirs = Array.from(emptyDirs || []);
     if (!batchFiles.length && !batchDirs.length) return;
 
+    const resolvedTarget = targetDir || state.currentPath;
     const batch = {
         files: batchFiles,
         emptyDirs: batchDirs,
-        targetDir: state.currentPath,
+        targetDir: resolvedTarget,
         conflict: state.conflictPolicy || "rename",
     };
+    if (resolvedTarget !== state.currentPath) {
+        const destLabel = resolvedTarget === "/" ? "/" : resolvedTarget.split("/").pop();
+        toast(`Uploading to ${destLabel}`);
+    }
     if (state.uploadInProgress) {
         state.pendingUploadBatches.push(batch);
         const queuedCount = batchFiles.length + batchDirs.length;

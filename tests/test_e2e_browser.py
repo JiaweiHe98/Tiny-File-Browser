@@ -148,17 +148,24 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         self.addCleanup(srv.stop)
         return srv
 
+    def _make_temp_dir(self) -> Path:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return Path(td.name)
+
     def _open_page(
         self,
         viewport: tuple[int, int] = (1280, 800),
         color_scheme: str = "light",
         allow_console_errors: bool = False,
         reduced_motion: str = "no-preference",
+        has_touch: bool = False,
     ):
         ctx = self._browser.new_context(
             viewport={"width": viewport[0], "height": viewport[1]},
             color_scheme=color_scheme,
             reduced_motion=reduced_motion,
+            has_touch=has_touch,
         )
         page = ctx.new_page()
         page_errors: list[str] = []
@@ -457,7 +464,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             self._wait_ready(page)
 
             for folder in ("alpha", "beta", "gamma", "delta"):
-                page.locator(f'.name-link:has-text("{folder}")').click()
+                page.locator(f'.name-link:has-text("{folder}")').dblclick()
                 page.wait_for_url(f"**/{folder}")
                 self._wait_ready(page)
 
@@ -545,7 +552,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
                 self.assertTrue(page.locator("#upload-status").is_hidden())
 
                 # Preview & inline edit
-                page.locator('.name-link:has-text("hello.txt")').click()
+                page.locator('.name-link:has-text("hello.txt")').dblclick()
                 page.wait_for_selector("#preview-dialog[open]")
                 page.wait_for_selector("#preview-edit-btn:not([hidden])")
                 page.click("#preview-wrap-btn")
@@ -758,7 +765,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
                 self._wait_ready(page)
 
                 for fname, wait_sel in ((long_txt, "#preview-edit-btn:not([hidden])"), (long_png, "#preview-image")):
-                    page.locator(f'.name-link[title="{fname}"]').click()
+                    page.locator(f'.name-link[title="{fname}"]').dblclick()
                     page.wait_for_selector("#preview-dialog[open]")
                     page.wait_for_selector(wait_sel)
                     self._wait_raf(page, 2)
@@ -778,7 +785,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             mob = self._open_page(viewport=(360, 640))
             mob.goto(f"{srv.base_url}/", wait_until="networkidle")
             self._wait_ready(mob)
-            mob.locator(f'.name-link[title="{long_txt}"]').click()
+            mob.locator(f'.name-link[title="{long_txt}"]').dblclick()
             mob.wait_for_selector("#preview-dialog[open]")
             mob.wait_for_selector("#preview-edit-btn:not([hidden])")
             self._wait_raf(mob, 2)
@@ -887,7 +894,13 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             action_btns = page.locator("#file-tbody tr .row-btn[aria-label^='Actions for ']")
             for idx in range(action_btns.count() - 1, -1, -1):
                 btn = action_btns.nth(idx)
-                btn.scroll_into_view_if_needed()
+                btn.evaluate(
+                    """(el) => {
+                        const wrap = document.getElementById('table-wrap');
+                        const row = el.closest('tr');
+                        if (wrap && row) wrap.scrollTop = Math.max(0, row.offsetTop - 42);
+                    }"""
+                )
                 self._wait_raf(page, 1)
                 clickable = btn.evaluate(
                     """(el) => {
@@ -1145,7 +1158,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             page.click("#bulk-clear-btn")
 
             # Folder-only view omits 0 B; empty folder shows 0 items & unchecked select-all
-            page.locator('.name-link:has-text("dir_a")').click()
+            page.locator('.name-link:has-text("dir_a")').dblclick()
             page.wait_for_url("**/dir_a")
             self._wait_ready(page)
             self.assertEqual(page.locator("#footer-stats").text_content(), "0 items")
@@ -1157,7 +1170,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             (root / "folder_only_test" / "sub2").mkdir()
             page.click("#refresh-btn")
             page.wait_for_selector('.name-link:has-text("folder_only_test")')
-            page.locator('.name-link:has-text("folder_only_test")').click()
+            page.locator('.name-link:has-text("folder_only_test")').dblclick()
             page.wait_for_url("**/folder_only_test")
             self._wait_ready(page)
             self.assertEqual(page.locator("#footer-stats").text_content(), "2 items (2 folders)")
@@ -1224,7 +1237,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             self.assertTrue(page.locator("#upload-status").is_visible())
 
             # Navigate to /dirA, switch conflict to Skip, queue Batch 2, navigate to /dirB
-            page.locator('.name-link:has-text("dirA")').click()
+            page.locator('.name-link:has-text("dirA")').dblclick()
             page.wait_for_url("**/dirA")
             self._wait_ready(page)
             page.click("#conflict-trigger")
@@ -1233,7 +1246,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             page.wait_for_selector("#toast-container .toast:has-text('Queued 1 item after current upload')")
             page.click("#back-btn")
             page.wait_for_url(f"{srv.base_url}/")
-            page.locator('.name-link:has-text("dirB")').click()
+            page.locator('.name-link:has-text("dirB")').dblclick()
             page.wait_for_url("**/dirB")
             self._wait_ready(page)
 
@@ -1466,7 +1479,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             t1.click("#copy-path-btn")
             t1.wait_for_selector("#toast-container .toast:has-text('Copied path: /')")
             self.assertFalse(t1.evaluate("() => document.getElementById('prompt-dialog').open"))
-            t1.locator('.name-link:has-text("plain.txt")').click()
+            t1.locator('.name-link:has-text("plain.txt")').dblclick()
             t1.wait_for_selector("#preview-copy-btn:not([hidden])")
             t1.click("#preview-copy-btn")
             t1.wait_for_selector("#toast-container .toast:has-text('Copied preview content')")
@@ -1526,18 +1539,28 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             api_reqs = [u for u in reqs if "/_tfb/api/" in u]
             self.assertEqual(len(api_reqs), 1, f"expected strictly 1 API RTT on cold boot: {api_reqs}")
             self.assertIn("/_tfb/api/list?path=%2F&include_info=1", api_reqs[0])
-            self.assertFalse(any("/_tfb/api/exif" in u for u in reqs))
+            for lazy_ep in ("/_tfb/api/exif", "/_tfb/api/thumb", "/_tfb/api/diff", "snippet=1"):
+                self.assertFalse(any(lazy_ep in u for u in reqs), f"unexpected eager call {lazy_ep}: {reqs}")
 
-            # 2. Smart bulk ZIP download filenames (zero selection.zip)
-            page.locator('.name-link:has-text("reports")').click()
+            # 2. Smart #bulk-bar: 1 folder -> Download ZIP, 1 regular file -> direct Download, >=2 -> smart ZIP
+            page.locator('input[aria-label="Select reports"]').click()
+            self.assertIn("ZIP", page.locator("#bulk-zip-btn").text_content() or "")
+            with page.expect_download() as dl_dir:
+                page.click("#bulk-zip-btn")
+            self.assertEqual(dl_dir.value.suggested_filename, "reports.zip")
+            page.click("#bulk-clear-btn")
+
+            page.locator('.name-link:has-text("reports")').dblclick()
             page.wait_for_selector('.name-link:has-text("q1.pdf")')
             cbs = page.locator("#file-tbody input[type='checkbox']")
             cbs.nth(0).click()
+            self.assertEqual((page.locator("#bulk-zip-btn").text_content() or "").strip(), "Download")
             with page.expect_download() as dl1:
                 page.click("#bulk-zip-btn")
-            self.assertEqual(dl1.value.suggested_filename, "q1.pdf.zip")
+            self.assertEqual(dl1.value.suggested_filename, "q1.pdf")
 
             cbs.nth(1).click()
+            self.assertIn("ZIP", page.locator("#bulk-zip-btn").text_content() or "")
             with page.expect_download() as dl2:
                 page.click("#bulk-zip-btn")
             self.assertRegex(dl2.value.suggested_filename, r"^reports_q1_q2_\d{8}-\d{4}\.zip$")
@@ -1795,7 +1818,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             self.assertEqual(long_link.get_attribute("title"), long_name)
 
             # Open preview -> hover truncated #preview-title -> tooltip paints .in-modal above backdrop
-            long_link.click()
+            long_link.dblclick()
             page.wait_for_selector("#preview-dialog[open]")
             page.wait_for_selector("#preview-edit-btn:not([hidden])")
             page.locator("#preview-title").hover()
@@ -1853,7 +1876,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             )
 
             # Image Viewer Pro: alpha PNG grid default ON, padding 0px, zoom/fit/1:1/pan/g toggle, EXIF drawer
-            page.locator('.name-link:has-text("alpha.png")').click()
+            page.locator('.name-link:has-text("alpha.png")').dblclick()
             page.wait_for_selector("#preview-image")
             self.assertEqual(page.evaluate("() => getComputedStyle(document.getElementById('preview-body')).padding"), "0px")
             self.assertTrue(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
@@ -1871,7 +1894,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             page.click("#preview-close-btn")
 
             # JPEG alpha grid default OFF; EXIF drawer parses Camera/Exposure/GPS + Copy GPS .is-copied
-            page.locator('.name-link:has-text("camera.jpg")').click()
+            page.locator('.name-link:has-text("camera.jpg")').dblclick()
             page.wait_for_selector("#preview-image")
             self.assertFalse(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
             page.click("#preview-exif-btn")
@@ -1898,7 +1921,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             )
             t2.goto(f"{srv.base_url}/", wait_until="networkidle")
             self._wait_ready(t2)
-            t2.locator('.name-link:has-text("short.txt")').click()
+            t2.locator('.name-link:has-text("short.txt")').dblclick()
             t2.wait_for_selector("#preview-copy-btn:not([hidden])")
             t2.click("#preview-fullscreen-btn")
             t2.click("#preview-copy-btn")
@@ -1912,7 +1935,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             rm = self._open_page(viewport=(1280, 800), reduced_motion="reduce")
             rm.goto(f"{srv.base_url}/", wait_until="networkidle")
             self._wait_ready(rm)
-            rm.locator('.name-link:has-text("short.txt")').click()
+            rm.locator('.name-link:has-text("short.txt")').dblclick()
             rm.wait_for_selector("#preview-dialog[open]")
             dur = rm.evaluate("() => getComputedStyle(document.getElementById('preview-dialog')).transitionDuration")
             self.assertEqual(dur, "0s")
@@ -1938,7 +1961,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             page.wait_for_selector('.name-link:has-text("sftp_new.txt")', timeout=5000)
 
             # Open inline editor -> unsaved text MUST be preserved on external modification
-            page.locator('.name-link:has-text("doc.txt")').click()
+            page.locator('.name-link:has-text("doc.txt")').dblclick()
             page.wait_for_selector("#preview-edit-btn:not([hidden])")
             page.click("#preview-edit-btn")
             page.fill("#preview-editor-textarea", "my unsaved draft")
@@ -1946,11 +1969,1094 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
             page.wait_for_selector('.name-link:has-text("sftp_second.txt")', timeout=5000)
             self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "my unsaved draft")
             page.click("#preview-close-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            page.click("#confirm-alt-btn")
+            page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
             # External deletion of current folder recovers automatically to parent '/'
             shutil.rmtree(folder)
             page.wait_for_function("() => window.location.pathname === '/'", timeout=5000)
             page.wait_for_selector("#toast-container .toast:has-text('moved or removed')", timeout=5000)
+
+    def test_v221_picker_zero_jump_and_sha_bar_zero_shift(self) -> None:
+        import struct
+
+        # Valid 1x1 PNG (so Image Viewer works reliably)
+        png_1x1 = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+            "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+        )
+        root = self._make_temp_dir()
+        (root / "alpha.txt").write_text("sha shift check\n" * 40, encoding="utf-8")
+        (root / "photo.png").write_bytes(png_1x1)
+        (root / "empty_dir").mkdir()
+        (root / "sub_a").mkdir()
+        (root / "sub_b").mkdir()
+        for i in range(15):
+            (root / "sub_b" / f"child_{i:02d}").mkdir()
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Zero-jump Move picker when item is already in current folder
+        page.click('button[aria-label="Actions for alpha.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        b_open = page.locator("#picker-dialog").bounding_box()
+        assert b_open is not None
+        page.wait_for_selector('#picker-status:has-text("Already in this folder")')
+        self._wait_raf(page, 2)
+        b_loaded = page.locator("#picker-dialog").bounding_box()
+        assert b_loaded is not None
+        self.assertLessEqual(abs(b_loaded["y"] - b_open["y"]), 1.0)
+        self.assertLessEqual(abs(b_loaded["height"] - b_open["height"]), 1.0)
+
+        # Toggle subfolder selection and navigate into empty folder -> height/y stay locked
+        page.locator('.picker-row:has-text("sub_a")').click()
+        self._wait_raf(page, 2)
+        b_sel = page.locator("#picker-dialog").bounding_box()
+        assert b_sel is not None
+        self.assertLessEqual(abs(b_sel["y"] - b_open["y"]), 1.0)
+        self.assertLessEqual(abs(b_sel["height"] - b_open["height"]), 1.0)
+
+        page.locator('.picker-row:has-text("empty_dir") .picker-enter-btn').click()
+        page.wait_for_selector('.picker-empty:has-text("No subfolders")')
+        self._wait_raf(page, 2)
+        b_empty = page.locator("#picker-dialog").bounding_box()
+        assert b_empty is not None
+        self.assertLessEqual(abs(b_empty["y"] - b_open["y"]), 1.0)
+        self.assertLessEqual(abs(b_empty["height"] - b_open["height"]), 1.0)
+        page.click("#picker-cancel-btn")
+        page.wait_for_function("() => !document.getElementById('picker-dialog').open")
+
+        # 2. Zero-shift floating #preview-sha-bar & fixed button widths (text + image)
+        page.locator('.name-link:has-text("alpha.txt")').dblclick()
+        page.wait_for_selector("#preview-copy-btn:not([hidden])")
+        body_before = page.locator("#preview-body").bounding_box()
+        sha_btn_before = page.locator("#preview-sha-btn").bounding_box()
+        dl_btn_before = page.locator("#preview-download-link").bounding_box()
+        assert body_before and sha_btn_before and dl_btn_before
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-bar:not([hidden])")
+        self._wait_raf(page, 3)
+        body_after = page.locator("#preview-body").bounding_box()
+        sha_btn_after = page.locator("#preview-sha-btn").bounding_box()
+        dl_btn_after = page.locator("#preview-download-link").bounding_box()
+        assert body_after and sha_btn_after and dl_btn_after
+        self.assertLessEqual(abs(body_after["y"] - body_before["y"]), 0.5)
+        self.assertLessEqual(abs(sha_btn_after["width"] - sha_btn_before["width"]), 1.0)
+        self.assertLessEqual(abs(dl_btn_after["x"] - dl_btn_before["x"]), 1.0)
+        self.assertEqual(
+            page.evaluate("() => getComputedStyle(document.getElementById('preview-sha-bar')).position"),
+            "absolute",
+        )
+        page.click("#preview-close-btn")
+
+        page.locator('.name-link:has-text("photo.png")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self._wait_raf(page, 3)
+        tf_before = page.evaluate("() => document.getElementById('preview-image').style.transform")
+        img_body_before = page.locator("#preview-body").bounding_box()
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-bar:not([hidden])")
+        self._wait_raf(page, 3)
+        tf_after = page.evaluate("() => document.getElementById('preview-image').style.transform")
+        img_body_after = page.locator("#preview-body").bounding_box()
+        assert img_body_before and img_body_after
+        self.assertEqual(tf_after, tf_before)
+        self.assertLessEqual(abs(img_body_after["y"] - img_body_before["y"]), 0.5)
+        _ = struct  # keep import clean
+
+    def test_v221_drag_drop_upload_move_copy_self_nest_and_readonly(self) -> None:
+        root = self._make_temp_dir()
+        dest = root / "dest"
+        dest.mkdir()
+        nested = dest / "nested"
+        nested.mkdir()
+        (root / "move_me.txt").write_text("move payload", encoding="utf-8")
+        (root / "batch_1.txt").write_text("b1", encoding="utf-8")
+        (root / "batch_2.txt").write_text("b2", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Helper to dispatch synthetic external file drop
+        def _ext_drop(selector: str, filename: str, content: str) -> None:
+            page.evaluate(
+                """([sel, name, text]) => {
+                    const target = document.querySelector(sel);
+                    if (!target) throw new Error('missing drop target: ' + sel);
+                    const dt = new DataTransfer();
+                    dt.items.add(new File([text], name, { type: 'text/plain' }));
+                    target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                }""",
+                [selector, filename, content],
+            )
+
+        # External drop onto subfolder row uploads inside /dest (not root)
+        _ext_drop('tr[data-drop-dir="/dest"]', "into_dest.txt", "target upload")
+        page.wait_for_selector('#upload-status[data-state="done"]')
+        self.assertTrue((dest / "into_dest.txt").exists())
+        self.assertFalse((root / "into_dest.txt").exists())
+        self.assertTrue(page.locator("#drop-pill").is_hidden())
+
+        # External drop onto blank canvas uploads to current directory (root)
+        _ext_drop("#table-wrap", "into_root.txt", "root upload")
+        page.wait_for_selector('.name-link:has-text("into_root.txt")')
+        self.assertTrue((root / "into_root.txt").exists())
+
+        # Internal single drag-to-move on unselected item keeps #bulk-bar hidden,
+        # applies .is-drag-source -> .is-drag-copy-source on Alt, and cleans up on drop/dragend.
+        drag_vis = page.evaluate(
+            """() => {
+                const src = document.querySelector('tr[data-path="/move_me.txt"]');
+                const dst = document.querySelector('tr[data-drop-dir="/dest"]');
+                const dt = new DataTransfer();
+                src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                const bulkHidden = document.getElementById('bulk-bar').hidden;
+                const moveCls = src.classList.contains('is-drag-source');
+                dst.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: true }));
+                const copyCls = src.classList.contains('is-drag-copy-source') && !src.classList.contains('is-drag-source');
+                dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: false }));
+                dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: false }));
+                src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+                const cleared = !src.classList.contains('is-drag-source') && !src.classList.contains('is-drag-copy-source');
+                return { bulkHidden, moveCls, copyCls, cleared };
+            }"""
+        )
+        self.assertEqual(drag_vis, {"bulkHidden": True, "moveCls": True, "copyCls": True, "cleared": True})
+        page.wait_for_selector('#toast-container .toast:has-text("Moved 1 item to /dest")')
+        self.assertTrue((dest / "move_me.txt").exists())
+        self.assertFalse((root / "move_me.txt").exists())
+        self.assertTrue(page.locator("#drop-pill").is_hidden())
+
+        # Dragging a different unselected item while batch_1.txt is selected preserves selection
+        page.locator('input[aria-label="Select batch_1.txt"]').click()
+        (root / "solo_card.txt").write_text("card drag\n", encoding="utf-8")
+        page.click("#refresh-btn")
+        page.wait_for_selector('tr[data-path="/solo_card.txt"]')
+        page.click("#view-card-btn")
+        page.wait_for_selector('.file-card[data-path="/solo_card.txt"] .card-snippet-pre')
+        page.evaluate(
+            """() => {
+                const src = document.querySelector('.file-card[data-path="/solo_card.txt"]');
+                const dst = document.querySelector('.folder-card[data-drop-dir="/dest"]');
+                const dt = new DataTransfer();
+                src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+            }"""
+        )
+        page.wait_for_selector('#toast-container .toast:has-text("Moved 1 item to /dest")')
+        self.assertTrue((dest / "solo_card.txt").exists())
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.click("#view-list-btn")
+        page.wait_for_selector("#file-table:not([hidden])")
+
+        # Internal multi-select Alt-drag-to-copy onto subfolder row
+        page.locator('#file-tbody input[aria-label="Select batch_2.txt"]').click()
+        page.evaluate(
+            """() => {
+                const src = document.querySelector('tr[data-path="/batch_1.txt"]');
+                const dst = document.querySelector('tr[data-drop-dir="/dest"]');
+                const dt = new DataTransfer();
+                src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: true }));
+                dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: true }));
+                dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, altKey: true }));
+                src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+            }"""
+        )
+        page.wait_for_selector('#toast-container .toast:has-text("Copied 2 items to /dest")')
+        self.assertTrue((root / "batch_1.txt").exists())
+        self.assertTrue((dest / "batch_1.txt").exists())
+        self.assertTrue((dest / "batch_2.txt").exists())
+
+        # Self-nesting drag blocked
+        page.evaluate(
+            """() => {
+                const src = document.querySelector('tr[data-path="/dest"]');
+                const dt = new DataTransfer();
+                src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                src.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                src.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+            }"""
+        )
+        page.wait_for_selector('#toast-container .toast:has-text("Cannot drop folder into itself")')
+        self.assertTrue(page.locator("#drop-pill").is_hidden())
+
+        # Navigate into /dest/nested -> drop onto breadcrumb root and #back-btn
+        page.locator('#file-tbody .name-link:has-text("dest")').dblclick()
+        page.wait_for_url("**/dest")
+        self._wait_ready(page)
+        page.locator('#file-tbody .name-link:has-text("nested")').dblclick()
+        page.wait_for_url("**/dest/nested")
+        self._wait_ready(page)
+        _ext_drop('.crumb-item[data-drop-dir="/"]', "to_root_crumb.txt", "crumb")
+        page.wait_for_selector('#upload-results:has-text("to_root_crumb.txt")')
+        page.wait_for_selector('#upload-status[data-state="done"]')
+        self.assertTrue((root / "to_root_crumb.txt").exists())
+        _ext_drop("#back-btn", "to_parent_back.txt", "back")
+        page.wait_for_selector('#upload-results:has-text("to_parent_back.txt")')
+        page.wait_for_selector('#upload-status[data-state="done"]')
+        self.assertTrue((dest / "to_parent_back.txt").exists())
+
+        # Read-only disables dragging & drops
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800))
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self.assertFalse(ro_page.evaluate("() => Boolean(document.querySelector('tr[data-path=\"/dest\"]').draggable)"))
+
+    def test_v221_card_mode_unified_interaction_marquee_canvas_menu_touch_and_mobile(self) -> None:
+        import struct
+
+        png_1x1 = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+            "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+        )
+        # Valid 8x8 RGB JPEG thumbnail so Chromium decodes img.onload cleanly
+        tiny_thumb = bytes.fromhex(
+            "ffd8ffe000104a46494600010100000100010000ffdb00430006040506050406060506070706080a"
+            "100a0a09090a140e0f0c1017141818171416161a1d251f1a1b231c1616202c20232627292a29191f"
+            "2d302d283025282928ffdb0043010707070a080a130a0a13281a161a282828282828282828282828"
+            "2828282828282828282828282828282828282828282828282828282828282828282828282828ffc0"
+            "0011080008000803012200021101031101ffc4001f00000105010101010101000000000000000001"
+            "02030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221"
+            "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526272829"
+            "2a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a"
+            "838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6"
+            "c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003"
+            "0101010101010101010000000000000102030405060708090a0bffc400b511000201020404030407"
+            "05040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015"
+            "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a53545556575859"
+            "5a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6"
+            "a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9ea"
+            "f2f3f4f5f6f7f8f9faffda000c03010002110311003f006514515f7a7c61ffd9"
+        )
+        ifd0 = struct.pack("<H", 1) + struct.pack("<HHII", 0x0112, 3, 1, 1) + struct.pack("<I", 26)
+        ifd1 = (
+            struct.pack("<H", 2)
+            + struct.pack("<HHII", 0x0201, 4, 1, 56)
+            + struct.pack("<HHII", 0x0202, 4, 1, len(tiny_thumb))
+            + struct.pack("<I", 0)
+        )
+        tiff = b"II" + struct.pack("<HI", 42, 8) + ifd0 + ifd1 + tiny_thumb
+        app1 = b"Exif\x00\x00" + tiff
+        big_jpg = b"\xff\xd8\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + (b"\x00" * (140 * 1024)) + b"\xff\xd9"
+
+        root = self._make_temp_dir()
+        (root / "dir_one").mkdir()
+        (root / "alpha.png").write_bytes(png_1x1)
+        (root / "camera.jpg").write_bytes(big_jpg)
+        (root / "readme.txt").write_text("Line 1 snippet\nLine 2 snippet\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        reqs: list[str] = []
+        page.on("request", lambda r: reqs.append(r.url))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # #view-toggle sits in .header-row right of #address-bar and left of ZIP; check Day/Dark active tint swap
+        pos = page.evaluate(
+            """() => {
+                const ab = document.getElementById('address-bar').getBoundingClientRect();
+                const vt = document.getElementById('view-toggle').getBoundingClientRect();
+                const z = document.getElementById('download-dir-btn').getBoundingClientRect();
+                return { abRight: ab.right, vtLeft: vt.left, vtRight: vt.right, zLeft: z.left };
+            }"""
+        )
+        self.assertLessEqual(pos["abRight"], pos["vtLeft"] + 2)
+        self.assertLessEqual(pos["vtRight"], pos["zLeft"] + 2)
+        vt_light = page.evaluate(
+            """() => [getComputedStyle(document.getElementById('view-list-btn')).backgroundColor,
+                      getComputedStyle(document.getElementById('view-card-btn')).backgroundColor]"""
+        )
+        self.assertNotEqual(vt_light[0], vt_light[1])
+
+        # Two-state desktop interaction in List mode:
+        # 1) Plain single-click only focuses (.focused) — #bulk-bar stays hidden, checkbox unchecked
+        page.locator('tr[data-path="/readme.txt"]').click()
+        self.assertTrue(page.locator('tr[data-path="/readme.txt"]').evaluate("el => el.classList.contains('focused')"))
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertFalse(page.locator('input[aria-label="Select readme.txt"]').is_checked())
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').open"))
+
+        # Document-level blank-click clears .focused (e.g. header blank area / footer)
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/readme.txt"]').click()
+        self.assertEqual(page.locator("tr.focused").count(), 1)
+        page.locator(".app-header").click(position={"x": 640, "y": 12})
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/readme.txt"]').click()
+
+        # 2) Focusing <a class="name-link"> and pressing Enter opens preview (never native download)
+        page.locator('tr[data-path="/readme.txt"] a.name-link').focus()
+        page.keyboard.press("Enter")
+        page.wait_for_selector("#preview-dialog[open]")
+        page.click("#preview-close-btn")
+
+        # Capture-phase outside click closes List right-click menu (even when clicking another row/checkbox) & '...' still toggles
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('input[aria-label="Select alpha.png"]').click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        page.click("#bulk-clear-btn")
+        more_btn_r = page.locator('button[aria-label="Actions for readme.txt"]')
+        more_btn_r.click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        more_btn_r.click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+
+        # 3) Selection Mode: right-click Select clears stale .focused; plain click appends/toggles; 0 exits back to focus highlight
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator('tr[data-path="/alpha.png"]').evaluate("el => el.classList.contains('focused')"))
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector('#row-menu .menu-item:has-text("Select")')
+        page.locator('#row-menu .menu-item:has-text("Select")').click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (30 B)")
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        # Clicking interactive controls (#theme-btn, #bulk-summary) must NOT wipe selection
+        page.click("#theme-btn")
+        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
+        page.click("#theme-btn")
+        page.locator("#bulk-summary").click()
+        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
+        # Toggle off items via plain click -> last deselect auto-exits Selection Mode
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (30 B)")
+        page.locator('tr[data-path="/readme.txt"]').click(button="right")
+        page.wait_for_selector('#row-menu .menu-item:has-text("Deselect")')
+        page.keyboard.press("Escape")
+        page.locator('tr[data-path="/readme.txt"]').click()
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        # Next plain click is back in Browse Mode (.focused highlight only)
+        page.locator('tr[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator('tr[data-path="/alpha.png"]').evaluate("el => el.classList.contains('focused')"))
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+
+        # 4) Ctrl+Click, Ctrl+A, document-level blank-click clear (footer/toolbar/canvas), layered Esc
+        page.locator('tr[data-path="/alpha.png"]').click(modifiers=["Control"])
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.keyboard.press("Control+a")
+        self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
+        # Option D1: 1st blank click closes open menu only (preserves selection); 2nd clears selection
+        page.locator('tr[data-path="/alpha.png"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        self.assertFalse(page.locator("#bulk-bar").is_hidden())
+        self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+        page.locator('tr[data-path="/alpha.png"]').click(modifiers=["Control"])
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator(".toolbar-panel").click(position={"x": 640, "y": 4})
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        page.locator('tr[data-path="/readme.txt"]').click()
+        page.keyboard.press("Enter")
+        page.wait_for_selector("#preview-dialog[open]")
+        page.click("#preview-close-btn")
+        page.keyboard.press("Escape")
+        self.assertEqual(page.locator("tr.focused").count(), 0)
+
+        # Blank-canvas right-click context menu in List mode
+        page.locator("#table-wrap").click(button="right", position={"x": 400, "y": 500})
+        page.wait_for_selector("#row-menu:not([hidden])")
+        menu_txt = page.locator("#row-menu").text_content() or ""
+        for expected in ("New folder", "Upload files", "Upload folder", "Refresh", "Select all", "Switch to Card view"):
+            self.assertIn(expected, menu_txt)
+        page.locator('#row-menu .menu-item:has-text("Switch to Card view")').click()
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+        self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_view_v2')"), "card")
+        page.evaluate("() => Promise.all(document.getElementById('view-toggle').getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})))")
+        vt_light_card = page.evaluate(
+            """() => [getComputedStyle(document.getElementById('view-list-btn')).backgroundColor,
+                      getComputedStyle(document.getElementById('view-card-btn')).backgroundColor]"""
+        )
+        self.assertEqual(vt_light_card, [vt_light[1], vt_light[0]])
+
+        # Joined .sort-control-group alignment and Asc <-> Desc label toggle
+        sort_gap = page.evaluate(
+            """() => {
+                const t = document.getElementById('sort-trigger').getBoundingClientRect();
+                const d = document.getElementById('sort-dir-btn').getBoundingClientRect();
+                return Math.abs(d.left - t.right);
+            }"""
+        )
+        self.assertLessEqual(sort_gap, 2)
+        self.assertIn("Asc", page.locator("#sort-dir-btn").text_content() or "")
+        page.click("#sort-dir-btn")
+        self.assertIn("Desc", page.locator("#sort-dir-btn").text_content() or "")
+        page.click("#sort-dir-btn")
+        self.assertIn("Asc", page.locator("#sort-dir-btn").text_content() or "")
+
+        # Lazy IFD1 thumb + text snippet loaded; JPEG is-cover vs PNG is-contain + .has-grid
+        page.wait_for_selector('.file-card[data-path="/camera.jpg"] img.card-thumb-img.is-cover')
+        page.wait_for_selector('.file-card[data-path="/alpha.png"] img.card-thumb-img.is-contain')
+        self.assertTrue(
+            page.locator('.file-card[data-path="/alpha.png"] .card-preview').evaluate("el => el.classList.contains('has-grid')")
+        )
+        page.wait_for_selector('.file-card[data-path="/readme.txt"] .card-snippet-pre:has-text("Line 1 snippet")')
+        self.assertTrue(any("/_tfb/api/thumb" in u for u in reqs))
+        self.assertTrue(any("snippet=1" in u for u in reqs))
+
+        # Card Mode: capture-phase outside click closes right-click menu
+        page.locator('.file-card[data-path="/alpha.png"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('.file-card[data-path="/camera.jpg"]').click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        page.locator(".app-footer").click(position={"x": 400, "y": 10})
+
+        # Single-click focus + Shift+Click spans Folders + Files; 0px shift on #bulk-bar reveal
+        grid_before = page.locator("#card-grid-view").bounding_box()
+        assert grid_before is not None
+        page.locator('.folder-card[data-path="/dir_one"]').click()
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        page.locator('.file-card[data-path="/camera.jpg"]').click(modifiers=["Shift"])
+        self.assertIn("3 selected", page.locator("#bulk-summary").text_content() or "")
+        grid_after = page.locator("#card-grid-view").bounding_box()
+        assert grid_after is not None
+        self.assertLessEqual(abs(grid_after["y"] - grid_before["y"]), 0.5)
+
+        # Card Mode Selection Mode toggle + auto-exit when last item unchecked
+        page.locator('.file-card[data-path="/readme.txt"]').click()
+        self.assertIn("4 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator('.file-card[data-path="/readme.txt"]').click()
+        self.assertIn("3 selected", page.locator("#bulk-summary").text_content() or "")
+
+        # Bulk context menu Clear selection updates in-place (zero thumbnail/snippet reload)
+        prev_reqs = len(reqs)
+        page.locator('.file-card[data-path="/alpha.png"]').click(button="right")
+        page.wait_for_selector('#row-menu .menu-item:has-text("Clear selection")')
+        page.locator('#row-menu .menu-item:has-text("Clear selection")').click()
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertFalse(any(("/_tfb/api/thumb" in u or "snippet=1" in u) for u in reqs[prev_reqs:]))
+        # Card checkbox -> plain click toggle off exits Selection Mode -> next plain click highlights
+        page.locator('.file-card[data-path="/alpha.png"] .card-check').click(force=True)
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.locator('.file-card[data-path="/alpha.png"]').click()
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        page.locator('.file-card[data-path="/camera.jpg"]').click()
+        self.assertTrue(page.locator('.file-card[data-path="/camera.jpg"]').evaluate("el => el.classList.contains('focused')"))
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+
+        # Mouse-only blank-space Marquee selection inside Card Mode
+        c_rect = page.locator('.file-card[data-path="/alpha.png"]').bounding_box()
+        wrap_rect = page.locator("#table-wrap").bounding_box()
+        assert c_rect and wrap_rect
+        start_x = wrap_rect["x"] + wrap_rect["width"] - 25
+        start_y = c_rect["y"] + c_rect["height"] + 120
+        end_x = c_rect["x"] + 20
+        end_y = c_rect["y"] + 20
+        page.mouse.move(start_x, start_y)
+        page.mouse.down()
+        page.mouse.move(end_x, end_y, steps=6)
+        self.assertTrue(page.locator("#marquee-box").is_visible())
+        page.mouse.up()
+        self.assertTrue(page.locator("#marquee-box").is_hidden())
+        self.assertGreaterEqual(page.locator(".file-card.selected").count(), 2)
+        page.click("#bulk-clear-btn")
+
+        # Card Mode vertical scroll footer Showing X–Y of N parity
+        page.set_viewport_size({"width": 1280, "height": 300})
+        self._wait_raf(page, 3)
+        self.assertRegex(page.locator("#footer-stats").text_content() or "", r"^Showing \d+\u2013\d+ of 4 items")
+        page.set_viewport_size({"width": 1280, "height": 800})
+        self._wait_raf(page, 2)
+
+        # Toggle back via 'v' shortcut & verify reload persistence of card mode after pressing 'v' again
+        page.keyboard.press("v")
+        page.wait_for_selector("#file-table:not([hidden])")
+        page.keyboard.press("v")
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+
+        # Mobile 360x640 2-col card grid zero horizontal overflow + compact .sort-dir-label hidden + Dark mode
+        for vp in ((680, 700), (480, 700), (360, 640)):
+            page.set_viewport_size({"width": vp[0], "height": vp[1]})
+            self._wait_raf(page, 2)
+            ov = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+            self.assertLessEqual(ov, 1, f"overflow at {vp}: {ov}")
+        self.assertEqual(
+            page.evaluate("() => getComputedStyle(document.querySelector('.sort-dir-label')).display"),
+            "none",
+        )
+        page.click("#theme-btn")
+        self.assertEqual(page.evaluate("() => document.documentElement.dataset.theme"), "dark")
+        vt_dark = page.evaluate(
+            """() => [getComputedStyle(document.getElementById('view-list-btn')).backgroundColor,
+                      getComputedStyle(document.getElementById('view-card-btn')).backgroundColor]"""
+        )
+        self.assertNotEqual(vt_dark[0], vt_dark[1])
+
+        # Read-only right-click on broken symlink never opens empty #row-menu
+        (root / "broken_ro").symlink_to(root / "does_not_exist")
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800))
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('tr[data-path="/broken_ro"]').click(button="right")
+        self.assertTrue(ro_page.locator("#row-menu").is_hidden())
+
+        # Touch context opens on single tap with visible checkboxes
+        touch = self._open_page(viewport=(390, 844), has_touch=True)
+        touch.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(touch)
+        touch.locator('.name-link:has-text("readme.txt")').tap()
+        touch.wait_for_selector("#preview-dialog[open]")
+
+    def test_v221_smooth_zoom_image_gallery_and_opt_in_hex_viewer(self) -> None:
+        png_1x1 = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+            "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+        )
+        root = self._make_temp_dir()
+        (root / "img_1.png").write_bytes(png_1x1)
+        (root / "img_2.png").write_bytes(png_1x1)
+        (root / "img_3.png").write_bytes(png_1x1)
+        (root / "blob.bin").write_bytes(bytes(range(256)) * 100)  # 25.6 KB (> 16 KB)
+        (root / "empty.bin").write_bytes(b"")
+        (root / "note.txt").write_text("Hello Hex!\n", encoding="utf-8")
+        (root / "cert.pem").write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        (root / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n", encoding="utf-8")
+        (root / "der.crt").write_bytes(b"\x30\x82\x01\x0a\x02\x82\x01\x01\xff\xfe")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        raw_reqs: list[tuple[str, str]] = []
+        text_reqs: list[str] = []
+        def _on_req(r) -> None:
+            if "/_tfb/raw/" in r.url:
+                raw_reqs.append((r.url, r.headers.get("range", "")))
+            elif "/_tfb/api/text" in r.url:
+                text_reqs.append(r.url)
+        page.on("request", _on_req)
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Smooth trackpad/pinch zoom & Circular Image Gallery
+        page.locator('.name-link:has-text("img_1.png")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self.assertEqual(page.locator("#preview-img-counter").text_content(), "1 / 3")
+
+        # Small trackpad micro-deltas should zoom gently (< 1.3x)
+        page.evaluate(
+            """() => {
+                const st = document.querySelector('.preview-image-stage');
+                for (let i = 0; i < 6; i++) {
+                    st.dispatchEvent(new WheelEvent('wheel', { deltaY: -2, clientX: 640, clientY: 400, bubbles: true, cancelable: true }));
+                }
+            }"""
+        )
+        z_micro = int((page.locator("#preview-img-zoom-val").text_content() or "100%").rstrip("%"))
+        self.assertGreater(z_micro, 100)
+        self.assertLess(z_micro, 130)
+
+        # Pinch ctrlKey zoom
+        page.evaluate(
+            """() => {
+                const st = document.querySelector('.preview-image-stage');
+                st.dispatchEvent(new WheelEvent('wheel', { deltaY: -20, ctrlKey: true, clientX: 640, clientY: 400, bubbles: true, cancelable: true }));
+            }"""
+        )
+        z_pinch = int((page.locator("#preview-img-zoom-val").text_content() or "100%").rstrip("%"))
+        self.assertGreater(z_pinch, z_micro)
+
+        # Gallery wrap-around + preserve fullscreen & EXIF open state
+        page.keyboard.press("f")
+        page.click("#preview-exif-btn")
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        page.keyboard.press("ArrowLeft")
+        page.wait_for_function("() => document.getElementById('preview-title').textContent === 'img_3.png'")
+        self.assertEqual(page.locator("#preview-img-counter").text_content(), "3 / 3")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+        self.assertTrue(page.locator("#preview-exif-drawer").is_visible())
+        page.click("#preview-img-next")
+        page.wait_for_function("() => document.getElementById('preview-title').textContent === 'img_1.png'")
+        page.keyboard.press("f")
+        page.click("#preview-close-btn")
+
+        # EXIF auto-widen (1440x800 -> ~1040px expands to ~1320px) + persistent Pin toggle
+        page.set_viewport_size({"width": 1440, "height": 800})
+        page.locator('.name-link:has-text("img_1.png")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self._wait_animations(page)
+        w_closed = page.locator("#preview-dialog").bounding_box()["width"]
+        page.click("#preview-exif-btn")
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        self._wait_animations(page)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('has-exif-open')"))
+        w_open = page.locator("#preview-dialog").bounding_box()["width"]
+        self.assertGreater(w_open, w_closed + 180)
+        self.assertAlmostEqual(w_open, 1320, delta=6)
+        page.click("#preview-exif-pin-btn")
+        self.assertTrue(page.locator("#preview-exif-pin-btn").evaluate("el => el.classList.contains('active')"))
+        self.assertIn("Pinned", page.locator("#preview-exif-pin-btn").text_content() or "")
+        self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_exif_pin_v2')"), "1")
+        page.click("#preview-close-btn")
+        page.locator('.name-link:has-text("img_2.png")').dblclick()
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('has-exif-open')"))
+        w_pinned_init = page.locator("#preview-dialog").bounding_box()["width"]
+        self.assertGreaterEqual(w_pinned_init, 1314)
+        page.click('#preview-exif-drawer button[aria-label="Close metadata drawer"]')
+        self.assertTrue(page.locator("#preview-exif-drawer").is_hidden())
+        self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_exif_pin_v2')"), "1")
+        page.click("#preview-close-btn")
+        page.locator('.name-link:has-text("img_1.png")').dblclick()
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        page.click("#preview-exif-pin-btn")
+        self.assertEqual(page.evaluate("() => localStorage.getItem('tfb_exif_pin_v2')"), "0")
+        page.click("#preview-close-btn")
+        page.locator('.name-link:has-text("img_1.png")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self.assertTrue(page.locator("#preview-exif-drawer").is_hidden())
+        page.click("#preview-close-btn")
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+        # 2. Smart text vs binary detection (.pem & id_ed25519 -> text, DER .crt -> binary card, blob.bin -> 0 requests!)
+        for txt_name in ("cert.pem", "id_ed25519"):
+            page.locator(f'.name-link:has-text("{txt_name}")').dblclick()
+            page.wait_for_selector("pre.preview-code")
+            page.click("#preview-hex-btn")
+            page.wait_for_selector(".hex-row")
+            page.click("#preview-hex-btn")
+            page.wait_for_selector("pre.preview-code")
+            page.click("#preview-close-btn")
+
+        raw_reqs.clear()
+        text_reqs.clear()
+        page.locator('.name-link:has-text("der.crt")').dblclick()
+        page.wait_for_selector("#preview-binary-card")
+        self.assertTrue(any("der.crt" in u for u in text_reqs))
+        self.assertEqual([r for r in raw_reqs if "der.crt" in r[0]], [])
+        page.click("#preview-close-btn")
+
+        # 3. Strictly opt-in Hex Mode on known binary .bin (0 api/text AND 0 Range fetches before click!)
+        raw_reqs.clear()
+        text_reqs.clear()
+        page.locator('.name-link:has-text("blob.bin")').dblclick()
+        page.wait_for_selector("#preview-binary-card")
+        self.assertEqual([u for u in text_reqs if "blob.bin" in u], [])
+        self.assertEqual([r for r in raw_reqs if "blob.bin" in r[0]], [])
+        page.click("#preview-open-hex-btn")
+        page.wait_for_selector(".hex-row")
+        self.assertTrue(any("blob.bin" in u and rng.startswith("bytes=0-") for u, rng in raw_reqs))
+
+        # Synced hover & click/Shift+Click selection & Copy Hex
+        page.locator('.hx[data-off="5"]').hover()
+        self.assertTrue(page.locator('.ha[data-off="5"]').evaluate("el => el.classList.contains('is-hover')"))
+        page.locator('.hx[data-off="0"]').click()
+        page.locator('.hx[data-off="3"]').click(modifiers=["Shift"])
+        self.assertEqual(page.locator(".hx.is-sel").count(), 4)
+        page.locator('.hex-toolbar button:has-text("Copy Hex")').click()
+        page.wait_for_selector('.hex-toolbar button.is-copied')
+
+        # Go to offset & Prev/Next paging
+        page.fill(".hex-goto-input", "0x4000")
+        page.click('.hex-goto-form button[type="submit"]')
+        page.wait_for_function("() => document.querySelector('.hex-range-info').textContent.startsWith('0x00004000')")
+        page.locator('.hex-toolbar button:has-text("Prev")').click()
+        page.wait_for_function("() => document.querySelector('.hex-range-info').textContent.startsWith('0x00000000')")
+        page.click("#preview-hex-btn")  # returns to Summary card
+        page.wait_for_selector("#preview-binary-card")
+        page.click("#preview-close-btn")
+
+        # 0 B empty file clean state
+        page.locator('.name-link:has-text("empty.bin")').dblclick()
+        page.wait_for_selector("#preview-open-hex-btn")
+        page.click("#preview-open-hex-btn")
+        page.wait_for_function("() => document.querySelector('.hex-range-info').textContent.includes('Empty file')")
+        page.click("#preview-close-btn")
+
+        # Text file Text <-> Hex toggle
+        page.locator('.name-link:has-text("note.txt")').dblclick()
+        page.wait_for_selector("#preview-hex-btn:not([hidden])")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector(".hex-row")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("pre.preview-code")
+        page.click("#preview-close-btn")
+
+    def test_v221_online_diff_all_modes_controls_stale_and_mobile(self) -> None:
+        png_1x1 = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+            "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+        )
+        jpg_8x8 = bytes.fromhex(
+            "ffd8ffe000104a46494600010100000100010000ffdb00430006040506050406060506070706080a"
+            "100a0a09090a140e0f0c1017141818171416161a1d251f1a1b231c1616202c20232627292a29191f"
+            "2d302d283025282928ffdb0043010707070a080a130a0a13281a161a282828282828282828282828"
+            "2828282828282828282828282828282828282828282828282828282828282828282828282828ffc0"
+            "0011080008000803012200021101031101ffc4001f00000105010101010101000000000000000001"
+            "02030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221"
+            "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526272829"
+            "2a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a"
+            "838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6"
+            "c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003"
+            "0101010101010101010000000000000102030405060708090a0bffc400b511000201020404030407"
+            "05040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015"
+            "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a53545556575859"
+            "5a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6"
+            "a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9ea"
+            "f2f3f4f5f6f7f8f9faffda000c03010002110311003f006514515f7a7c61ffd9"
+        )
+        root = self._make_temp_dir()
+        lines_a = [f"ctx {i:03d}" for i in range(45)]
+        lines_b = list(lines_a)
+        lines_b[0] = "ctx   000"
+        lines_b[40] = "ctx 040 UPDATED"
+        (root / "v1.txt").write_bytes(("\r\n".join(lines_a) + "\r\n").encode("utf-8"))
+        (root / "v2.txt").write_bytes(("\n".join(lines_b) + "\n").encode("utf-8"))
+        sub = root / "other"
+        sub.mkdir()
+        (sub / "v3.txt").write_text("\n".join(lines_a) + "\n", encoding="utf-8")
+        (root / "bin_a.bin").write_bytes(b"\x00\x01\x02\x03")
+        (root / "bin_b.bin").write_bytes(b"\x00\x01\x02\x09\x0a")
+        os.utime(root / "bin_a.bin", (1700000000, 1700000000))
+        os.utime(root / "bin_b.bin", (1710000000, 1710000000))
+        (root / "pic_a.png").write_bytes(png_1x1)
+        (root / "pic_b.jpg").write_bytes(jpg_8x8)
+        os.utime(root / "pic_a.png", (1700000000, 1700000000))
+        os.utime(root / "pic_b.jpg", (1710000000, 1710000000))
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Two-file #bulk-diff-btn -> unified header (#diff-summary-bar, Swap/Reload in .modal-header), grouped Split headers
+        page.locator('input[aria-label="Select v1.txt"]').click()
+        page.locator('input[aria-label="Select v2.txt"]').click()
+        page.wait_for_selector("#bulk-diff-btn:not([hidden])")
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open]")
+        page.wait_for_selector("#diff-summary-bar:not([hidden])")
+        self.assertTrue(page.locator("#diff-toolbar").is_visible())
+        self.assertTrue(page.locator("#diff-dialog .modal-header #diff-summary-bar").is_visible())
+        self.assertTrue(page.locator("#diff-dialog .modal-header .modal-actions #diff-swap-btn").is_visible())
+        self.assertTrue(page.locator("#diff-dialog .modal-header .modal-actions #diff-reload-btn").is_visible())
+        sum_txt = page.locator("#diff-summary-bar").text_content() or ""
+        self.assertIn("CRLF", sum_txt)
+        self.assertEqual(page.locator("#diff-summary-bar .diff-stat-sq").count(), 5)
+        split_geom = page.evaluate(
+            """() => {
+                const tbl = document.querySelector('.diff-table');
+                const cols = tbl.querySelectorAll('colgroup col').length;
+                const ths = Array.from(tbl.querySelectorAll('thead th'));
+                const thA = tbl.querySelector('th.diff-pane-a');
+                const thB = tbl.querySelector('th.diff-pane-b');
+                const tdCodeA = tbl.querySelector('tbody td.diff-code-a');
+                const tdLnB = tbl.querySelector('tbody td.diff-ln-b');
+                const lnA = tbl.querySelector('tbody td.diff-ln');
+                return {
+                    cols,
+                    thCount: ths.length,
+                    colSpanA: thA.colSpan,
+                    colSpanB: thB.colSpan,
+                    badgeA: Boolean(thA.querySelector('.diff-side-badge.is-a')),
+                    badgeB: Boolean(thB.querySelector('.diff-side-badge.is-b')),
+                    thARight: thA.getBoundingClientRect().right,
+                    thBLeft: thB.getBoundingClientRect().left,
+                    codeARight: tdCodeA.getBoundingClientRect().right,
+                    lnBLeft: tdLnB.getBoundingClientRect().left,
+                    centerBw: parseFloat(getComputedStyle(thA).borderRightWidth),
+                    innerBw: parseFloat(getComputedStyle(lnA).borderRightWidth),
+                };
+            }"""
+        )
+        self.assertEqual(split_geom["cols"], 4)
+        self.assertEqual(split_geom["thCount"], 2)
+        self.assertEqual(split_geom["colSpanA"], 2)
+        self.assertEqual(split_geom["colSpanB"], 2)
+        self.assertTrue(split_geom["badgeA"] and split_geom["badgeB"])
+        self.assertLessEqual(abs(split_geom["thARight"] - split_geom["codeARight"]), 1.0)
+        self.assertLessEqual(abs(split_geom["thBLeft"] - split_geom["lnBLeft"]), 1.0)
+        self.assertLessEqual(abs(split_geom["thARight"] - split_geom["thBLeft"]), 1.0)
+        self.assertGreater(split_geom["centerBw"], split_geom["innerBw"])
+
+        # Expand collapsed gap via colon-delimited slice_a/slice_b
+        gap_btn = page.locator(".diff-gap-btn").first
+        gap_btn.click()
+        page.wait_for_function("() => document.querySelectorAll('.diff-table tbody tr').length >= 30")
+
+        # Ignore spaces, Wrap, Swap, Unified/Split, hunk jump, Copy patch, .patch download
+        page.click("#diff-ws-btn")
+        page.wait_for_selector('#diff-ws-btn.active')
+        page.click("#diff-wrap-btn")
+        self.assertEqual(page.locator("#diff-wrap-btn").text_content(), "Wrap: Off")
+        page.click("#diff-swap-btn")
+        page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v2.txt')")
+        page.click("#diff-unified-btn")
+        self.assertTrue(page.locator("#diff-unified-btn").evaluate("el => el.classList.contains('active')"))
+        self.assertGreaterEqual(page.locator(".diff-table thead .diff-side-badge.is-a").count(), 1)
+        self.assertGreaterEqual(page.locator(".diff-table thead .diff-side-badge.is-b").count(), 1)
+        page.click("#diff-split-btn")
+        page.locator(".diff-code-a").first.click()
+        self.assertTrue(page.locator(".diff-table").evaluate("el => el.classList.contains('select-side-a')"))
+        page.keyboard.press("]")
+        self.assertTrue((page.locator("#diff-hunk-pos").text_content() or "").startswith("1/"))
+        page.click("#diff-copy-patch-btn")
+        page.wait_for_selector("#diff-copy-patch-btn.is-copied")
+        with page.expect_download() as patch_dl:
+            page.click("#diff-dl-patch-btn")
+        self.assertTrue(patch_dl.value.suggested_filename.endswith(".patch"))
+
+        # Live WebSocket stale banner + Reload diff
+        (root / "v1.txt").write_bytes(("\r\n".join(lines_a) + "\r\nextra line\r\n").encode("utf-8"))
+        page.wait_for_selector("#diff-stale-banner:not([hidden])", timeout=5000)
+        page.click("#diff-stale-reload-btn")
+        page.wait_for_selector("#diff-stale-banner[hidden]", state="attached")
+
+        # Fullscreen + 2-stage Escape
+        page.keyboard.press("f")
+        self.assertTrue(page.evaluate("() => document.getElementById('diff-dialog').classList.contains('is-fullscreen')"))
+        page.keyboard.press("Escape")
+        self.assertTrue(page.evaluate("() => document.getElementById('diff-dialog').open"))
+        self.assertFalse(page.evaluate("() => document.getElementById('diff-dialog').classList.contains('is-fullscreen')"))
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.getElementById('diff-dialog').open")
+        page.click("#bulk-clear-btn")
+
+        # 2. Cross-folder Compare with... via #picker-dialog mode="file"
+        page.click('button[aria-label="Actions for v1.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Compare with...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        page.locator('.picker-row:has-text("other")').click()
+        page.wait_for_selector('.picker-row:has-text("v3.txt")')
+        page.locator('.picker-row:has-text("v3.txt")').click()
+        page.click("#picker-submit-btn")
+        page.wait_for_selector("#diff-dialog[open]")
+        page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v3.txt')")
+        page.click("#diff-close-btn")
+
+        # Dedicated context for intentional 404 reload error (keeps main page strict on console errors)
+        err_page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
+        err_page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(err_page)
+        err_page.click('button[aria-label="Actions for v1.txt"]')
+        err_page.locator('#row-menu .menu-item:has-text("Compare with...")').click()
+        err_page.wait_for_selector("#picker-dialog[open]")
+        err_page.locator('.picker-row:has-text("other")').click()
+        err_page.wait_for_selector('.picker-row:has-text("v3.txt")')
+        err_page.locator('.picker-row:has-text("v3.txt")').click()
+        err_page.click("#picker-submit-btn")
+        err_page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v3.txt')")
+        (sub / "v3.txt").unlink()
+        err_page.click("#diff-reload-btn")
+        err_page.wait_for_function("() => { const p = document.querySelector('#diff-body .muted-meta'); return p && !p.textContent.includes('Computing diff'); }")
+        self.assertTrue(err_page.locator("#diff-toolbar").is_hidden())
+        self.assertTrue(err_page.locator("#diff-summary-bar").is_hidden())
+        err_page.click("#diff-close-btn")
+
+        # 3. Binary diff single header bar (toolbar hidden), aligned .diff-meta-table, no View EXIF, SHA copy + Hex return
+        page.locator('input[aria-label="Select bin_a.bin"]').click()
+        page.locator('input[aria-label="Select bin_b.bin"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector(".diff-meta-table")
+        self.assertTrue(page.locator("#diff-toolbar").is_hidden())
+        self.assertIn("Files differ", page.locator("#diff-summary-bar").text_content() or "")
+        self.assertIn("Binary comparison", page.locator("#diff-subtitle").text_content() or "")
+        self.assertEqual(page.locator('.diff-meta-table button:has-text("View EXIF")').count(), 0)
+        bin_rows = page.evaluate(
+            """() => Array.from(document.querySelectorAll('.diff-meta-table tbody tr')).map(tr => ({
+                prop: tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim(),
+                diff: tr.classList.contains('is-diff-mismatch'),
+                bg: getComputedStyle(tr.querySelector('td.diff-meta-val') || tr.firstElementChild).backgroundColor,
+            }))"""
+        )
+        by_prop = {r["prop"]: r for r in bin_rows}
+        for p in ("Filename", "Path", "Size", "SHA-256"):
+            self.assertTrue(by_prop[p]["diff"], p)
+            self.assertNotEqual(by_prop[p]["bg"], "rgb(255, 0, 0)")
+        self.assertFalse(by_prop["Modified"]["diff"])
+        page.locator('.diff-meta-hash button:has-text("Copy")').first.click()
+        page.wait_for_selector('.diff-meta-hash button.is-copied')
+        page.locator('.diff-meta-table button:has-text("Open in Hex Viewer")').first.click()
+        page.wait_for_selector("#preview-dialog[open] .hex-row")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#preview-binary-card")
+        page.click("#preview-close-btn")
+        page.click("#diff-close-btn")
+        page.click("#bulk-clear-btn")
+
+        # 4. Side-by-side image diff inside unified .diff-meta-table (0.5px aligned centerline), single header bar, View EXIF + Hex return
+        page.locator('input[aria-label="Select pic_a.png"]').click()
+        page.locator('input[aria-label="Select pic_b.jpg"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector(".diff-meta-table .diff-img-box.has-grid")
+        self.assertTrue(page.locator("#diff-toolbar").is_hidden())
+        self.assertIn("Image comparison", page.locator("#diff-subtitle").text_content() or "")
+        img_align = page.evaluate(
+            """() => {
+                const pr = document.querySelector('.diff-meta-preview-row').querySelectorAll('td');
+                const fr = Array.from(document.querySelectorAll('.diff-meta-table tbody tr'))
+                    .find(tr => tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim() === 'Filename')
+                    .querySelectorAll('td');
+                return {
+                    dA: Math.abs(pr[1].getBoundingClientRect().right - fr[1].getBoundingClientRect().right),
+                    dB: Math.abs(pr[2].getBoundingClientRect().left - fr[2].getBoundingClientRect().left),
+                };
+            }"""
+        )
+        self.assertLessEqual(img_align["dA"], 0.5)
+        self.assertLessEqual(img_align["dB"], 0.5)
+        img_props = page.evaluate(
+            """() => Object.fromEntries(Array.from(document.querySelectorAll('.diff-meta-table tbody tr'))
+                .filter(tr => !tr.classList.contains('diff-meta-preview-row'))
+                .map(tr => [
+                    tr.querySelector('.diff-meta-prop').childNodes[0].textContent.trim(),
+                    tr.classList.contains('is-diff-mismatch'),
+                ]))"""
+        )
+        for p in ("Filename", "Path", "Size", "Format / MIME", "Dimensions", "SHA-256"):
+            self.assertTrue(img_props[p], p)
+        self.assertFalse(img_props["Modified"])
+        page.locator('.diff-meta-table button:has-text("View EXIF")').first.click()
+        page.wait_for_selector("#preview-dialog[open] #preview-exif-drawer:not([hidden])")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('has-exif-open')"))
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        self.assertTrue(page.evaluate("() => document.getElementById('diff-dialog').open"))
+        page.locator('.diff-meta-table button:has-text("Open in Hex Viewer")').first.click()
+        page.wait_for_selector("#preview-dialog[open] .hex-row")
+        self.assertEqual(page.locator("#preview-hex-btn").text_content(), "Image")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#preview-image")
+        page.click("#preview-close-btn")
+        page.click("#diff-close-btn")
+        page.click("#bulk-clear-btn")
+
+        # 5. Mobile 360x640 auto-Unified text + image .diff-meta-table zero horizontal overflow (Light & Dark)
+        mob = self._open_page(viewport=(360, 640))
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('input[aria-label="Select v1.txt"]').click()
+        mob.locator('input[aria-label="Select v2.txt"]').click()
+        mob.click("#bulk-diff-btn")
+        mob.wait_for_selector("#diff-unified-btn.active")
+        self._wait_raf(mob, 2)
+        ov = mob.evaluate("() => { const d = document.getElementById('diff-dialog'); return d.scrollWidth - d.clientWidth; }")
+        self.assertLessEqual(ov, 1)
+        mob.click("#diff-split-btn")
+        mob.wait_for_selector("#diff-split-btn.active")
+        self._wait_raf(mob, 2)
+        col4 = mob.evaluate(
+            """() => {
+                const td = document.querySelector('.diff-table tbody td.diff-code-b');
+                return td ? { display: getComputedStyle(td).display, width: td.getBoundingClientRect().width } : null;
+            }"""
+        )
+        self.assertIsNotNone(col4)
+        self.assertNotEqual(col4["display"], "none")
+        self.assertGreater(col4["width"], 20)
+        mob.click("#diff-close-btn")
+        mob.click("#bulk-clear-btn")
+        mob.locator('input[aria-label="Select pic_a.png"]').click()
+        mob.locator('input[aria-label="Select pic_b.jpg"]').click()
+        mob.click("#bulk-diff-btn")
+        mob.wait_for_selector(".diff-meta-table")
+        for dark in (False, True):
+            if dark:
+                mob.evaluate("() => document.documentElement.dataset.theme = 'dark'")
+            self._wait_raf(mob, 2)
+            ov2 = mob.evaluate("() => { const d = document.getElementById('diff-dialog'); return d.scrollWidth - d.clientWidth; }")
+            self.assertLessEqual(ov2, 1)
+
+    def test_v221_edit_mode_cancel_ctrl_s_and_dirty_guards(self) -> None:
+        root = self._make_temp_dir()
+        note = root / "note.txt"
+        note.write_text("initial content\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.locator('.name-link:has-text("note.txt")').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-cancel-edit-btn:not([hidden])")
+        self.assertTrue(page.locator("#preview-wrap-btn").is_hidden())
+        self.assertTrue(page.locator("#preview-copy-btn").is_hidden())
+        self.assertTrue(page.locator("#preview-dirty-badge").is_hidden())
+
+        # Dirty text reveals Unsaved badge
+        page.fill("#preview-editor-textarea", "dirty draft v1\n")
+        page.wait_for_selector("#preview-dirty-badge:not([hidden])")
+
+        # Cancel -> Keep editing preserves edits
+        page.click("#preview-cancel-edit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-cancel-btn")
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "dirty draft v1\n")
+
+        # Fullscreen 1st Esc exits fullscreen WITHOUT prompting or losing dirty edits
+        page.click("#preview-fullscreen-btn")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+        page.keyboard.press("Escape")
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+        self.assertFalse(page.evaluate("() => document.getElementById('confirm-dialog').open"))
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "dirty draft v1\n")
+
+        # 2nd Esc opens 3-way modal -> Discard exits cleanly without modifying disk
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        self.assertEqual(note.read_text(encoding="utf-8"), "initial content\n")
+
+        # Ctrl+S saves in place and clears dirty badge
+        page.locator('.name-link:has-text("note.txt")').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "saved via ctrl-s\n")
+        page.keyboard.press("Control+s")
+        page.wait_for_selector("pre.preview-code")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_hidden())
+        self.assertEqual(note.read_text(encoding="utf-8"), "saved via ctrl-s\n")
+
+        # Switching to Hex with dirty edits prompts -> Discard opens Hex
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "discard for hex\n")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector(".hex-row")
+        self.assertEqual(note.read_text(encoding="utf-8"), "saved via ctrl-s\n")
+        page.click("#preview-hex-btn")
+
+        # Save & close persists changes and closes dialog
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "final saved close\n")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        self.assertEqual(note.read_text(encoding="utf-8"), "final saved close\n")
+
 
 
 

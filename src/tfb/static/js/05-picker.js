@@ -1,30 +1,31 @@
-// ---- Google Drive-Style Interactive Move / Copy Folder Picker ----
+// ---- Google Drive-Style Interactive Move/Copy Picker & Diff File Picker ----
 
 let pickerReqId = 0;
 const pickerState = {
+    mode: "folder",
     op: "move",
     paths: [],
     items: [],
+    excludePath: "",
+    onResolve: null,
+    resolved: false,
     browsePath: "/",
     parentPath: null,
     breadcrumbs: [],
     folders: [],
+    files: [],
     allChildNames: new Set(),
     selectedPath: null,
     selectedName: "",
+    selectedKind: "",
     submitting: false,
     autoSelectName: "",
 };
 
-function _pickerParentOf(p) {
-    const idx = String(p || "/").lastIndexOf("/");
-    return idx <= 0 ? "/" : p.slice(0, idx);
-}
-
 function _pickerCommonParent(paths) {
     if (!paths.length) return state.currentPath || "/";
     const splitParents = paths.map((p) => {
-        const par = _pickerParentOf(p);
+        const par = parentDirOf(p);
         return par === "/" ? [] : par.split("/").filter(Boolean);
     });
     const first = splitParents[0];
@@ -51,12 +52,10 @@ function _pickerBaseName(p) {
 function setPickerStatus(message, kind = "info") {
     if (!el.pickerStatus) return;
     if (!message) {
-        el.pickerStatus.hidden = true;
-        el.pickerStatus.textContent = "";
-        el.pickerStatus.className = "picker-status";
+        el.pickerStatus.innerHTML = "&nbsp;";
+        el.pickerStatus.className = "picker-status is-empty";
         return;
     }
-    el.pickerStatus.hidden = false;
     el.pickerStatus.textContent = message;
     el.pickerStatus.className = "picker-status " + kind;
 }
@@ -102,10 +101,20 @@ function _pickerTargetLabel() {
 }
 
 function _pickerBlockedBySelfNesting(destPath) {
+    if (pickerState.mode === "file") return false;
     return pickerState.items.some((item) => item && item.kind === "dir" && _pickerIsSameOrDescendant(destPath, item.path));
 }
 
 function validatePickerDestination() {
+    if (pickerState.mode === "file") {
+        if (!pickerState.selectedPath || pickerState.selectedKind !== "file") {
+            return { ok: false, kind: "", message: "" };
+        }
+        if (pickerState.selectedPath === pickerState.excludePath) {
+            return { ok: false, kind: "info", message: "Choose a different file to compare" };
+        }
+        return { ok: true, kind: "", message: "" };
+    }
     const dest = _pickerTargetDest();
     const isMove = pickerState.op === "move";
     const verb = isMove ? "Move" : "Copy";
@@ -122,13 +131,13 @@ function validatePickerDestination() {
             }
             seen.add(n);
         }
-        const allInDest = pickerState.paths.every((p) => _pickerParentOf(p) === dest);
+        const allInDest = pickerState.paths.every((p) => parentDirOf(p) === dest);
         if (allInDest) {
             return { ok: false, kind: "info", message: "Already in this folder" };
         }
         if (dest === pickerState.browsePath) {
             for (const p of pickerState.paths) {
-                if (_pickerParentOf(p) === dest) continue;
+                if (parentDirOf(p) === dest) continue;
                 const name = _pickerBaseName(p);
                 if (pickerState.allChildNames.has(name)) {
                     return { ok: false, kind: "warn", message: `"${name}" already exists in this folder` };
@@ -158,6 +167,18 @@ function renderPickerBreadcrumbs() {
 }
 
 function updatePickerFooter(preserveStatus = false) {
+    if (pickerState.mode === "file") {
+        const selected = pickerState.selectedPath && pickerState.selectedKind === "file";
+        el.pickerSubmitBtn.textContent = selected ? `Compare with "${pickerState.selectedName}"` : "Select a file";
+        el.pickerSubmitBtn.title = selected ? `Compare with ${pickerState.selectedPath}` : "Choose a file to compare";
+        el.pickerDest.textContent = selected ? ("Target: " + pickerState.selectedPath) : ("Browsing: " + pickerState.browsePath);
+        el.pickerDest.title = selected ? pickerState.selectedPath : pickerState.browsePath;
+        const check = validatePickerDestination();
+        el.pickerSubmitBtn.disabled = pickerState.submitting || !check.ok;
+        if (!preserveStatus) setPickerStatus(check.ok ? "" : check.message, check.kind);
+        return;
+    }
+
     const verb = pickerState.op === "move" ? "Move" : "Copy";
     const dest = _pickerTargetDest();
     const label = _pickerTargetLabel();
@@ -175,12 +196,118 @@ function updatePickerFooter(preserveStatus = false) {
     }
 }
 
+function _buildPickerRow(entry, { isFile = false } = {}) {
+    const row = document.createElement("div");
+    row.className = "picker-row";
+    row.setAttribute("role", "option");
+    row.dataset.path = entry.path;
+
+    const isSelfOrChild = !isFile && _pickerBlockedBySelfNesting(entry.path);
+    const isCurrentBase = isFile && pickerState.mode === "file" && entry.path === pickerState.excludePath;
+    const isDisabled = isSelfOrChild || isCurrentBase;
+    const isSelected = pickerState.selectedPath === entry.path && !isDisabled;
+
+    row.setAttribute("aria-selected", isSelected ? "true" : "false");
+    row.setAttribute("aria-disabled", isDisabled ? "true" : "false");
+    if (isDisabled) row.classList.add("is-disabled");
+    if (isSelected) row.classList.add("is-selected");
+
+    const icon = document.createElement("span");
+    icon.className = "item-icon " + (isFile ? (entry.kind === "symlink" ? "icon-symlink" : "icon-file") : (entry.kind === "symlink" ? "icon-symlink" : "icon-dir"));
+    row.appendChild(icon);
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "picker-row-name";
+    nameSpan.textContent = entry.name;
+    nameSpan.title = entry.path;
+    row.appendChild(nameSpan);
+
+    if (isFile && entry.size_human) {
+        const meta = document.createElement("span");
+        meta.className = "muted-meta";
+        meta.textContent = entry.size_human;
+        row.appendChild(meta);
+    }
+    if (entry.kind === "symlink") {
+        const pill = document.createElement("span");
+        pill.className = "tag-pill";
+        pill.textContent = "link";
+        row.appendChild(pill);
+    }
+    if (isSelfOrChild) {
+        const selPill = document.createElement("span");
+        selPill.className = "tag-pill warn";
+        selPill.textContent = "Selected";
+        row.appendChild(selPill);
+    }
+    if (isCurrentBase) {
+        const curPill = document.createElement("span");
+        curPill.className = "tag-pill";
+        curPill.textContent = "Current";
+        row.appendChild(curPill);
+    }
+
+    if (!isFile && !isDisabled) {
+        const enterBtn = document.createElement("button");
+        enterBtn.type = "button";
+        enterBtn.className = "picker-enter-btn";
+        enterBtn.textContent = "\u203a";
+        enterBtn.title = "Open " + entry.name;
+        enterBtn.setAttribute("aria-label", "Open folder " + entry.name);
+        enterBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            loadPickerDir(entry.path);
+        });
+        row.appendChild(enterBtn);
+
+        row.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (pickerState.mode === "file") {
+                // Single click navigates in file-pick mode if no selection needed; keep dblclick/chevron too.
+                loadPickerDir(entry.path);
+                return;
+            }
+            if (pickerState.selectedPath === entry.path) {
+                pickerState.selectedPath = null;
+                pickerState.selectedName = "";
+                pickerState.selectedKind = "";
+            } else {
+                pickerState.selectedPath = entry.path;
+                pickerState.selectedName = entry.name;
+                pickerState.selectedKind = "dir";
+            }
+            renderPickerList();
+        });
+        row.addEventListener("dblclick", (ev) => {
+            ev.stopPropagation();
+            loadPickerDir(entry.path);
+        });
+    } else if (isFile && !isDisabled) {
+        row.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            pickerState.selectedPath = entry.path;
+            pickerState.selectedName = entry.name;
+            pickerState.selectedKind = "file";
+            renderPickerList();
+        });
+        row.addEventListener("dblclick", (ev) => {
+            ev.stopPropagation();
+            pickerState.selectedPath = entry.path;
+            pickerState.selectedName = entry.name;
+            pickerState.selectedKind = "file";
+            submitPicker();
+        });
+    }
+    return row;
+}
+
 function renderPickerList() {
     el.pickerList.innerHTML = "";
-    if (!pickerState.folders.length) {
+    const showFiles = pickerState.mode === "file" ? pickerState.files : [];
+    if (!pickerState.folders.length && !showFiles.length) {
         const empty = document.createElement("div");
         empty.className = "picker-empty";
-        empty.textContent = "No subfolders here";
+        empty.textContent = pickerState.mode === "file" ? "No files or subfolders here" : "No subfolders here";
         el.pickerList.appendChild(empty);
         updatePickerFooter();
         return;
@@ -188,71 +315,10 @@ function renderPickerList() {
 
     const frag = document.createDocumentFragment();
     for (const entry of pickerState.folders) {
-        const row = document.createElement("div");
-        row.className = "picker-row";
-        row.setAttribute("role", "option");
-        row.dataset.path = entry.path;
-
-        const isSelfOrChild = _pickerBlockedBySelfNesting(entry.path);
-        const isSelected = pickerState.selectedPath === entry.path && !isSelfOrChild;
-        row.setAttribute("aria-selected", isSelected ? "true" : "false");
-        row.setAttribute("aria-disabled", isSelfOrChild ? "true" : "false");
-        if (isSelfOrChild) row.classList.add("is-disabled");
-        if (isSelected) row.classList.add("is-selected");
-
-        const icon = document.createElement("span");
-        icon.className = "item-icon " + (entry.kind === "symlink" ? "icon-symlink" : "icon-dir");
-        row.appendChild(icon);
-
-        const nameSpan = document.createElement("span");
-        nameSpan.className = "picker-row-name";
-        nameSpan.textContent = entry.name;
-        nameSpan.title = entry.path;
-        row.appendChild(nameSpan);
-
-        if (entry.kind === "symlink") {
-            const pill = document.createElement("span");
-            pill.className = "tag-pill";
-            pill.textContent = "link";
-            row.appendChild(pill);
-        }
-        if (isSelfOrChild) {
-            const selPill = document.createElement("span");
-            selPill.className = "tag-pill warn";
-            selPill.textContent = "Selected";
-            row.appendChild(selPill);
-        }
-
-        if (!isSelfOrChild) {
-            const enterBtn = document.createElement("button");
-            enterBtn.type = "button";
-            enterBtn.className = "picker-enter-btn";
-            enterBtn.textContent = "\u203a";
-            enterBtn.title = "Open " + entry.name;
-            enterBtn.setAttribute("aria-label", "Open folder " + entry.name);
-            enterBtn.addEventListener("click", (ev) => {
-                ev.stopPropagation();
-                loadPickerDir(entry.path);
-            });
-            row.appendChild(enterBtn);
-
-            row.addEventListener("click", (ev) => {
-                ev.stopPropagation();
-                if (pickerState.selectedPath === entry.path) {
-                    pickerState.selectedPath = null;
-                    pickerState.selectedName = "";
-                } else {
-                    pickerState.selectedPath = entry.path;
-                    pickerState.selectedName = entry.name;
-                }
-                renderPickerList();
-            });
-            row.addEventListener("dblclick", (ev) => {
-                ev.stopPropagation();
-                loadPickerDir(entry.path);
-            });
-        }
-        frag.appendChild(row);
+        frag.appendChild(_buildPickerRow(entry, { isFile: false }));
+    }
+    for (const entry of showFiles) {
+        frag.appendChild(_buildPickerRow(entry, { isFile: true }));
     }
     el.pickerList.appendChild(frag);
     updatePickerFooter();
@@ -272,13 +338,18 @@ async function loadPickerDir(path, { autoSelectName = "" } = {}) {
         pickerState.folders = entries.filter(
             (e) => e.is_dir && !e.broken && !e.escaped && (state.showHidden || !e.hidden)
         );
+        pickerState.files = entries.filter(
+            (e) => !e.is_dir && !e.broken && !e.escaped && (state.showHidden || !e.hidden)
+        );
         pickerState.selectedPath = null;
         pickerState.selectedName = "";
+        pickerState.selectedKind = "";
         if (autoSelectName) {
             const match = pickerState.folders.find((f) => f.name === autoSelectName);
             if (match && !_pickerBlockedBySelfNesting(match.path)) {
                 pickerState.selectedPath = match.path;
                 pickerState.selectedName = match.name;
+                pickerState.selectedKind = "dir";
             }
         }
         el.pickerUpBtn.disabled = pickerState.parentPath === null;
@@ -297,11 +368,26 @@ async function loadPickerDir(path, { autoSelectName = "" } = {}) {
     }
 }
 
+function _finishPickerFileResolve(value) {
+    if (pickerState.onResolve && !pickerState.resolved) {
+        pickerState.resolved = true;
+        const cb = pickerState.onResolve;
+        pickerState.onResolve = null;
+        cb(value);
+    }
+}
+
 async function submitPicker() {
     if (pickerState.submitting) return;
     const check = validatePickerDestination();
     if (!check.ok) {
-        setPickerStatus(check.message, check.kind);
+        if (check.message) setPickerStatus(check.message, check.kind);
+        return;
+    }
+    if (pickerState.mode === "file") {
+        const chosen = pickerState.selectedPath;
+        _finishPickerFileResolve(chosen);
+        el.pickerDialog.close();
         return;
     }
     const op = pickerState.op;
@@ -330,22 +416,29 @@ async function moveOrCopyEntries(paths, op) {
     if (!paths || !paths.length || state.info.read_only) return;
     if (el.pickerDialog.open) return;
     const verb = op === "move" ? "Move" : "Copy";
+    pickerState.mode = "folder";
     pickerState.op = op;
     pickerState.paths = paths.slice();
     pickerState.items = paths.map((p) => resolveEntry(p) || { path: p, name: _pickerBaseName(p), kind: "file" });
+    pickerState.excludePath = "";
+    pickerState.onResolve = null;
+    pickerState.resolved = false;
     pickerState.selectedPath = null;
     pickerState.selectedName = "";
+    pickerState.selectedKind = "";
     pickerState.submitting = false;
 
     el.pickerTitle.textContent = `${verb} ${paths.length} item${paths.length === 1 ? "" : "s"}`;
     const namesPreview = paths.length === 1 ? _pickerBaseName(paths[0]) : `${paths.length} selected items`;
     el.pickerSubtitle.textContent = namesPreview;
     el.pickerSubtitle.title = namesPreview;
+    el.pickerMkdirBtn.hidden = false;
     hidePickerMkdir();
     exitPickerPathEdit();
     el.pickerSubmitBtn.disabled = true;
     el.pickerSubmitBtn.textContent = `${verb} here`;
     el.pickerDest.textContent = "Loading...";
+    el.pickerList.innerHTML = "";
     setPickerStatus("");
     openDialog(el.pickerDialog);
 
@@ -353,7 +446,40 @@ async function moveOrCopyEntries(paths, op) {
     await loadPickerDir(startDir);
 }
 
+function pickFileForDiff(baseEntry) {
+    if (!baseEntry || el.pickerDialog.open) return Promise.resolve(null);
+    return new Promise((resolve) => {
+        pickerState.mode = "file";
+        pickerState.op = "diff";
+        pickerState.paths = [];
+        pickerState.items = [];
+        pickerState.excludePath = baseEntry.path;
+        pickerState.onResolve = resolve;
+        pickerState.resolved = false;
+        pickerState.selectedPath = null;
+        pickerState.selectedName = "";
+        pickerState.selectedKind = "";
+        pickerState.submitting = false;
+
+        el.pickerTitle.textContent = "Compare with...";
+        el.pickerSubtitle.textContent = baseEntry.name;
+        el.pickerSubtitle.title = baseEntry.path;
+        el.pickerMkdirBtn.hidden = true;
+        hidePickerMkdir();
+        exitPickerPathEdit();
+        el.pickerSubmitBtn.disabled = true;
+        el.pickerSubmitBtn.textContent = "Select a file";
+        el.pickerDest.textContent = "Loading...";
+        el.pickerList.innerHTML = "";
+        setPickerStatus("");
+        openDialog(el.pickerDialog);
+
+        loadPickerDir(parentDirOf(baseEntry.path));
+    });
+}
+
 // Picker control wiring
+el.pickerDialog.addEventListener("close", () => _finishPickerFileResolve(null));
 el.pickerCancelX.addEventListener("click", () => el.pickerDialog.close());
 el.pickerCancelBtn.addEventListener("click", () => el.pickerDialog.close());
 el.pickerSubmitBtn.addEventListener("click", submitPicker);
@@ -412,6 +538,7 @@ el.pickerListWrap.addEventListener("click", (ev) => {
         if (pickerState.selectedPath) {
             pickerState.selectedPath = null;
             pickerState.selectedName = "";
+            pickerState.selectedKind = "";
             renderPickerList();
         }
     }
@@ -447,7 +574,9 @@ el.pickerDialog.addEventListener("keydown", (ev) => {
         loadPickerDir(pickerState.parentPath);
         return;
     }
-    const enabled = pickerState.folders.filter((f) => !_pickerBlockedBySelfNesting(f.path));
+    const enabled = pickerState.mode === "file"
+        ? pickerState.files.filter((f) => f.path !== pickerState.excludePath)
+        : pickerState.folders.filter((f) => !_pickerBlockedBySelfNesting(f.path));
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         if (!enabled.length) return;
         ev.preventDefault();
@@ -457,10 +586,11 @@ el.pickerDialog.addEventListener("keydown", (ev) => {
             : (curIdx <= 0 ? enabled.length - 1 : curIdx - 1);
         pickerState.selectedPath = enabled[nextIdx].path;
         pickerState.selectedName = enabled[nextIdx].name;
+        pickerState.selectedKind = pickerState.mode === "file" ? "file" : "dir";
         renderPickerList();
         const selRow = el.pickerList.querySelector(".picker-row.is-selected");
         if (selRow && selRow.scrollIntoView) selRow.scrollIntoView({ block: "nearest" });
-    } else if (ev.key === "ArrowRight" && pickerState.selectedPath) {
+    } else if (ev.key === "ArrowRight" && pickerState.mode === "folder" && pickerState.selectedPath) {
         ev.preventDefault();
         loadPickerDir(pickerState.selectedPath);
     }

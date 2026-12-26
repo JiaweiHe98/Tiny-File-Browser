@@ -23,13 +23,27 @@ TEXT_EXTENSIONS = frozenset({
     ".c", ".h", ".cc", ".cpp", ".hpp", ".rs", ".go", ".java", ".kt", ".swift",
     ".rb", ".php", ".pl", ".lua", ".r", ".sql", ".graphql", ".proto",
     ".dockerfile", ".gitignore", ".gitattributes", ".editorconfig",
+    ".pem", ".crt", ".cer", ".csr", ".key", ".pub", ".asc", ".ovpn",
+    ".service", ".timer", ".socket", ".target", ".mount", ".rules",
+    ".tf", ".tfvars", ".hcl", ".nix", ".cmake", ".mk", ".properties",
+    ".gradle", ".groovy", ".scala", ".dart", ".zig", ".nim",
+    ".vue", ".svelte", ".astro", ".diff", ".patch", ".lock",
+    ".tex", ".bib", ".org", ".adoc", ".srt", ".vtt", ".m3u", ".m3u8",
+    ".nginx", ".htaccess", ".htpasswd", ".npmrc", ".yarnrc", ".nvmrc",
+    ".dockerignore", ".eslintignore", ".prettierignore", ".mailmap",
+    ".clang-format", ".flake8", ".pylintrc", ".mod", ".sum",
 })
 
 TEXT_FILENAMES = frozenset({
     "Makefile", "Dockerfile", "Jenkinsfile", "Vagrantfile", "Procfile",
     "README", "LICENSE", "COPYING", "CHANGELOG", "AUTHORS", "VERSION",
     ".bashrc", ".zshrc", ".profile", ".gitconfig", ".vimrc",
+    "authorized_keys", "known_hosts", "hosts", "fstab", "crontab",
+    "Caddyfile", "Brewfile", "Gemfile", "Rakefile", "Justfile", "Taskfile",
 })
+
+_FS_BIN_SAMPLE_BYTES = 8192
+_FS_TEXT_CTRL_ALLOWED = frozenset({0x09, 0x0A, 0x0C, 0x0D, 0x1B})
 
 IMAGE_MIME_PREFIXES = ("image/",)
 MEDIA_MIME_PREFIXES = ("video/", "audio/")
@@ -273,6 +287,8 @@ def preview_kind_for(path: Path, mime: str) -> str | None:
         return "pdf"
     if mime.startswith(IMAGE_MIME_PREFIXES):
         return "image"
+    if suffix in TEXT_EXTENSIONS or path.name in TEXT_FILENAMES:
+        return "text"
     if mime.startswith("video/"):
         return "video"
     if mime.startswith("audio/"):
@@ -280,11 +296,40 @@ def preview_kind_for(path: Path, mime: str) -> str | None:
     if (
         mime.startswith("text/")
         or mime in ("application/json", "application/xml", "application/javascript", "application/x-sh")
-        or suffix in TEXT_EXTENSIONS
-        or path.name in TEXT_FILENAMES
     ):
         return "text"
     return None
+
+
+def is_binary_bytes(sample: bytes) -> bool:
+    """Heuristically detect binary content from up to 8 KB of leading bytes."""
+    if not sample:
+        return False
+    buf = sample[:_FS_BIN_SAMPLE_BYTES]
+    if b"\x00" in buf:
+        return True
+    ctrl = sum(1 for b in buf if b < 0x20 and b not in _FS_TEXT_CTRL_ALLOWED)
+    if ctrl * 100 > len(buf) * 2:
+        return True
+    decode_buf = buf
+    if len(sample) >= _FS_BIN_SAMPLE_BYTES:
+        max_back = min(3, len(buf))
+        for back in range(1, max_back + 1):
+            b = buf[-back]
+            if b < 0x80:
+                break
+            if 0xC2 <= b <= 0xF4:
+                expected = 2 if b < 0xE0 else (3 if b < 0xF0 else 4)
+                if back < expected:
+                    decode_buf = buf[: len(buf) - back]
+                break
+            if b < 0x80 or b >= 0xC0:
+                break
+    try:
+        decode_buf.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dict[str, object] | None:

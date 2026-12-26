@@ -11,10 +11,8 @@
     <script>(function(){try{var t=localStorage.getItem("tfb_theme_v2");document.documentElement.dataset.theme=t==="dark"||t==="light"?t:(window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light")}catch(_){}})()</script>
 </head>
 <body>
-    <div id="drop-zone" class="drop-zone" aria-hidden="true">
-        <strong>Drop files or folders here</strong>
-        <span>Release to upload into the current folder.</span>
-    </div>
+    <div id="drop-zone" class="drop-zone" aria-hidden="true"></div>
+    <div id="drop-pill" class="drop-pill" hidden aria-live="polite"></div>
 
     <header class="app-header">
         <div class="title-row">
@@ -52,6 +50,14 @@
                 </div>
                 <button class="address-btn path-copy-btn" id="copy-path-btn" type="button" title="Copy current path" aria-label="Copy current path">
                     <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>
+                </button>
+            </div>
+            <div class="view-toggle" id="view-toggle" role="group" aria-label="View mode">
+                <button class="view-toggle-btn active" id="view-list-btn" type="button" title="List view (v)" aria-label="List view" aria-pressed="true">
+                    <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>
+                </button>
+                <button class="view-toggle-btn" id="view-card-btn" type="button" title="Card view (v)" aria-label="Card view" aria-pressed="false">
+                    <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1"/><rect x="9" y="2.25" width="4.75" height="4.75" rx="1"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1"/><rect x="9" y="9" width="4.75" height="4.75" rx="1"/></svg>
                 </button>
             </div>
             <a class="button compact-btn dir-zip-btn" id="download-dir-btn" href="/_tfb/archive/?format=zip" title="Download current folder as ZIP">ZIP</a>
@@ -108,6 +114,7 @@
                 <span id="bulk-summary" class="bulk-summary">0 selected</span>
                 <div class="bulk-actions">
                     <button class="button compact-btn" id="bulk-zip-btn" type="button"><span><span class="bulk-zip-prefix">Download </span>ZIP</span></button>
+                    <button class="button compact-btn" id="bulk-diff-btn" type="button" hidden>Diff</button>
                     <button class="button compact-btn write-only" id="bulk-move-btn" type="button">Move</button>
                     <button class="button compact-btn write-only" id="bulk-copy-btn" type="button">Copy</button>
                     <button class="button compact-btn danger write-only" id="bulk-delete-btn" type="button">Delete</button>
@@ -115,6 +122,24 @@
                 </div>
             </div>
             <div class="table-wrap" id="table-wrap">
+                <div class="card-header-bar" id="card-header-bar" hidden>
+                    <div class="card-check-slot"><input id="card-select-all" type="checkbox" aria-label="Select all items"></div>
+                    <div class="sort-control-group">
+                        <div class="tfb-dropdown" id="sort-dropdown" data-value="name">
+                            <button class="dropdown-trigger compact-btn" id="sort-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" title="Sort items">
+                                <span class="dropdown-prefix">Sort:</span>
+                                <span class="dropdown-value" id="sort-label">Name</span>
+                                <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            </button>
+                            <div class="dropdown-panel" id="sort-panel" role="listbox" aria-label="Sort field" hidden>
+                                <button class="menu-item is-selected" type="button" role="option" data-value="name" aria-selected="true"><span>Name</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                                <button class="menu-item" type="button" role="option" data-value="size" aria-selected="false"><span>Size</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                                <button class="menu-item" type="button" role="option" data-value="mtime" aria-selected="false"><span>Modified</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                            </div>
+                        </div>
+                        <button class="sort-dir-btn" id="sort-dir-btn" type="button" title="Toggle sort direction" aria-label="Sort ascending"><span class="sort-dir-arrow" aria-hidden="true">&#8593;</span><span class="sort-dir-label"> Asc</span></button>
+                    </div>
+                </div>
                 <table class="file-table" id="file-table">
                     <colgroup>
                         <col class="col-check" style="width: 38px">
@@ -144,6 +169,8 @@
                         <tr><td colspan="5" class="empty">Loading...</td></tr>
                     </tbody>
                 </table>
+                <div id="card-grid-view" class="card-grid-view" hidden></div>
+                <div id="marquee-box" class="marquee-box" hidden aria-hidden="true"></div>
             </div>
         </div>
     </main>
@@ -157,7 +184,10 @@
     <dialog id="preview-dialog" class="modal preview-modal">
         <div class="modal-header">
             <div class="modal-title-group">
-                <strong id="preview-title">Preview</strong>
+                <div class="preview-title-line">
+                    <strong id="preview-title">Preview</strong>
+                    <span id="preview-dirty-badge" class="tag-pill warn" hidden>Unsaved</span>
+                </div>
                 <span id="preview-meta" class="muted-meta"></span>
             </div>
             <div class="modal-actions">
@@ -166,7 +196,9 @@
                 <button class="button compact-btn" id="preview-wrap-btn" type="button" title="Toggle line wrap (soft wrap long lines)" hidden>Wrap: On</button>
                 <button class="button compact-btn" id="preview-copy-btn" type="button" hidden>Copy</button>
                 <button class="button compact-btn" id="preview-edit-btn" type="button" hidden>Edit</button>
-                <button class="button compact-btn primary" id="preview-save-btn" type="button" hidden>Save</button>
+                <button class="button compact-btn" id="preview-cancel-edit-btn" type="button" hidden>Cancel</button>
+                <button class="button compact-btn primary" id="preview-save-btn" type="button" title="Save (Ctrl+S)" hidden>Save</button>
+                <button class="button compact-btn" id="preview-hex-btn" type="button" title="Toggle Hex viewer" hidden>Hex</button>
                 <button class="button compact-btn" id="preview-sha-btn" type="button">SHA-256</button>
                 <a class="button compact-btn primary" id="preview-download-link" href="#">Download</a>
             </div>
@@ -179,13 +211,15 @@
             </div>
         </div>
         <div id="preview-notice" class="preview-notice" hidden></div>
-        <div id="preview-sha-bar" class="preview-sha-bar" hidden>
-            <span class="preview-sha-label">SHA-256</span>
-            <code id="preview-sha-value" class="preview-sha-value"></code>
-            <button class="button compact-btn" id="preview-sha-copy-btn" type="button">Copy</button>
-            <button class="icon-button preview-sha-close-btn" id="preview-sha-close-btn" type="button" title="Hide checksum" aria-label="Hide checksum">&times;</button>
+        <div class="preview-content-shell">
+            <div id="preview-sha-bar" class="preview-sha-bar" hidden>
+                <span class="preview-sha-label">SHA-256</span>
+                <code id="preview-sha-value" class="preview-sha-value"></code>
+                <button class="button compact-btn" id="preview-sha-copy-btn" type="button">Copy</button>
+                <button class="icon-button preview-sha-close-btn" id="preview-sha-close-btn" type="button" title="Hide checksum" aria-label="Hide checksum">&times;</button>
+            </div>
+            <div id="preview-body" class="preview-body"></div>
         </div>
-        <div id="preview-body" class="preview-body"></div>
     </dialog>
 
     <!-- Text Prompt Dialog (New Folder / Rename / Move / Copy) -->
@@ -219,6 +253,7 @@
         </div>
         <div class="modal-footer">
             <button class="button" id="confirm-cancel-btn" type="button">Cancel</button>
+            <button class="button" id="confirm-alt-btn" type="button" hidden></button>
             <button class="button primary" id="confirm-submit-btn" type="button">Confirm</button>
         </div>
     </dialog>
@@ -257,13 +292,63 @@
         <div id="picker-list-wrap" class="picker-list-wrap" role="listbox" aria-label="Folders" tabindex="-1">
             <div id="picker-list" class="picker-list"></div>
         </div>
-        <div id="picker-status" class="picker-status" hidden aria-live="polite"></div>
+        <div id="picker-status" class="picker-status is-empty" aria-live="polite">&nbsp;</div>
         <div class="modal-footer picker-footer">
             <span id="picker-dest" class="muted-meta picker-dest"></span>
             <div class="picker-footer-actions">
                 <button class="button" id="picker-cancel-btn" type="button">Cancel</button>
                 <button class="button primary" id="picker-submit-btn" type="button">Move here</button>
             </div>
+        </div>
+    </dialog>
+
+    <!-- Online File Diff Dialog -->
+    <dialog id="diff-dialog" class="modal preview-modal diff-modal">
+        <div class="modal-header">
+            <div class="modal-title-group">
+                <div class="preview-title-line diff-title-line">
+                    <strong id="diff-title">Diff</strong>
+                    <div id="diff-summary-bar" class="diff-summary-bar" hidden></div>
+                </div>
+                <span id="diff-subtitle" class="muted-meta"></span>
+            </div>
+            <div class="modal-actions">
+                <button class="button compact-btn" id="diff-swap-btn" type="button" title="Swap A and B">Swap A&#8596;B</button>
+                <button class="button compact-btn" id="diff-reload-btn" type="button" title="Reload comparison">&#8635; Reload</button>
+            </div>
+            <div class="modal-window-controls">
+                <button class="icon-button" id="diff-fullscreen-btn" type="button" title="Fullscreen (f)" aria-label="Enter fullscreen" aria-pressed="false">
+                    <svg class="ui-icon icon-expand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
+                    <svg class="ui-icon icon-collapse" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5V6H2.5M10 2.5V6h3.5M13.5 10H10v3.5M2.5 10H6v3.5"/></svg>
+                </button>
+                <button class="icon-button modal-close-btn" id="diff-close-btn" type="button" aria-label="Close diff">&times;</button>
+            </div>
+        </div>
+        <div id="diff-toolbar" class="diff-toolbar" hidden>
+            <div class="diff-tb-group">
+                <button class="button compact-btn active" id="diff-split-btn" type="button" aria-pressed="true">Split</button>
+                <button class="button compact-btn" id="diff-unified-btn" type="button" aria-pressed="false">Unified</button>
+                <button class="button compact-btn active" id="diff-context-btn" type="button" aria-pressed="true" title="Toggle collapsed unchanged lines">Context</button>
+                <button class="button compact-btn" id="diff-head-btn" type="button" hidden>Head</button>
+                <button class="button compact-btn" id="diff-tail-btn" type="button" hidden>Tail</button>
+                <button class="button compact-btn active" id="diff-wrap-btn" type="button" aria-pressed="true">Wrap: On</button>
+                <button class="button compact-btn" id="diff-ws-btn" type="button" aria-pressed="false" title="Ignore whitespace changes">Ignore spaces</button>
+            </div>
+            <div class="diff-tb-group">
+                <button class="button compact-btn" id="diff-prev-btn" type="button" title="Previous change ([)">&#8593;</button>
+                <span id="diff-hunk-pos" class="diff-hunk-pos">0/0</span>
+                <button class="button compact-btn" id="diff-next-btn" type="button" title="Next change (])">&#8595;</button>
+                <button class="button compact-btn" id="diff-copy-patch-btn" type="button">Copy patch</button>
+                <button class="button compact-btn" id="diff-dl-patch-btn" type="button">.patch</button>
+            </div>
+        </div>
+        <div id="diff-stale-banner" class="diff-stale-banner" hidden>
+            <span>File changed on disk.</span>
+            <button class="button compact-btn primary" id="diff-stale-reload-btn" type="button">Reload diff</button>
+        </div>
+        <div class="diff-body-wrap">
+            <div id="diff-body" class="diff-body"></div>
+            <div id="diff-minimap" class="diff-minimap" hidden aria-hidden="true"></div>
         </div>
     </dialog>
 
@@ -276,16 +361,22 @@
         <div class="modal-body">
             <dl class="shortcuts-list">
                 <div><dt><kbd>/</kbd></dt><dd>Focus filter / search</dd></div>
+                <div><dt><kbd>v</kbd></dt><dd>Toggle List / Card view</dd></div>
+                <div><dt><kbd>Enter</kbd></dt><dd>Open focused or selected item</dd></div>
                 <div><dt><kbd>Backspace</kbd></dt><dd>Go to parent folder</dd></div>
                 <div><dt><kbd>r</kbd></dt><dd>Refresh current folder</dd></div>
                 <div><dt><kbd>u</kbd></dt><dd>Upload files</dd></div>
                 <div><dt><kbd>n</kbd></dt><dd>Create new folder</dd></div>
-                <div><dt><kbd>f</kbd></dt><dd>Toggle preview fullscreen</dd></div>
+                <div><dt><kbd>f</kbd></dt><dd>Toggle preview / diff fullscreen</dd></div>
+                <div><dt><kbd>Ctrl+A</kbd></dt><dd>Select all visible items</dd></div>
                 <div><dt><kbd>Ctrl+L</kbd></dt><dd>Edit path / jump to folder</dd></div>
+                <div><dt><kbd>Ctrl+S</kbd></dt><dd>Save text editor changes</dd></div>
                 <div><dt><kbd>Ctrl+V</kbd></dt><dd>Paste file / image from clipboard to upload</dd></div>
-                <div><dt><kbd>Shift+Click</kbd></dt><dd>Select range of rows</dd></div>
-                <div><dt><kbd>Right-click</kbd></dt><dd>Row or bulk context menu</dd></div>
-                <div><dt><kbd>Esc</kbd></dt><dd>Close modal, exit fullscreen, menus, or clear selection</dd></div>
+                <div><dt><kbd>&#8592; / &#8594;</kbd></dt><dd>Previous / next image in gallery</dd></div>
+                <div><dt><kbd>[ / ]</kbd></dt><dd>Previous / next diff change</dd></div>
+                <div><dt><kbd>Shift+Click</kbd></dt><dd>Select range of items</dd></div>
+                <div><dt><kbd>Right-click</kbd></dt><dd>Item, bulk, or blank-canvas menu</dd></div>
+                <div><dt><kbd>Esc</kbd></dt><dd>Close modal, exit fullscreen, menus, or clear selection / focus</dd></div>
             </dl>
         </div>
     </dialog>

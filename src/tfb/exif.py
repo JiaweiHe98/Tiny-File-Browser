@@ -121,6 +121,44 @@ def _exif_read_ifd_value(
     return None
 
 
+def _exif_parse_ifd_with_next(
+    data: bytes,
+    endian: str,
+    offset: int,
+    visited: set[int],
+) -> tuple[dict[int, object], int]:
+    """Parse one TIFF IFD table safely with entry-count cap, cycle guard, and next-IFD pointer."""
+    tags: dict[int, object] = {}
+    if offset <= 0 or offset in visited or offset + 2 > len(data):
+        return tags, 0
+    visited.add(offset)
+    try:
+        entry_count = struct.unpack_from(f"{endian}H", data, offset)[0]
+    except struct.error:
+        return tags, 0
+    capped = min(entry_count, _EXIF_MAX_IFD_ENTRIES)
+    pos = offset + 2
+    for _ in range(capped):
+        if pos + 12 > len(data):
+            return tags, 0
+        try:
+            tag_id, field_type, count = struct.unpack_from(f"{endian}HHI", data, pos)
+        except struct.error:
+            return tags, 0
+        raw_val = data[pos + 8 : pos + 12]
+        val = _exif_read_ifd_value(data, endian, field_type, count, raw_val)
+        if val is not None:
+            tags[tag_id] = val
+        pos += 12
+    next_ifd = 0
+    if entry_count <= _EXIF_MAX_IFD_ENTRIES and pos + 4 <= len(data):
+        try:
+            next_ifd = struct.unpack_from(f"{endian}I", data, pos)[0]
+        except struct.error:
+            next_ifd = 0
+    return tags, next_ifd
+
+
 def _exif_parse_ifd(
     data: bytes,
     endian: str,
@@ -128,28 +166,7 @@ def _exif_parse_ifd(
     visited: set[int],
 ) -> dict[int, object]:
     """Parse one TIFF IFD table safely with entry-count cap and cycle guard."""
-    tags: dict[int, object] = {}
-    if offset <= 0 or offset in visited or offset + 2 > len(data):
-        return tags
-    visited.add(offset)
-    try:
-        entry_count = struct.unpack_from(f"{endian}H", data, offset)[0]
-    except struct.error:
-        return tags
-    capped = min(entry_count, _EXIF_MAX_IFD_ENTRIES)
-    pos = offset + 2
-    for _ in range(capped):
-        if pos + 12 > len(data):
-            break
-        try:
-            tag_id, field_type, count = struct.unpack_from(f"{endian}HHI", data, pos)
-        except struct.error:
-            break
-        raw_val = data[pos + 8 : pos + 12]
-        val = _exif_read_ifd_value(data, endian, field_type, count, raw_val)
-        if val is not None:
-            tags[tag_id] = val
-        pos += 12
+    tags, _next = _exif_parse_ifd_with_next(data, endian, offset, visited)
     return tags
 
 
@@ -660,3 +677,54 @@ def extract_image_exif(path: Path) -> dict[str, object]:
         "gps": gps_payload,
         "groups": groups,
     }
+
+
+def extract_jpeg_thumbnail(path: Path) -> bytes | None:
+    """Extract an embedded EXIF IFD1 JPEG thumbnail safely, or return None."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(2)
+            if head != b"\xff\xd8":
+                return None
+            _w, _h, tiff_bytes = _exif_parse_jpeg(f)
+    except (OSError, struct.error, ValueError):
+        return None
+
+    if not tiff_bytes or len(tiff_bytes) < 8:
+        return None
+    byte_order = tiff_bytes[:2]
+    if byte_order == b"II":
+        endian = "<"
+    elif byte_order == b"MM":
+        endian = ">"
+    else:
+        return None
+    try:
+        magic, ifd0_offset = struct.unpack_from(f"{endian}HI", tiff_bytes, 2)
+    except struct.error:
+        return None
+    if magic != 42:
+        return None
+
+    visited: set[int] = set()
+    _ifd0, ifd1_offset = _exif_parse_ifd_with_next(tiff_bytes, endian, ifd0_offset, visited)
+    if ifd1_offset <= 0:
+        return None
+    ifd1, _next = _exif_parse_ifd_with_next(tiff_bytes, endian, ifd1_offset, visited)
+    thumb_off = ifd1.get(0x0201)
+    thumb_len = ifd1.get(0x0202)
+    if not isinstance(thumb_off, int) or not isinstance(thumb_len, int):
+        return None
+    if thumb_off <= 0 or thumb_len < 4 or thumb_len > _EXIF_MAX_PAYLOAD:
+        return None
+    if thumb_off + thumb_len > len(tiff_bytes):
+        return None
+
+    thumb = tiff_bytes[thumb_off : thumb_off + thumb_len]
+    if not thumb.startswith(b"\xff\xd8"):
+        return None
+    eoi_idx = thumb.rfind(b"\xff\xd9", max(2, len(thumb) - 4))
+    if eoi_idx < 2:
+        return None
+    return thumb[: eoi_idx + 2]
+

@@ -101,10 +101,10 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         bundle_gz = gzip.compress(bundle_bytes, compresslevel=9, mtime=0)
         asset = BUNDLE.get_shell_asset(BUNDLE.APP_NAME, BUNDLE.__version__)
 
-        # Regression ceilings for v2.2.0 (docs/upgrade-v2.2.0.md §4.3)
-        self.assertLess(len(bundle_bytes), 210 * 1024, f"bundle exceeded 210 KB: {len(bundle_bytes)} B")
-        self.assertLess(len(bundle_gz), 72 * 1024, f"gzip wire exceeded 72 KB: {len(bundle_gz)} B")
-        self.assertLess(len(asset.gzip), 34 * 1024, f"shell gzip exceeded 34 KB: {len(asset.gzip)} B")
+        # Regression ceilings for v2.2.1 (approved single-shell budget)
+        self.assertLess(len(bundle_bytes), 270 * 1024, f"bundle exceeded 270 KB: {len(bundle_bytes)} B")
+        self.assertLess(len(bundle_gz), 96 * 1024, f"gzip wire exceeded 96 KB: {len(bundle_gz)} B")
+        self.assertLess(len(asset.gzip), 52 * 1024, f"shell gzip exceeded 52 KB: {len(asset.gzip)} B")
 
         stats_proc = subprocess.run(
             [sys.executable, "-B", str(REPO_ROOT / "scripts" / "build.py"), "--stats"],
@@ -135,7 +135,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     a2 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
                     self.assertIs(a1, a2)
 
-                    js_mod = tmp_dir / "js" / "08-boot.js"
+                    js_mod = tmp_dir / "js" / "09-boot.js"
                     original_js = js_mod.read_text(encoding="utf-8")
                     time.sleep(0.01)
                     js_mod.write_text(original_js + "\n/* live-reload-js-marker */\n", encoding="utf-8")

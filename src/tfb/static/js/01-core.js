@@ -4,6 +4,8 @@ const STORAGE_HIDDEN = "tfb_show_hidden_v2";
 const STORAGE_COLS = "tfb_col_widths_v2";
 const STORAGE_CONFLICT = "tfb_conflict_v2";
 const STORAGE_THEME = "tfb_theme_v2";
+const STORAGE_VIEW = "tfb_view_v2";
+const STORAGE_EXIF_PIN = "tfb_exif_pin_v2";
 
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
 
@@ -18,6 +20,7 @@ const state = {
     sortAsc: true,
     showHidden: false,
     conflictPolicy: "rename",
+    viewMode: "list",
     filterText: "",
     recursiveSearch: false,
     searchEntries: null,
@@ -25,6 +28,9 @@ const state = {
     selected: new Set(),
     selectedMeta: new Map(),
     lastCheckedIndex: -1,
+    focusedPath: null,
+    lastPointerType: "mouse",
+    bulkSingleFile: null,
     activeUploads: [],
     uploadCanceled: false,
     uploadInProgress: false,
@@ -34,7 +40,12 @@ const state = {
     previewEntry: null,
     previewRawText: "",
     previewTail: false,
+    previewTruncated: false,
+    previewEditable: false,
+    previewIsBinary: false,
     previewEditing: false,
+    previewEditBaseline: "",
+    previewMode: "text",
     previewWrap: true,
     previewFullscreen: false,
     previewShaPath: "",
@@ -42,6 +53,7 @@ const state = {
     previewExifPath: "",
     previewExifData: null,
     previewExifOpen: false,
+    previewExifPinned: false,
     pathEditing: false,
 };
 
@@ -56,128 +68,19 @@ try {
     if (savedConflict === "rename" || savedConflict === "overwrite" || savedConflict === "skip") {
         state.conflictPolicy = savedConflict;
     }
+    const savedView = localStorage.getItem(STORAGE_VIEW);
+    if (savedView === "card" || savedView === "list") {
+        state.viewMode = savedView;
+    }
+    state.previewExifPinned = localStorage.getItem(STORAGE_EXIF_PIN) === "1";
 } catch (_) {}
 
-// DOM elements
-const el = {
-    dropZone: document.getElementById("drop-zone"),
-    hostBadge: document.getElementById("host-badge"),
-    readonlyBadge: document.getElementById("readonly-badge"),
-    refreshBtn: document.getElementById("refresh-btn"),
-    themeBtn: document.getElementById("theme-btn"),
-    helpBtn: document.getElementById("help-btn"),
-    syncStatus: document.getElementById("sync-status"),
-    addressBar: document.getElementById("address-bar"),
-    backBtn: document.getElementById("back-btn"),
-    pathRegion: document.getElementById("path-region"),
-    breadcrumbs: document.getElementById("breadcrumbs"),
-    pathEditForm: document.getElementById("path-edit-form"),
-    pathEditInput: document.getElementById("path-edit-input"),
-    copyPathBtn: document.getElementById("copy-path-btn"),
-    downloadDirBtn: document.getElementById("download-dir-btn"),
-    writeControls: document.getElementById("write-controls"),
-    chooseFiles: document.getElementById("choose-files"),
-    uploadMoreBtn: document.getElementById("upload-more-btn"),
-    uploadMorePanel: document.getElementById("upload-more-panel"),
-    chooseFolder: document.getElementById("choose-folder"),
-    conflictDropdown: document.getElementById("conflict-dropdown"),
-    conflictTrigger: document.getElementById("conflict-trigger"),
-    conflictLabel: document.getElementById("conflict-label"),
-    conflictPanel: document.getElementById("conflict-panel"),
-    newFolderBtn: document.getElementById("new-folder-btn"),
-    fileInput: document.getElementById("file-input"),
-    folderInput: document.getElementById("folder-input"),
-    filterInput: document.getElementById("filter-input"),
-    recursiveToggle: document.getElementById("recursive-toggle"),
-    hiddenToggle: document.getElementById("hidden-toggle"),
-    bulkBar: document.getElementById("bulk-bar"),
-    bulkSummary: document.getElementById("bulk-summary"),
-    bulkZipBtn: document.getElementById("bulk-zip-btn"),
-    bulkMoveBtn: document.getElementById("bulk-move-btn"),
-    bulkCopyBtn: document.getElementById("bulk-copy-btn"),
-    bulkDeleteBtn: document.getElementById("bulk-delete-btn"),
-    bulkClearBtn: document.getElementById("bulk-clear-btn"),
-    floatingDock: document.getElementById("floating-dock"),
-    uploadStatus: document.getElementById("upload-status"),
-    uploadHeader: document.getElementById("upload-header"),
-    uploadLabel: document.getElementById("upload-label"),
-    uploadSpeed: document.getElementById("upload-speed"),
-    cancelUploadBtn: document.getElementById("cancel-upload-btn"),
-    uploadCollapseBtn: document.getElementById("upload-collapse-btn"),
-    closeUploadStatus: document.getElementById("close-upload-status"),
-    uploadProgress: document.getElementById("upload-progress"),
-    uploadBody: document.getElementById("upload-body"),
-    uploadResults: document.getElementById("upload-results"),
-    tableShell: document.getElementById("table-shell"),
-    tableWrap: document.getElementById("table-wrap"),
-    fileTable: document.getElementById("file-table"),
-    selectAll: document.getElementById("select-all"),
-    tbody: document.getElementById("file-tbody"),
-    footerStats: document.getElementById("footer-stats"),
-    footerDisk: document.getElementById("footer-disk"),
-    rowMenu: document.getElementById("row-menu"),
-    crumbMenu: document.getElementById("crumb-menu"),
-    nameTooltip: document.getElementById("name-tooltip"),
-    toastContainer: document.getElementById("toast-container"),
-    previewDialog: document.getElementById("preview-dialog"),
-    previewTitle: document.getElementById("preview-title"),
-    previewMeta: document.getElementById("preview-meta"),
-    previewHeadBtn: document.getElementById("preview-head-btn"),
-    previewTailBtn: document.getElementById("preview-tail-btn"),
-    previewWrapBtn: document.getElementById("preview-wrap-btn"),
-    previewCopyBtn: document.getElementById("preview-copy-btn"),
-    previewEditBtn: document.getElementById("preview-edit-btn"),
-    previewSaveBtn: document.getElementById("preview-save-btn"),
-    previewShaBtn: document.getElementById("preview-sha-btn"),
-    previewDownloadLink: document.getElementById("preview-download-link"),
-    previewFullscreenBtn: document.getElementById("preview-fullscreen-btn"),
-    previewCloseBtn: document.getElementById("preview-close-btn"),
-    previewNotice: document.getElementById("preview-notice"),
-    previewShaBar: document.getElementById("preview-sha-bar"),
-    previewShaValue: document.getElementById("preview-sha-value"),
-    previewShaCopyBtn: document.getElementById("preview-sha-copy-btn"),
-    previewShaCloseBtn: document.getElementById("preview-sha-close-btn"),
-    previewBody: document.getElementById("preview-body"),
-    promptDialog: document.getElementById("prompt-dialog"),
-    promptForm: document.getElementById("prompt-form"),
-    promptTitle: document.getElementById("prompt-title"),
-    promptLabel: document.getElementById("prompt-label"),
-    promptInput: document.getElementById("prompt-input"),
-    promptHint: document.getElementById("prompt-hint"),
-    promptCancelBtn: document.getElementById("prompt-cancel-btn"),
-    promptCancelX: document.getElementById("prompt-cancel-x"),
-    promptSubmitBtn: document.getElementById("prompt-submit-btn"),
-    confirmDialog: document.getElementById("confirm-dialog"),
-    confirmTitle: document.getElementById("confirm-title"),
-    confirmMessage: document.getElementById("confirm-message"),
-    confirmHint: document.getElementById("confirm-hint"),
-    confirmCancelBtn: document.getElementById("confirm-cancel-btn"),
-    confirmCancelX: document.getElementById("confirm-cancel-x"),
-    confirmSubmitBtn: document.getElementById("confirm-submit-btn"),
-    pickerDialog: document.getElementById("picker-dialog"),
-    pickerTitle: document.getElementById("picker-title"),
-    pickerSubtitle: document.getElementById("picker-subtitle"),
-    pickerCancelX: document.getElementById("picker-cancel-x"),
-    pickerAddressBar: document.getElementById("picker-address-bar"),
-    pickerUpBtn: document.getElementById("picker-up-btn"),
-    pickerPathRegion: document.getElementById("picker-path-region"),
-    pickerBreadcrumbs: document.getElementById("picker-breadcrumbs"),
-    pickerPathForm: document.getElementById("picker-path-form"),
-    pickerPathInput: document.getElementById("picker-path-input"),
-    pickerPathEditBtn: document.getElementById("picker-path-edit-btn"),
-    pickerMkdirBtn: document.getElementById("picker-mkdir-btn"),
-    pickerMkdirForm: document.getElementById("picker-mkdir-form"),
-    pickerMkdirInput: document.getElementById("picker-mkdir-input"),
-    pickerMkdirCancel: document.getElementById("picker-mkdir-cancel"),
-    pickerListWrap: document.getElementById("picker-list-wrap"),
-    pickerList: document.getElementById("picker-list"),
-    pickerStatus: document.getElementById("picker-status"),
-    pickerDest: document.getElementById("picker-dest"),
-    pickerCancelBtn: document.getElementById("picker-cancel-btn"),
-    pickerSubmitBtn: document.getElementById("picker-submit-btn"),
-    helpDialog: document.getElementById("help-dialog"),
-    helpCloseBtn: document.getElementById("help-close-btn"),
-};
+// DOM elements (auto-mapped from static HTML [id] attributes to camelCase)
+const el = {};
+for (const node of document.querySelectorAll("[id]")) {
+    el[node.id.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = node;
+}
+el.tbody = el.fileTbody;
 
 el.hiddenToggle.checked = state.showHidden;
 
@@ -193,6 +96,25 @@ function decodePath(pathname) {
 function encodePathSegments(path) {
     if (!path || path === "/") return "/";
     return "/" + path.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+}
+
+function mkEl(tag, cls = "", text = "") {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== "") node.textContent = text;
+    return node;
+}
+
+function entryExt(name) {
+    const s = String(name || "");
+    const dot = s.lastIndexOf(".");
+    return dot >= 0 ? s.slice(dot).toLowerCase() : "";
+}
+
+function parentDirOf(p) {
+    const clean = String(p || "/").replace(/\/+$/, "") || "/";
+    const idx = clean.lastIndexOf("/");
+    return idx <= 0 ? "/" : clean.slice(0, idx);
 }
 
 function humanSize(size) {
@@ -237,6 +159,7 @@ const MODAL_DIALOGS = [
     el.promptDialog,
     el.pickerDialog,
     el.helpDialog,
+    el.diffDialog,
     el.previewDialog,
 ];
 const openModalStack = [];
@@ -379,34 +302,68 @@ function openPrompt({ title, label, value = "", hint = "", confirmText = "Confir
     });
 }
 
-function openConfirm({ title, message, hint = "", confirmText = "Confirm", danger = false }) {
-    if (el.confirmDialog.open) return Promise.resolve(false);
+function openConfirmChoice({
+    title,
+    message,
+    hint = "",
+    confirmText = "Confirm",
+    altText = "",
+    cancelText = "Cancel",
+    danger = false,
+    altDanger = false,
+}) {
+    if (el.confirmDialog.open) return Promise.resolve("cancel");
     return new Promise((resolve) => {
-        let result = false;
+        let result = "cancel";
         el.confirmTitle.textContent = title;
         el.confirmMessage.textContent = message;
         el.confirmHint.textContent = hint;
         el.confirmHint.hidden = !hint;
+        el.confirmCancelBtn.textContent = cancelText;
         el.confirmSubmitBtn.textContent = confirmText;
         el.confirmSubmitBtn.classList.toggle("danger-primary", Boolean(danger));
         el.confirmSubmitBtn.classList.toggle("primary", !danger);
 
+        const hasAlt = Boolean(altText);
+        if (el.confirmAltBtn) {
+            el.confirmAltBtn.hidden = !hasAlt;
+            if (hasAlt) {
+                el.confirmAltBtn.textContent = altText;
+                el.confirmAltBtn.classList.toggle("danger", Boolean(altDanger));
+            } else {
+                el.confirmAltBtn.textContent = "";
+                el.confirmAltBtn.classList.remove("danger");
+            }
+        }
+
         const onSubmit = () => {
-            result = true;
+            result = "confirm";
+            el.confirmDialog.close();
+        };
+        const onAlt = () => {
+            result = "alt";
             el.confirmDialog.close();
         };
         const onCancel = () => {
-            result = false;
+            result = "cancel";
             el.confirmDialog.close();
         };
         const onClose = () => {
             el.confirmSubmitBtn.removeEventListener("click", onSubmit);
+            if (el.confirmAltBtn) el.confirmAltBtn.removeEventListener("click", onAlt);
             el.confirmCancelBtn.removeEventListener("click", onCancel);
             el.confirmCancelX.removeEventListener("click", onCancel);
             el.confirmDialog.removeEventListener("close", onClose);
+            el.confirmCancelBtn.textContent = "Cancel";
+            if (el.confirmAltBtn) {
+                el.confirmAltBtn.hidden = true;
+                el.confirmAltBtn.textContent = "";
+                el.confirmAltBtn.classList.remove("danger");
+            }
             resolve(result);
         };
         el.confirmSubmitBtn.addEventListener("click", onSubmit);
+        if (el.confirmAltBtn) el.confirmAltBtn.addEventListener("click", onAlt);
         el.confirmCancelBtn.addEventListener("click", onCancel);
         el.confirmCancelX.addEventListener("click", onCancel);
         el.confirmDialog.addEventListener("close", onClose);
@@ -414,6 +371,10 @@ function openConfirm({ title, message, hint = "", confirmText = "Confirm", dange
         if (danger) el.confirmCancelBtn.focus();
         else el.confirmSubmitBtn.focus();
     });
+}
+
+function openConfirm(opts) {
+    return openConfirmChoice(opts).then((choice) => choice === "confirm");
 }
 
 // ---- Clipboard & In-Button Copy Feedback ----
@@ -427,6 +388,7 @@ function resetButtonFeedback(btn) {
     clearTimeout(saved.timer);
     btn.innerHTML = saved.html;
     btn.disabled = saved.disabled;
+    btn.style.minWidth = saved.minWidth;
     btn.classList.remove("is-copied");
     btnFeedbackMap.delete(btn);
 }
@@ -436,7 +398,10 @@ function flashButtonCopied(btn, { label = "\u2713 Copied", iconHtml = "", durati
     const existing = btnFeedbackMap.get(btn);
     const baseHtml = existing ? existing.html : btn.innerHTML;
     const baseDisabled = existing ? existing.disabled : btn.disabled;
+    const baseMinW = existing ? existing.minWidth : btn.style.minWidth;
+    const measuredW = existing ? existing.measuredW : Math.ceil(btn.getBoundingClientRect().width);
     if (existing) clearTimeout(existing.timer);
+    if (measuredW > 0) btn.style.minWidth = measuredW + "px";
     if (iconHtml) btn.innerHTML = iconHtml;
     else btn.textContent = label;
     btn.disabled = baseDisabled;
@@ -444,10 +409,11 @@ function flashButtonCopied(btn, { label = "\u2713 Copied", iconHtml = "", durati
     const timer = setTimeout(() => {
         btn.innerHTML = baseHtml;
         btn.disabled = baseDisabled;
+        btn.style.minWidth = baseMinW;
         btn.classList.remove("is-copied");
         btnFeedbackMap.delete(btn);
     }, duration);
-    btnFeedbackMap.set(btn, { html: baseHtml, disabled: baseDisabled, timer });
+    btnFeedbackMap.set(btn, { html: baseHtml, disabled: baseDisabled, minWidth: baseMinW, measuredW, timer });
 }
 
 async function copyText(text, successMsg) {
@@ -459,16 +425,16 @@ async function copyText(text, successMsg) {
         }
     } catch (_) {}
 
-    // Tier 1 fallback: mount inside topmost open dialog so inert document.body does not block focus.
+    // Tier 1 fallback: mount inside topmost open dialog without off-screen scroll jump.
     const host = getTopOpenDialog() || document.body;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
-    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+    ta.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
     host.appendChild(ta);
     let copied = false;
     try {
-        ta.focus();
+        ta.focus({ preventScroll: true });
         ta.select();
         ta.setSelectionRange(0, ta.value.length);
         copied = document.activeElement === ta && document.execCommand("copy");
