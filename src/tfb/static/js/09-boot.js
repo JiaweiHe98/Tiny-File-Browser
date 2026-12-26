@@ -1,4 +1,4 @@
-// ---- WebSocket Live Sync, Watch Subscription, Theme & Boot ----
+// ---- WebSocket Live Sync, Drag & Drop Coordinator, Theme & Boot ----
 
 let activeWs = null;
 let reconnectTimer = null;
@@ -36,6 +36,9 @@ function connectWebSocket() {
         let msg = {};
         try { msg = JSON.parse(ev.data || "{}"); } catch (_) { return; }
         if (msg.type === "changed") {
+            if (typeof notifyDiffFsChange === "function") {
+                notifyDiffFsChange(msg.path || "/");
+            }
             if (msg.client_id && msg.client_id === CLIENT_ID) return;
             const cur = state.currentPath || "/";
             if (msg.action === "external_removed") {
@@ -75,6 +78,10 @@ function connectWebSocket() {
 
 // ---- Global Event Wiring ----
 
+document.addEventListener("pointerdown", (ev) => {
+    state.lastPointerType = ev.pointerType || "mouse";
+}, true);
+
 el.backBtn.addEventListener("click", () => {
     if (state.parentPath !== null) loadDirectory(state.parentPath, { pushHistory: true });
 });
@@ -85,6 +92,9 @@ if (el.copyPathBtn) {
         if (ok) flashButtonCopied(el.copyPathBtn, { iconHtml: CHECK_ICON_SVG, duration: 1800 });
     });
 }
+if (el.viewListBtn) el.viewListBtn.addEventListener("click", () => setViewMode("list"));
+if (el.viewCardBtn) el.viewCardBtn.addEventListener("click", () => setViewMode("card"));
+
 if (el.pathRegion) {
     el.pathRegion.addEventListener("click", (ev) => {
         if (ev.target === el.pathRegion || ev.target === el.breadcrumbs) {
@@ -222,53 +232,265 @@ for (const th of el.fileTable.querySelectorAll("th.sortable")) {
     });
 }
 
-el.selectAll.addEventListener("change", () => {
+function _applySelectAllChecked(checked) {
     const visible = getVisibleEntries();
-    if (el.selectAll.checked) {
+    if (checked) {
         for (const e of visible) selectEntry(e);
     } else {
         for (const e of visible) deselectPath(e.path);
     }
-    renderTable();
-    updateBulkBar();
-});
+    syncSelectionDom(visible);
+}
 
-el.bulkZipBtn.addEventListener("click", downloadBulkZip);
+el.selectAll.addEventListener("change", () => _applySelectAllChecked(el.selectAll.checked));
+if (el.cardSelectAll) {
+    el.cardSelectAll.addEventListener("change", () => _applySelectAllChecked(el.cardSelectAll.checked));
+}
+
+el.bulkZipBtn.addEventListener("click", () => {
+    if (state.bulkSingleFile) {
+        downloadSingleFile(state.bulkSingleFile);
+    } else {
+        downloadBulkZip();
+    }
+});
+if (el.bulkDiffBtn) {
+    el.bulkDiffBtn.addEventListener("click", () => {
+        const files = Array.from(state.selected)
+            .map((p) => resolveEntry(p))
+            .filter((e) => isRegularAccessibleFile(e));
+        if (files.length === 2 && typeof openDiff === "function") {
+            openDiff(files[0].path, files[1].path);
+        }
+    });
+}
 el.bulkMoveBtn.addEventListener("click", () => moveOrCopyEntries(Array.from(state.selected), "move"));
 el.bulkCopyBtn.addEventListener("click", () => moveOrCopyEntries(Array.from(state.selected), "copy"));
 el.bulkDeleteBtn.addEventListener("click", () => deleteEntries(Array.from(state.selected)));
 el.bulkClearBtn.addEventListener("click", () => {
     clearSelection();
-    renderTable();
-    updateBulkBar();
+    syncSelectionDom();
 });
 
-// Drag & drop upload
+// Blank-canvas click clears selection; blank-canvas right-click opens canvas menu.
+if (el.tableWrap) {
+    el.tableWrap.addEventListener("click", (ev) => {
+        if (typeof didJustFinishMarquee === "function" && didJustFinishMarquee()) return;
+        if (ev.target.closest("tr[data-path], .folder-card, .file-card, .card-header-bar, thead, button, a, input, .tfb-dropdown")) return;
+        if (state.selected.size) {
+            clearSelection();
+            syncSelectionDom();
+        }
+    });
+    el.tableWrap.addEventListener("contextmenu", (ev) => {
+        if (ev.shiftKey) return;
+        if (ev.target.closest("tr[data-path], .folder-card, .file-card, .card-header-bar, thead, button, a, input, .tfb-dropdown")) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        openCanvasContextMenu({ x: ev.clientX, y: ev.clientY });
+    });
+}
+
+// ---- Unified Internal & External Drag & Drop Coordinator ----
+
+const TFB_DRAG_MIME = "application/x-tfb-entries";
 let dragDepth = 0;
-const hasFiles = (ev) => Array.from((ev.dataTransfer && ev.dataTransfer.types) || []).includes("Files");
+let internalDragPaths = [];
+let activeDropTargetEl = null;
+let dropAltHeld = false;
+
+const _dragTypes = (ev) => Array.from((ev.dataTransfer && ev.dataTransfer.types) || []);
+const _isInternalDrag = (ev) => internalDragPaths.length > 0 || _dragTypes(ev).includes(TFB_DRAG_MIME);
+const _isExternalFileDrag = (ev) => !internalDragPaths.length && _dragTypes(ev).includes("Files");
+
+function _setDropPill(text, mode = "") {
+    if (!el.dropPill) return;
+    if (!text) {
+        el.dropPill.hidden = true;
+        el.dropPill.textContent = "";
+        el.dropPill.classList.remove("is-copy", "is-invalid");
+        return;
+    }
+    el.dropPill.textContent = text;
+    el.dropPill.classList.toggle("is-copy", mode === "copy");
+    el.dropPill.classList.toggle("is-invalid", mode === "invalid");
+    el.dropPill.hidden = false;
+}
+
+function _clearDropTarget() {
+    if (activeDropTargetEl) {
+        activeDropTargetEl.classList.remove("is-drop-target", "is-drop-copy");
+        activeDropTargetEl = null;
+    }
+}
+
+function clearDragState() {
+    dragDepth = 0;
+    internalDragPaths = [];
+    dropAltHeld = false;
+    _clearDropTarget();
+    el.dropZone.classList.remove("dragging");
+    _setDropPill("");
+}
+
+function _internalDropIssue(dest, paths, copyMode) {
+    if (!dest) return "Drop onto a folder";
+    for (const src of paths) {
+        if (dest === src || dest.startsWith(src + "/")) {
+            return "Cannot drop folder into itself";
+        }
+    }
+    if (!copyMode && paths.length && paths.every((src) => parentDirOf(src) === dest)) {
+        return "Already in this folder";
+    }
+    return "";
+}
+
+function _paintDragFeedback(targetEl, isInternal, copyMode) {
+    if (targetEl !== activeDropTargetEl) {
+        _clearDropTarget();
+        activeDropTargetEl = targetEl;
+    }
+    if (activeDropTargetEl) {
+        const dest = activeDropTargetEl.dataset.dropDir || "";
+        const label = dest === "/" ? "/" : dest.split("/").pop();
+        if (isInternal) {
+            const issue = _internalDropIssue(dest, internalDragPaths, copyMode);
+            activeDropTargetEl.classList.toggle("is-drop-target", !copyMode && !issue);
+            activeDropTargetEl.classList.toggle("is-drop-copy", copyMode && !issue);
+            if (issue) _setDropPill(issue, "invalid");
+            else {
+                const count = internalDragPaths.length;
+                const verb = copyMode ? "Copy" : "Move";
+                _setDropPill(`${verb} ${count} item${count === 1 ? "" : "s"} to ${label}`, copyMode ? "copy" : "");
+            }
+        } else {
+            activeDropTargetEl.classList.add("is-drop-target");
+            activeDropTargetEl.classList.remove("is-drop-copy");
+            _setDropPill("Upload to " + label);
+        }
+        return;
+    }
+    if (isInternal) {
+        const count = internalDragPaths.length;
+        _setDropPill(`Drag ${count} item${count === 1 ? "" : "s"} onto a folder (Alt to copy)`);
+    } else {
+        const curLabel = state.currentPath === "/" ? "/" : state.currentPath.split("/").pop();
+        _setDropPill("Upload to " + curLabel);
+    }
+}
+
+function beginInternalDrag(ev, paths) {
+    if (state.info.read_only || !paths || !paths.length) return;
+    internalDragPaths = paths.slice();
+    dropAltHeld = Boolean(ev.altKey);
+    if (ev.dataTransfer) {
+        try {
+            ev.dataTransfer.setData(TFB_DRAG_MIME, JSON.stringify(internalDragPaths));
+            ev.dataTransfer.setData("text/plain", internalDragPaths.join("\n"));
+            ev.dataTransfer.effectAllowed = "copyMove";
+        } catch (_) {}
+    }
+}
+
 document.addEventListener("dragenter", (ev) => {
-    if (state.info.read_only || !hasFiles(ev)) return;
+    if (state.info.read_only) return;
+    const isInternal = _isInternalDrag(ev);
+    const isExt = !isInternal && _isExternalFileDrag(ev);
+    if (!isInternal && !isExt) return;
     ev.preventDefault();
     dragDepth += 1;
-    el.dropZone.classList.add("dragging");
+    dropAltHeld = Boolean(ev.altKey);
+    if (isExt) el.dropZone.classList.add("dragging");
+    const targetEl = ev.target && ev.target.closest ? ev.target.closest("[data-drop-dir]") : null;
+    _paintDragFeedback(targetEl, isInternal, dropAltHeld);
 });
+
 document.addEventListener("dragover", (ev) => {
-    if (state.info.read_only || !hasFiles(ev)) return;
+    if (state.info.read_only) return;
+    const isInternal = _isInternalDrag(ev);
+    const isExt = !isInternal && _isExternalFileDrag(ev);
+    if (!isInternal && !isExt) return;
     ev.preventDefault();
+    dropAltHeld = Boolean(ev.altKey);
+    const targetEl = ev.target && ev.target.closest ? ev.target.closest("[data-drop-dir]") : null;
+    if (ev.dataTransfer) {
+        if (isInternal) {
+            const dest = targetEl ? targetEl.dataset.dropDir : "";
+            const issue = _internalDropIssue(dest, internalDragPaths, dropAltHeld);
+            ev.dataTransfer.dropEffect = !dest || issue ? "none" : (dropAltHeld ? "copy" : "move");
+        } else {
+            ev.dataTransfer.dropEffect = "copy";
+        }
+    }
+    if (isExt) el.dropZone.classList.add("dragging");
+    _paintDragFeedback(targetEl, isInternal, dropAltHeld);
 });
+
 document.addEventListener("dragleave", (ev) => {
-    if (state.info.read_only || !hasFiles(ev)) return;
+    if (state.info.read_only) return;
+    if (!_isInternalDrag(ev) && !_isExternalFileDrag(ev)) return;
     ev.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) el.dropZone.classList.remove("dragging");
+    if (dragDepth === 0 || !ev.relatedTarget) {
+        if (!internalDragPaths.length) clearDragState();
+        else _clearDropTarget();
+    }
 });
+
 document.addEventListener("drop", async (ev) => {
-    if (state.info.read_only || !hasFiles(ev)) return;
+    if (state.info.read_only) return;
+    const isInternal = _isInternalDrag(ev);
+    const isExt = !isInternal && _isExternalFileDrag(ev);
+    if (!isInternal && !isExt) return;
     ev.preventDefault();
-    dragDepth = 0;
-    el.dropZone.classList.remove("dragging");
+
+    const targetEl = ev.target && ev.target.closest ? ev.target.closest("[data-drop-dir]") : null;
+    const dest = targetEl ? targetEl.dataset.dropDir : "";
+    const copyMode = Boolean(ev.altKey || dropAltHeld);
+    let paths = internalDragPaths.slice();
+    if (isInternal && !paths.length && ev.dataTransfer) {
+        try { paths = JSON.parse(ev.dataTransfer.getData(TFB_DRAG_MIME) || "[]"); } catch (_) { paths = []; }
+    }
+    clearDragState();
+
+    if (isInternal) {
+        if (!dest || !paths.length) return;
+        const issue = _internalDropIssue(dest, paths, copyMode);
+        if (issue) {
+            toast(issue, "error");
+            return;
+        }
+        try {
+            const op = copyMode ? "copy" : "move";
+            const res = await apiPost("/_tfb/api/" + op, { sources: paths, destination: dest });
+            clearSelection();
+            const past = copyMode ? "Copied" : "Moved";
+            toast(`${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`, "ok");
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        } catch (err) {
+            toast(err.message || "Operation failed", "error");
+        }
+        return;
+    }
+
     const { files, emptyDirs } = await collectDroppedItems(ev);
-    uploadQueue(files, emptyDirs);
+    uploadQueue(files, emptyDirs, dest || state.currentPath);
+});
+
+document.addEventListener("dragend", clearDragState);
+window.addEventListener("blur", clearDragState);
+document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Alt" && internalDragPaths.length) {
+        dropAltHeld = true;
+        _paintDragFeedback(activeDropTargetEl, true, true);
+    }
+});
+document.addEventListener("keyup", (ev) => {
+    if (ev.key === "Alt" && internalDragPaths.length) {
+        dropAltHeld = false;
+        _paintDragFeedback(activeDropTargetEl, true, false);
+    }
 });
 
 // Clipboard paste upload (Ctrl+V)
@@ -330,6 +552,12 @@ window.addEventListener("resize", () => {
 window.addEventListener("popstate", () => {
     loadDirectory(decodePath(window.location.pathname), { pushHistory: false });
 });
+window.addEventListener("beforeunload", (ev) => {
+    if (typeof isPreviewDirty === "function" && isPreviewDirty()) {
+        ev.preventDefault();
+        ev.returnValue = "";
+    }
+});
 
 document.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
@@ -343,8 +571,7 @@ document.addEventListener("keydown", (ev) => {
         const closedMenu = closeAllDropdowns();
         if (!closedMenu && !hasOpenModal() && state.selected.size) {
             clearSelection();
-            renderTable();
-            updateBulkBar();
+            syncSelectionDom();
         }
         return;
     }
@@ -352,13 +579,31 @@ document.addEventListener("keydown", (ev) => {
     const inInput = tag === "INPUT" || tag === "TEXTAREA";
     if (inInput || hasOpenModal()) return;
 
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") {
+        ev.preventDefault();
+        const visible = getVisibleEntries();
+        for (const e of visible) selectEntry(e);
+        syncSelectionDom(visible);
+        return;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
     if (ev.key === "/") {
         ev.preventDefault();
         el.filterInput.focus();
+    } else if (ev.key.toLowerCase() === "v") {
+        ev.preventDefault();
+        setViewMode(state.viewMode === "card" ? "list" : "card");
+    } else if (ev.key === "Enter" && tag !== "BUTTON" && tag !== "A" && state.selected.size === 1) {
+        const sole = resolveEntry(Array.from(state.selected)[0]);
+        if (sole) {
+            ev.preventDefault();
+            openEntry(sole);
+        }
     } else if (ev.key === "Backspace" && state.parentPath !== null) {
         ev.preventDefault();
         loadDirectory(state.parentPath, { pushHistory: true });
-    } else if (ev.key === "r" && !ev.ctrlKey && !ev.metaKey) {
+    } else if (ev.key === "r") {
         ev.preventDefault();
         loadDirectory(state.currentPath, { preserveScroll: true });
     } else if (ev.key === "u" && !state.info.read_only) {
@@ -414,6 +659,8 @@ function initTheme() {
 initTheme();
 initDropdowns();
 initResizableColumns();
+initCardMarquee();
+_syncViewChrome();
 loadDirectory(state.currentPath, { pushHistory: false, includeInfo: true }).then((data) => {
     if (!data || !data.info) {
         loadInfo();

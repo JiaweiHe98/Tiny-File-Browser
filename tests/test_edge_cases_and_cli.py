@@ -59,6 +59,21 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         self.assertIn('id="preview-fullscreen-btn"', bundle_html)
         self.assertIn("preview-exif-drawer", bundle_html)
         self.assertIn('id="floating-dock"', bundle_html)
+        for required_id in (
+            'id="diff-dialog"',
+            'id="diff-summary-bar"',
+            'id="diff-stale-banner"',
+            'id="diff-minimap"',
+            'id="card-grid-view"',
+            'id="marquee-box"',
+            'id="view-toggle"',
+            'id="preview-hex-btn"',
+            'id="preview-cancel-edit-btn"',
+            'id="preview-dirty-badge"',
+            'id="confirm-alt-btn"',
+            'id="drop-pill"',
+        ):
+            self.assertIn(required_id, bundle_html)
 
         self.assertNotIn("selection.zip", js_raw)
         js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", js_raw)

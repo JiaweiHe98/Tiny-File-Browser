@@ -68,7 +68,16 @@ function _appendMenuSep() {
     el.rowMenu.appendChild(sep);
 }
 
-function openRowMenu(entry, anchorOrPoint, tr = null) {
+function _getSelectedRegularFiles() {
+    const files = [];
+    for (const p of state.selected) {
+        const item = resolveEntry(p);
+        if (item && !item.is_dir && !item.broken && !item.escaped) files.push(item);
+    }
+    return files;
+}
+
+function openRowMenu(entry, anchorOrPoint, itemEl = null) {
     if (anchorOrPoint instanceof Element && activeRowMenuAnchor === anchorOrPoint && !el.rowMenu.hidden) {
         closeRowMenu();
         return;
@@ -78,7 +87,7 @@ function openRowMenu(entry, anchorOrPoint, tr = null) {
     if (activeRowMenuAnchor) activeRowMenuAnchor.setAttribute("aria-expanded", "false");
     if (activeRowMenuTr) activeRowMenuTr.classList.remove("menu-open");
     activeRowMenuAnchor = anchorOrPoint instanceof Element ? anchorOrPoint : null;
-    activeRowMenuTr = tr || (anchorOrPoint instanceof Element ? anchorOrPoint.closest("tr") : null);
+    activeRowMenuTr = itemEl || (anchorOrPoint instanceof Element ? anchorOrPoint.closest("tr, .folder-card, .file-card") : null);
     el.rowMenu.innerHTML = "";
 
     if (!entry.broken && !entry.escaped) {
@@ -87,6 +96,11 @@ function openRowMenu(entry, anchorOrPoint, tr = null) {
             _appendMenuLink("Download", "/_tfb/download" + entry.href);
             _appendMenuButton("Copy curl command", () => copyCurlCommand(entry));
             _appendMenuButton("SHA-256 checksum", () => showChecksum(entry));
+            _appendMenuButton("Compare with...", async () => {
+                if (typeof pickFileForDiff !== "function" || typeof openDiff !== "function") return;
+                const target = await pickFileForDiff(entry);
+                if (target) openDiff(entry.path, target);
+            });
         } else {
             _appendMenuLink("Download ZIP", "/_tfb/archive" + entry.href + "?format=zip");
             _appendMenuLink("Download TAR.GZ", "/_tfb/archive" + entry.href + "?format=tar&compress=1");
@@ -108,13 +122,13 @@ function openRowMenu(entry, anchorOrPoint, tr = null) {
     positionMenuAt(el.rowMenu, anchorOrPoint);
 }
 
-function openBulkContextMenu(point, tr = null) {
+function openBulkContextMenu(point, itemEl = null) {
     hideNameTooltip();
     closeAllDropdowns(el.rowMenu);
     if (activeRowMenuAnchor) activeRowMenuAnchor.setAttribute("aria-expanded", "false");
     if (activeRowMenuTr) activeRowMenuTr.classList.remove("menu-open");
     activeRowMenuAnchor = null;
-    activeRowMenuTr = tr;
+    activeRowMenuTr = itemEl;
     el.rowMenu.innerHTML = "";
 
     const header = document.createElement("div");
@@ -122,6 +136,11 @@ function openBulkContextMenu(point, tr = null) {
     header.textContent = `${state.selected.size} selected`;
     el.rowMenu.appendChild(header);
     _appendMenuButton("Download ZIP", () => downloadBulkZip());
+
+    const regFiles = _getSelectedRegularFiles();
+    if (state.selected.size === 2 && regFiles.length === 2 && typeof openDiff === "function") {
+        _appendMenuButton("Compare files (Diff)", () => openDiff(regFiles[0].path, regFiles[1].path));
+    }
 
     if (!state.info.read_only) {
         _appendMenuSep();
@@ -139,6 +158,45 @@ function openBulkContextMenu(point, tr = null) {
     });
 
     if (activeRowMenuTr) activeRowMenuTr.classList.add("menu-open");
+    el.rowMenu.hidden = false;
+    positionMenuAt(el.rowMenu, point);
+}
+
+function openCanvasContextMenu(point) {
+    hideNameTooltip();
+    closeAllDropdowns(el.rowMenu);
+    if (activeRowMenuAnchor) activeRowMenuAnchor.setAttribute("aria-expanded", "false");
+    if (activeRowMenuTr) activeRowMenuTr.classList.remove("menu-open");
+    activeRowMenuAnchor = null;
+    activeRowMenuTr = null;
+    el.rowMenu.innerHTML = "";
+
+    if (!state.info.read_only) {
+        _appendMenuButton("New folder", () => createFolder());
+        _appendMenuButton("Upload files", () => el.fileInput.click());
+        _appendMenuButton("Upload folder", () => el.folderInput.click());
+        _appendMenuSep();
+    }
+
+    _appendMenuButton("Refresh", () => loadDirectory(state.currentPath, { preserveScroll: true }));
+    _appendMenuButton("Select all", () => {
+        const visible = getVisibleEntries();
+        for (const e of visible) selectEntry(e);
+        if (typeof syncSelectionDom === "function") syncSelectionDom(visible);
+        else {
+            renderTable();
+            updateBulkBar();
+        }
+    });
+    _appendMenuButton(
+        state.viewMode === "card" ? "Switch to List view" : "Switch to Card view",
+        () => {
+            if (typeof setViewMode === "function") {
+                setViewMode(state.viewMode === "card" ? "list" : "card");
+            }
+        }
+    );
+
     el.rowMenu.hidden = false;
     positionMenuAt(el.rowMenu, point);
 }
@@ -167,6 +225,10 @@ function closeAllDropdowns(exceptPanel = null) {
     }
     if (exceptPanel !== el.conflictPanel && el.conflictPanel && !el.conflictPanel.hidden) {
         setDropdownOpen(el.conflictTrigger, el.conflictPanel, false);
+        closed = true;
+    }
+    if (exceptPanel !== el.sortPanel && el.sortPanel && !el.sortPanel.hidden) {
+        setDropdownOpen(el.sortTrigger, el.sortPanel, false);
         closed = true;
     }
     return closed;
@@ -245,5 +307,41 @@ function initDropdowns() {
             el.conflictTrigger.focus();
         });
         bindDropdownKeyboard(el.conflictTrigger, el.conflictPanel);
+    }
+
+    if (el.sortTrigger && el.sortPanel) {
+        el.sortTrigger.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = el.sortPanel.hidden;
+            closeAllDropdowns(willOpen ? el.sortPanel : null);
+            setDropdownOpen(el.sortTrigger, el.sortPanel, willOpen);
+        });
+        el.sortPanel.addEventListener("click", (ev) => {
+            const option = ev.target.closest("[role='option']");
+            if (!option) return;
+            const key = option.dataset.value;
+            if (key === "name" || key === "size" || key === "mtime") {
+                if (state.sortKey !== key) {
+                    state.sortKey = key;
+                    state.sortAsc = true;
+                    state.lastCheckedIndex = -1;
+                    try { localStorage.setItem(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc })); } catch (_) {}
+                    renderTable();
+                }
+            }
+            closeAllDropdowns();
+            el.sortTrigger.focus();
+        });
+        bindDropdownKeyboard(el.sortTrigger, el.sortPanel);
+    }
+
+    if (el.sortDirBtn) {
+        el.sortDirBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            state.sortAsc = !state.sortAsc;
+            state.lastCheckedIndex = -1;
+            try { localStorage.setItem(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc })); } catch (_) {}
+            renderTable();
+        });
     }
 }

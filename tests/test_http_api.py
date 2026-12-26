@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import struct
 import tempfile
 
 from .helpers import BUNDLE, ServerCase
@@ -517,4 +518,300 @@ class HttpApiFeatureTests(ServerCase):
         self.assertEqual(BUNDLE._exif_format_shutter(2.5), "2.5 s")
         self.assertEqual(BUNDLE._exif_format_shutter(0.0), "")
         self.assertEqual(BUNDLE._exif_format_ev(0.0), "0 EV")
+
+
+def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:
+    """Build a minimal JPEG containing an APP1 EXIF IFD0 -> IFD1 embedded thumbnail."""
+    # TIFF header (8 B) + IFD0 (2 + 12 + 4 = 18 B) + IFD1 (2 + 24 + 4 = 30 B) = 56 B before thumb
+    ifd1_off = 26
+    thumb_off = 99999 if bad_offset else 56
+    next_ifd1 = 8 if cyclic else 0
+    ifd0 = struct.pack("<H", 1) + struct.pack("<HHII", 0x0112, 3, 1, 1) + struct.pack("<I", 8 if cyclic else ifd1_off)
+    ifd1 = (
+        struct.pack("<H", 2)
+        + struct.pack("<HHII", 0x0201, 4, 1, thumb_off)
+        + struct.pack("<HHII", 0x0202, 4, 1, len(thumb_jpeg))
+        + struct.pack("<I", next_ifd1)
+    )
+    tiff = b"II" + struct.pack("<HI", 42, 8) + ifd0 + ifd1 + thumb_jpeg
+    app1 = b"Exif\x00\x00" + tiff
+    return b"\xff\xd8\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + b"\xff\xd9"
+
+
+class V221ThumbSnippetAndDiffTests(ServerCase):
+    def test_api_thumb_ifd1_etag_304_fallbacks_and_errors(self) -> None:
+        tiny_thumb = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        (self.root / "with_thumb.jpg").write_bytes(_build_jpeg_with_ifd1_thumb(tiny_thumb))
+        (self.root / "no_thumb.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+        (self.root / "sample.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x0c\x08\x02\x00\x00\x00\x00\x00\x00\x00"
+        )
+        (self.root / "cyclic_ifd.jpg").write_bytes(_build_jpeg_with_ifd1_thumb(tiny_thumb, cyclic=True))
+        (self.root / "bad_off.jpg").write_bytes(_build_jpeg_with_ifd1_thumb(tiny_thumb, bad_offset=True))
+        (self.root / "bad_magic.jpg").write_bytes(_build_jpeg_with_ifd1_thumb(b"NOTAJPEG1234567890"))
+        (self.root / "sub").mkdir()
+
+        s_ok, h_ok, b_ok = self.request("GET", "/_tfb/api/thumb?path=/with_thumb.jpg")
+        self.assertEqual(s_ok, 200)
+        self.assertEqual(h_ok.get("content-type"), "image/jpeg")
+        self.assertEqual(h_ok.get("x-content-type-options"), "nosniff")
+        self.assertEqual(h_ok.get("content-security-policy"), "default-src 'none'")
+        self.assertEqual(b_ok, tiny_thumb)
+        etag = h_ok["etag"]
+
+        s_304, _h304, b_304 = self.request("GET", "/_tfb/api/thumb?path=/with_thumb.jpg", headers={"If-None-Match": etag})
+        self.assertEqual((s_304, b_304), (304, b""))
+
+        s_head, h_head, b_head = self.request("HEAD", "/_tfb/api/thumb?path=/with_thumb.jpg")
+        self.assertEqual(s_head, 200)
+        self.assertEqual(int(h_head["content-length"]), len(tiny_thumb))
+        self.assertEqual(b_head, b"")
+
+        for no_thumb_name in ("no_thumb.jpg", "sample.png", "cyclic_ifd.jpg", "bad_off.jpg", "bad_magic.jpg"):
+            s_204, _h, b_204 = self.request("GET", f"/_tfb/api/thumb?path=/{no_thumb_name}")
+            self.assertEqual((s_204, b_204), (204, b""), no_thumb_name)
+
+        self.assertEqual(self.request("GET", "/_tfb/api/thumb?path=/missing.jpg")[0], 404)
+        self.assertEqual(self.request("GET", "/_tfb/api/thumb?path=/sub")[0], 400)
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            ext = Path(outside_tmp).resolve() / "ext.jpg"
+            ext.write_bytes(_build_jpeg_with_ifd1_thumb(tiny_thumb))
+            (self.root / "esc.jpg").symlink_to(ext)
+            self.assertEqual(self.request("GET", "/_tfb/api/thumb?path=/esc.jpg")[0], 403)
+
+    def test_api_text_snippet_mode(self) -> None:
+        long_text = "\n".join(f"line {i:02d}: " + ("x" * 60) for i in range(30))
+        (self.root / "notes.txt").write_text(long_text, encoding="utf-8")
+        (self.root / "blob.txt").write_bytes(b"abc\x00def")
+
+        s, _h, data = self.json_request("GET", "/_tfb/api/text?path=/notes.txt&snippet=1")
+        self.assertEqual(s, 200)
+        self.assertTrue(data["snippet"])
+        self.assertTrue(data["truncated"])
+        self.assertFalse(data["editable"])
+        self.assertFalse(data["binary"])
+        self.assertLessEqual(len(data["content"].encode("utf-8")), 1024)
+        self.assertLessEqual(len(data["content"].splitlines()), 10)
+
+        sb, _hb, db = self.json_request("GET", "/_tfb/api/text?path=/blob.txt&snippet=1")
+        self.assertEqual(sb, 200)
+        self.assertTrue(db["binary"])
+        self.assertEqual(db["content"], "")
+
+    def test_api_diff_text_eol_bom_marks_gaps_truncated_binary_image_and_errors(self) -> None:
+        # 1. Identical text
+        (self.root / "same1.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+        (self.root / "same2.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+        s, _h, d = self.json_request("GET", "/_tfb/api/diff?a=/same1.txt&b=/same2.txt")
+        self.assertEqual(s, 200)
+        self.assertEqual(d["mode"], "text")
+        self.assertTrue(d["identical"])
+        self.assertEqual(d["hunks"], [])
+
+        # 2. Modified text + intra-line marks + noise suppression (<0.25 & >500 chars)
+        (self.root / "a.txt").write_text(
+            "header\nhello world value\n" + ("a" * 520) + "\ncompletely different line one\nfooter\n",
+            encoding="utf-8",
+        )
+        (self.root / "b.txt").write_text(
+            "header\nhello tiny value\n" + ("b" * 520) + "\n9876543210 xyzzy quux!\nfooter\n",
+            encoding="utf-8",
+        )
+        s2, _h2, d2 = self.json_request("GET", "/_tfb/api/diff?a=/a.txt&b=/b.txt")
+        self.assertEqual(s2, 200)
+        self.assertFalse(d2["identical"])
+        self.assertGreater(d2["stats"]["added"], 0)
+        self.assertGreater(d2["stats"]["removed"], 0)
+        rows = d2["hunks"][0]["rows"]
+        rep_word = next(r for r in rows if r["type"] == "rep" and "world" in r["text_a"])
+        self.assertTrue(rep_word["marks_a"])
+        self.assertTrue(rep_word["marks_b"])
+        rep_long = next(r for r in rows if r["type"] == "rep" and len(r["text_a"]) > 500)
+        self.assertEqual((rep_long["marks_a"], rep_long["marks_b"]), ([], []))
+        rep_low = next(r for r in rows if r["type"] == "rep" and "completely" in r["text_a"])
+        self.assertEqual((rep_low["marks_a"], rep_low["marks_b"]), ([], []))
+
+        # 3. CRLF vs LF, BOM, trailing NL
+        (self.root / "crlf.txt").write_bytes(b"\xef\xbb\xbfone\r\ntwo\r\n")
+        (self.root / "lf.txt").write_bytes(b"one\ntwo")
+        s3, _h3, d3 = self.json_request("GET", "/_tfb/api/diff?a=/crlf.txt&b=/lf.txt")
+        self.assertEqual(s3, 200)
+        self.assertTrue(d3["line_endings_differ"])
+        self.assertTrue(d3["bom_differs"])
+        self.assertTrue(d3["trailing_nl_differs"])
+        self.assertTrue(d3["text_identical"])
+        self.assertFalse(d3["identical"])
+        # Ensure BOM stripped from displayed text
+        self.assertEqual(d3["hunks"], [])
+
+        # 4. ignore_ws=1, context=-1, gap expansion slice_a/slice_b
+        base_lines = [f"line {i:03d}" for i in range(40)]
+        mod_lines = list(base_lines)
+        mod_lines[0] = "line   000"
+        mod_lines[35] = "line 035 CHANGED"
+        (self.root / "gap_a.txt").write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+        (self.root / "gap_b.txt").write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
+
+        sw, _hw, dw = self.json_request("GET", "/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&ignore_ws=1")
+        self.assertEqual(sw, 200)
+        self.assertEqual(dw["stats"]["changed_hunks"], 1)
+        self.assertIsNotNone(dw["hunks"][0]["gap_before"])
+        gap = dw["hunks"][0]["gap_before"]
+        sg, _hg, dg = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&slice_a={gap['a_start']}:{gap['a_end']}&slice_b={gap['b_start']}:{gap['b_end']}",
+        )
+        self.assertEqual(sg, 200)
+        self.assertEqual(len(dg["rows"]), gap["count"])
+
+        # Bad/oversized slices rejected with 400
+        self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&slice_a=0:250&slice_b=0:250")[0], 400)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&slice_a=bad&slice_b=0:1")[0], 400)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&slice_a=5:2&slice_b=5:2")[0], 400)
+
+        sf, _hf, df = self.json_request("GET", "/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&context=-1")
+        self.assertEqual(sf, 200)
+        self.assertEqual(len(df["hunks"]), 1)
+        self.assertIsNone(df["hunks"][0]["gap_before"])
+        self.assertEqual(len(df["hunks"][0]["rows"]), 40)
+
+        # 5. Truncated >1 MB Head/Tail + full SHA-256 verdict
+        chunk = ("0123456789abcdef\n" * 65000)  # ~1.1 MB
+        big_a = chunk + "TAIL_ALPHA\n"
+        big_b = chunk + "TAIL_BETA\n"
+        (self.root / "big_a.log").write_text(big_a, encoding="utf-8")
+        (self.root / "big_b.log").write_text(big_b, encoding="utf-8")
+        sh, _hh, dh = self.json_request("GET", "/_tfb/api/diff?a=/big_a.log&b=/big_b.log&tail=0")
+        self.assertEqual(sh, 200)
+        self.assertTrue(dh["truncated"])
+        self.assertTrue(dh["text_identical"])
+        self.assertFalse(dh["full_identical"])
+        self.assertFalse(dh["identical"])
+        st, _ht, dt = self.json_request("GET", "/_tfb/api/diff?a=/big_a.log&b=/big_b.log&tail=1")
+        self.assertEqual(st, 200)
+        self.assertTrue(dt["truncated"])
+        self.assertFalse(dt["text_identical"])
+        self.assertFalse(dt["full_identical"])
+        self.assertGreater(dt["stats"]["added"], 0)
+
+        # 6. Binary mode & SHA-256
+        bin1 = b"\x00\x01\x02\x03"
+        bin2 = b"\x00\x01\x02\x04"
+        (self.root / "bin1.bin").write_bytes(bin1)
+        (self.root / "bin2.bin").write_bytes(bin2)
+        sb1, _hb1, db1 = self.json_request("GET", "/_tfb/api/diff?a=/bin1.bin&b=/bin2.bin")
+        self.assertEqual(sb1, 200)
+        self.assertEqual(db1["mode"], "binary")
+        self.assertFalse(db1["identical"])
+        self.assertEqual(db1["a"]["sha256"], hashlib.sha256(bin1).hexdigest())
+        self.assertEqual(db1["b"]["sha256"], hashlib.sha256(bin2).hexdigest())
+
+        # 7. Image mode with dimensions
+        png_a = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x20\x00\x00\x00\x10\x08\x02\x00\x00\x00\x00\x00\x00\x00"
+        png_b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x40\x00\x00\x00\x30\x08\x02\x00\x00\x00\x00\x00\x00\x00"
+        (self.root / "img_a.png").write_bytes(png_a)
+        (self.root / "img_b.png").write_bytes(png_b)
+        si, _hi, di = self.json_request("GET", "/_tfb/api/diff?a=/img_a.png&b=/img_b.png")
+        self.assertEqual(si, 200)
+        self.assertEqual(di["mode"], "image")
+        self.assertEqual((di["a"]["width"], di["a"]["height"]), (32, 16))
+        self.assertEqual((di["b"]["width"], di["b"]["height"]), (64, 48))
+        self.assertFalse(di["identical"])
+        self.assertEqual(di["size_delta"], 0)
+
+        # 8. Error & security paths
+        (self.root / "dir_x").mkdir()
+        self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/a.txt")[0], 400)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/a.txt&b=/dir_x")[0], 400)
+        self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/missing.txt&b=/a.txt")[0], 404)
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            ext = Path(outside_tmp).resolve() / "secret.txt"
+            ext.write_text("secret", encoding="utf-8")
+            (self.root / "esc.txt").symlink_to(ext)
+            self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/esc.txt&b=/a.txt")[0], 403)
+            self.assertEqual(self.json_request("GET", "/_tfb/api/diff?a=/a.txt&b=/esc.txt")[0], 403)
+
+    def test_diff_and_thumb_edge_branches(self) -> None:
+        # Mixed/None EOL, pure ins/del, asymmetric replace, multi-hunk context=0, gap EOF clamp
+        (self.root / "mixed.txt").write_bytes(b"a\r\nb\nc\nd\n")
+        (self.root / "single.txt").write_bytes(b"singleline")
+        s_eol, _h, d_eol = self.json_request("GET", "/_tfb/api/diff?a=/mixed.txt&b=/single.txt")
+        self.assertEqual(s_eol, 200)
+        self.assertEqual(d_eol["a"]["eol"], "Mixed")
+        self.assertEqual(d_eol["b"]["eol"], "None")
+        self.assertFalse(d_eol["line_endings_differ"])
+
+        # Multi-hunk with pure del, pure ins, and context=0 split
+        lines_a = [f"k{i:02d}" for i in range(30)]
+        lines_b = list(lines_a)
+        del lines_b[2]
+        lines_b.insert(15, "INS_A")
+        lines_b.insert(16, "INS_B")
+        lines_b[27] = "REP_1"
+        lines_b.insert(28, "REP_EXTRA")
+        (self.root / "mh_a.txt").write_text("\n".join(lines_a) + "\n", encoding="utf-8")
+        (self.root / "mh_b.txt").write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+        s_mh, _h, d_mh = self.json_request("GET", "/_tfb/api/diff?a=/mh_a.txt&b=/mh_b.txt&context=0")
+        self.assertEqual(s_mh, 200)
+        self.assertGreaterEqual(len(d_mh["hunks"]), 3)
+        row_types = {r["type"] for h in d_mh["hunks"] for r in h["rows"]}
+        self.assertTrue({"del", "ins", "rep"}.issubset(row_types))
+        self.assertIsNotNone(d_mh["gap_after"])
+
+        # Slice clamped beyond EOF
+        s_eof, _h, d_eof = self.json_request("GET", "/_tfb/api/diff?a=/mh_a.txt&b=/mh_b.txt&slice_a=28:40&slice_b=28:40")
+        self.assertEqual(s_eof, 200)
+        self.assertLessEqual(len(d_eof["rows"]), 12)
+        self.assertGreater(len(d_eof["rows"]), 0)
+
+        # extract_jpeg_thumbnail big-endian MM TIFF, missing EOI, bad TIFF byte order/magic, oversized length
+        tiny_thumb = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+        def _mk_exif(endian: str, magic: int, thumb: bytes, tlen: int | None = None) -> bytes:
+            bo = b"MM" if endian == ">" else b"II"
+            ifd0 = struct.pack(f"{endian}H", 1) + struct.pack(f"{endian}HHII", 0x0112, 3, 1, 1) + struct.pack(f"{endian}I", 26)
+            ifd1 = (
+                struct.pack(f"{endian}H", 2)
+                + struct.pack(f"{endian}HHII", 0x0201, 4, 1, 56)
+                + struct.pack(f"{endian}HHII", 0x0202, 4, 1, len(thumb) if tlen is None else tlen)
+                + struct.pack(f"{endian}I", 0)
+            )
+            tiff = bo + struct.pack(f"{endian}HI", magic, 8) + ifd0 + ifd1 + thumb
+            app1 = b"Exif\x00\x00" + tiff
+            return b"\xff\xd8\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + b"\xff\xd9"
+
+        mm_jpg = self.root / "mm.jpg"
+        mm_jpg.write_bytes(_mk_exif(">", 42, tiny_thumb))
+        self.assertEqual(BUNDLE.extract_jpeg_thumbnail(mm_jpg), tiny_thumb)
+
+        for name, data in (
+            ("no_eoi.jpg", _mk_exif("<", 42, b"\xff\xd8\xff\xe0\x00\x10JFIF")),
+            ("bad_tiff_magic.jpg", _mk_exif("<", 99, tiny_thumb)),
+            ("oversized_len.jpg", _mk_exif("<", 42, tiny_thumb, tlen=BUNDLE._EXIF_MAX_PAYLOAD + 10)),
+            ("bad_order.jpg", b"\xff\xd8\xff\xe1\x00\x12Exif\x00\x00ZZ\x00*\x00\x00\x00\x08\xff\xd9"),
+            ("not_jpeg.bin", b"NOTJPEG"),
+        ):
+            p = self.root / name
+            p.write_bytes(data)
+            self.assertIsNone(BUNDLE.extract_jpeg_thumbnail(p), name)
+
+
+class V221AuthAndReadOnlyApiTests(ServerCase):
+    token = "secret-v221-tok"
+    read_only = True
+
+    def test_thumb_snippet_and_diff_require_auth_and_work_readonly(self) -> None:
+        tiny_thumb = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        (self.root / "t.jpg").write_bytes(_build_jpeg_with_ifd1_thumb(tiny_thumb))
+        (self.root / "x.txt").write_text("alpha\n", encoding="utf-8")
+        (self.root / "y.txt").write_text("beta\n", encoding="utf-8")
+
+        for ep in (
+            "/_tfb/api/thumb?path=/t.jpg",
+            "/_tfb/api/text?path=/x.txt&snippet=1",
+            "/_tfb/api/diff?a=/x.txt&b=/y.txt",
+        ):
+            self.assertEqual(self.request("GET", ep)[0], 401, ep)
+            self.assertEqual(self.request("GET", ep, headers={"X-TFB-Token": self.token})[0], 200, ep)
+
 

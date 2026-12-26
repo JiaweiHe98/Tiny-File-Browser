@@ -5,6 +5,38 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-26
+
+### Added
+- **Google Drive-style Drag & Drop (`src/tfb/static/js/09-boot.js`, `07-uploads.js`, `css/02-layout-table.css`):**
+  - Replaced the opaque upload curtain with a non-occluding dashed `#drop-zone` frame and floating `#drop-pill` status badge (`pointer-events: none`) showing exact target folder and Move/Copy action.
+  - Added targeted external file drops onto subfolder rows, folder cards, ancestor breadcrumbs, and `#back-btn` (blank-canvas fallback uploads to `state.currentPath`), plus internal single/batch drag-to-move and live `Alt`/`Option`-drag-to-copy with self-nesting/same-dir validation, `blur`/`dragend` cleanup, and full `--read-only` disabling.
+- **List & Card Modes, unified interaction model & Marquee (`src/tfb/static/js/03-table.js`, `04-menus.js`, `09-boot.js`, `src/tfb/exif.py`, `src/tfb/http_handler.py`):**
+  - Added `#view-toggle` (`List` / `Card`, `v` shortcut, `localStorage: tfb_view_v2`) in `.header-row` right of `#address-bar` and left of `ZIP`, with Google Drive-style `Folders` and `Files` sections, `360px` 2-column mobile grid, and zero-shift `.card-header-bar` + `#bulk-bar` overlay.
+  - Unified desktop interaction across List and Card views: single-click select, `Ctrl/Cmd+Click`, `Shift+Click` across `Folders` + `Files`, blank-click clear, `dblclick` open with zero auto-download, `Enter`, `Ctrl/Cmd+A`, touch single-tap fallback with visible checkboxes, mouse-only blank-space Marquee selection (`#marquee-box`), and blank-canvas right-click context menu (Card & List).
+  - Added smart `#bulk-zip-btn` behavior (`Download` raw file for 1 regular accessible file; `Download ZIP` for folders or `>= 2` items).
+  - Added lazy `IntersectionObserver` + 4-slot queue (`cardPreviewGen`) loading pure-stdlib EXIF IFD1 JPEG thumbnails via `GET /_tfb/api/thumb` (`ETag`/`304`, `nosniff`, `CSP: default-src 'none'`, `204` fallback to raw `<= 5 MB`), opaque `is-cover` vs alpha `is-contain` + `.has-grid`, and `?snippet=1` (`<= 1,024 B`, `<= 10` lines) text previews on `GET /_tfb/api/text`.
+- **Circular Image Gallery navigation (`src/tfb/static/js/06-preview.js`, `css/03-modals-preview.css`):**
+  - Added wrap-around `<`/`>` edge buttons, `#preview-img-counter`, `ArrowLeft`/`ArrowRight` shortcuts, fit-mode touch swipe, race-guarded reloads (`previewImgReqId`), and `<= 8 MB` neighbor preloading in the user's active sort/filter order while preserving fullscreen and open EXIF drawer state.
+- **Strictly opt-in Hex Mode (`src/tfb/static/js/06-preview.js`, `css/03-modals-preview.css`):**
+  - Binary files open `#preview-binary-card` (`Download` + `Open Hex Viewer`, 0 Range requests until clicked). Once opened, pages `16 KB` HTTP `Range` chunks with `xxd` `8 + 8` layout, dimmed `00` bytes, synced Hex↔ASCII hover, click/`Shift+Click` selection, `Go to offset`, `Copy Hex`, `0 B`/`416` recovery, and `Text ↔ Hex` toggle.
+- **Online File Diff (`src/tfb/diff.py`, `GET /_tfb/api/diff`, `src/tfb/static/js/08-diff.js`, `css/03-modals-preview.css`):**
+  - Added pure-stdlib diff engine (`_DIFF_*` prefix) with O(N) common prefix/suffix trimming and `autojunk` scaling for large files, `text`/`binary`/`image` routing, BOM & CRLF/LF/Mixed/None detection, word-level intra-line marks (non-whitespace similarity threshold `0.25`, skipped `> 500` chars), and 3-tier large-file defense (expandable `.diff-gap-row` via colon-delimited `slice_a=S:E&slice_b=S:E` capped at 200 lines, Head/Tail `1 MB`/`15,000`-line bounded diff + SHA-256 `<= 100 MB`, `500`-row progressive render).
+  - Added `<dialog id="diff-dialog">` reachable via 2-file `#bulk-diff-btn` (`Diff`), bulk context menu (`Compare files (Diff)`), and single-file `Compare with...` (reusing `#picker-dialog` in `mode: "file"`), featuring `#diff-summary-bar` (5-block diffstat + badges), Split/Unified (auto-Unified `<= 680px`), single-side copy guard, clickable `#diff-minimap`, `Wrap`, `Ignore spaces`, `Swap`, `[`/`]` hunk jump, `Copy`/`Download .patch`, live WebSocket `#diff-stale-banner`, binary SHA-256 + Hex links, side-by-side image diff, and fullscreen (`f` + 2-stage `Escape`).
+- **Text Edit Mode `Cancel` & 3-way unsaved-changes guards (`src/tfb/static/js/01-core.js`, `06-preview.js`, `index.html`):**
+  - Added `#preview-cancel-edit-btn` and `#preview-dirty-badge` (`Unsaved`), hid `Head`/`Tail`/`Wrap`/`Copy` while editing, bound `Ctrl+S`/`Cmd+S`, and extended `#confirm-dialog` (`#confirm-alt-btn`, `openConfirmChoice()`) to guard `×`, `Esc` (preserving 1st-`Esc` fullscreen exit), `Cancel`, `Hex`, and `beforeunload`.
+
+### Fixed
+- **Zero-jump `#picker-dialog` (`css/03-modals-preview.css`, `src/tfb/static/js/05-picker.js`):** Fixed dialog height (`min(500px, 82vh)`, mobile `min(540px, 88vh)`) and kept `#picker-status` permanently mounted with `.is-empty` so `"Already in this folder"` and folder selection never shift the modal vertically.
+- **Zero-shift `#preview-sha-bar` & stable copy buttons (`index.html`, `css/03-modals-preview.css`, `01-core.js`):** Floated `#preview-sha-bar` inside `.preview-content-shell` (`position: absolute`, `0px` push and `0` Image Viewer re-fits), added fixed `min-width` + width-preserving `flashButtonCopied()`, and hardened Tier 1 `copyText()` with `left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none` and `focus({ preventScroll: true })`.
+- **Smooth macOS trackpad & pinch image zoom (`src/tfb/static/js/06-preview.js`):** Replaced fixed `1.15×` wheel steps with `deltaMode`-normalized exponential scaling (distinct pinch vs scroll sensitivity) and non-passive Safari `gesturestart`/`gesturechange` guards.
+
+### Changed / Documentation
+- **Frontend module ordering & deduplication:** Added `src/tfb/static/js/08-diff.js`, renamed `08-boot.js` -> `09-boot.js`, inserted `"diff.py"` into `scripts/build.py` `MODULE_ORDER`, consolidated shared `.has-grid`, `.preview-modal.is-fullscreen`, `mkEl()`, `entryExt()`, and `parentDirOf()` helpers, and updated `tests/test_frontend_build_and_http.py` to the user-approved single-shell ceilings (`< 270 KB` disk / `< 96 KB` gzip wire / `< 52 KB` cold `ShellAsset.gzip`).
+- Expanded unit, HTTP/API (including auth, read-only, symlink escape, and edge-branch audit coverage), static DOM guard, and Playwright E2E coverage (with LIFO `_make_temp_dir()` teardown safety and PIL-verified JPEG thumbnail fixture) to 88 tests with `0 skipped`.
+- Regenerated and visually inspected all 4 `1280×800` screenshots in `docs/screenshots/` (`main-view.png`, `bulk-and-actions.png`, `shortcuts-modal.png`, `dark-mode.png`) against the rebuilt `v2.2.1` bundle.
+- Synchronized `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py`, `tests/__init__.py`, `tests/test_fs_multipart.py`, `docs/design.md`, `README.md`, `CHANGELOG.md`, and `docs/upgrade-v2.2.1.md` with exact measured metrics (`file_browser.py`: `247.6 KB` / `253,528 B` disk, `5,567 lines`, `91.8 KB` / `93,973 B` `gzip -9` wire; cold shell: `50.4 KB` / `51,563 B` gzipped).
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

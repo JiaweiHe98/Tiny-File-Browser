@@ -40,6 +40,7 @@ MODULE_ORDER = [
     "config.py",
     "fs.py",
     "exif.py",
+    "diff.py",
     "multipart.py",
     "archive.py",
     "ws.py",

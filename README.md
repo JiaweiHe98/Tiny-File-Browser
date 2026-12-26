@@ -1,23 +1,23 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.2.0`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.2.1`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 [Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
 ## Screenshots
 
-### Main Interface & Unified Address Bar
-Navigate effortlessly with the unified directory address bar (crisp SVG up-one-folder button, `root_name` breadcrumb hierarchy, automatic `···` overflow dropdown for deep paths, one-click Copy Path, and click/`Ctrl+L` path jump), hover long filenames or symlinks for a themed full-name popover, toggle conflict policy (`Rename` / `Overwrite` / `Skip`) via custom dropdowns, filter or search recursively, and monitor live WebSocket + kernel filesystem sync and remote disk usage.
+### Main Interface, Unified Address Bar & View Switcher
+Navigate effortlessly with the unified directory address bar (crisp SVG up-one-folder button, `root_name` breadcrumb hierarchy, automatic `···` overflow dropdown for deep paths, one-click Copy Path, and click/`Ctrl+L` path jump), switch between **List** and Google Drive-style **Card** views (`#view-toggle` beside `ZIP`, `v` shortcut), drag local files or in-UI items directly onto folders/breadcrumbs, toggle conflict policy (`Rename` / `Overwrite` / `Skip`) via custom dropdowns, filter or search recursively, and monitor live WebSocket + kernel filesystem sync and remote disk usage.
 
-![Main file browser view with unified address bar and custom dropdown](docs/screenshots/main-view.png)
+![Main file browser view with unified address bar, view toggle, and custom dropdown](docs/screenshots/main-view.png)
 
-### Multi-Select Bulk Actions & Row Action Menu
-Select individual items or ranges (`Shift+Click`) using the zero-shift table-header bulk bar (with indeterminate Select All, honest mixed folder/file counts, smart descriptive archive names, and interactive Move/Copy folder picker), toggle per-row `···` menus or right-click rows directly for single/bulk context actions (`Download ZIP`, `Download TAR.GZ`, `Rename`, `Move...`, `Copy...`, `Delete`).
+### Multi-Select Bulk Actions, Diff & Context Menu
+Select individual items, ranges (`Shift+Click`), or Card Mode blank-space Marquee boxes using the zero-shift bulk header bar (with indeterminate Select All, honest mixed counts, smart `Download` vs `Download ZIP`, 2-file `Diff`, and zero-jump Move/Copy picker), toggle per-row `···` menus, or right-click rows, cards, or blank canvas for smart single/bulk/canvas context menus (`Compare files (Diff)`, `Compare with...`, `Download ZIP`, `Move...`, `Copy...`, `Delete`).
 
-![Multi-select bulk action bar and row action menu](docs/screenshots/bulk-and-actions.png)
+![Multi-select bulk action bar with Diff and smart bulk right-click context menu](docs/screenshots/bulk-and-actions.png)
 
 ### Keyboard-First Navigation
-Built-in shortcuts (`?`), path jump (`Ctrl+L`), clipboard paste upload (`Ctrl+V`), fullscreen preview toggle (`f`), right-click menus, and an in-browser preview/editor modal (supporting `Head`/`Tail` slicing for large logs, `Wrap: On/Off`, inline atomic editing, full 64-char SHA-256 bar, zoomable Image Viewer Pro with EXIF drawer, PDFs, and range-seekable media).
+Built-in shortcuts (`?`), view toggle (`v`), open selected item (`Enter`), select all (`Ctrl+A`), path jump (`Ctrl+L`), save editor (`Ctrl+S`), clipboard paste upload (`Ctrl+V`), fullscreen preview/diff toggle (`f`), Gallery arrows (`← / →`), Diff change jumps (`[ / ]`), and an in-browser preview/editor/hex/diff modal suite.
 
 ![Keyboard shortcuts modal](docs/screenshots/shortcuts-modal.png)
 
@@ -30,16 +30,17 @@ Toggle between Light and Dark themes anytime with the header Sun/Moon button (`#
 
 ## Highlights
 
-- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~197.4 KB` on disk, `~66.9 KB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
-- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~32.0 KB` cold load inside 2 WireGuard TCP windows, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs, zero startup EXIF fetches), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY`.
+- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~247.6 KB` on disk, `~91.8 KB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
+- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~50.4 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs, zero eager EXIF/thumb/snippet/diff fetches), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY`.
 - **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
 - **Fast resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, `If-Range`, and POSIX zero-copy `os.sendfile()` support (`curl -C -`, `wget -c`, `aria2c`, browser resume).
 - **Zero-temp-disk streaming archives with smart naming:** Stream any folder or multi-selection as `.zip` (`ZIP_STORED` default or `ZIP_DEFLATED`) or `.tar`/`.tar.gz` without temp disk usage, using descriptive `<context>_<items>_<YYYYMMDD-HHMM>` filenames and dual `Content-Disposition` headers.
-- **Interactive Move/Copy picker & atomic batch validation:** Google Drive-style `<dialog>` folder picker (`+ New folder`, `Ctrl+L` path edit, breadcrumbs, live conflict/self-nesting checks, keyboard nav) backed by 2-pass atomic server validation.
+- **Google Drive-style Drag & Drop & zero-jump Move/Copy picker:** Non-occluding dashed drop frame and floating `#drop-pill` supporting targeted external uploads and in-UI Move / live `Alt`-Copy across folder rows, cards, breadcrumbs, and `#back-btn`, paired with fixed-height `<dialog id="picker-dialog">` (`mode: "folder" | "file"`, `+ New folder`, `Ctrl+L`, live conflict/self-nesting checks) backed by atomic 2-pass server validation.
+- **List & Card Modes with unified interaction:** Switch via `#view-toggle` or `v` between table and Google Drive-style `Folders` + `Files` Card grids (`360px` 2-col mobile), with lazy pure-stdlib EXIF IFD1 thumbnails (`GET /_tfb/api/thumb`) + `?snippet=1` text previews, smart `cover`/`contain` + `.has-grid`, unified desktop single-click select / `dblclick` open (touch single-tap fallback), mouse-only blank-space Marquee selection, blank-canvas context menus, and smart single-file `#bulk-bar` direct `Download`.
+- **Fullscreen preview, Image Viewer Pro, Gallery & opt-in Hex Mode:** Viewport-filling modal fullscreen (`f`, 2-stage `Escape`), floating zero-shift `#preview-sha-bar`, smooth `deltaMode`-normalized trackpad/pinch zoom (`gesture*` guarded), circular Image Gallery (`←`/`→`, swipe, preserved fullscreen/EXIF), lazy pure-stdlib EXIF drawer (`i`), and strictly opt-in `16 KB` Range-paginated Hex Mode (`#preview-binary-card`, `xxd` 8+8 layout, synced hover, `Go to offset`, `Copy Hex`, `Text ↔ Hex`).
+- **Online File Diff & dirty-guarded Text Editor:** Pure-stdlib `difflib` diff engine (`GET /_tfb/api/diff`) with Split/Unified views, 2-layer red/green + word marks, 5-block diffstat summary, CRLF/LF & BOM notices, 3-tier large-file defense (expandable gaps, Head/Tail `1 MB` bounded diff + SHA-256, `500`-row progressive render), single-side copy guard, clickable minimap, `.patch` copy/download, binary SHA-256/Hex summary, image side-by-side diff, and live WebSocket stale banner. Text Edit Mode adds `Cancel`, `Unsaved` badge, `Ctrl+S`/`Cmd+S`, and 3-way confirmation guards.
 - **Safe atomic uploads & collapsible dock:** Bottom-right floating upload dock (shared with stacked toasts, collapsible tray, minimize-on-close while active, serialized FIFO multi-batch queue, speed, ETA, cancel button, persistent conflict policy, empty-folder support, and `Ctrl+V` clipboard upload). Interrupted uploads clean up sibling `.tfb-tmp-*` files automatically.
-- **Fullscreen preview, Image Viewer Pro & pure-stdlib EXIF:** Viewport-filling modal fullscreen (`f`, 2-stage `Escape`) across text/editor/image/video/audio/PDF, flush zoom/pan/Fit/1:1 Image Viewer Pro with toggleable alpha checkerboard (`g`), lazy pure-stdlib EXIF drawer (`i`, JPEG/PNG/WebP/TIFF + `Copy GPS`/`Copy all`), top-layer modal toasts, `.is-copied` button feedback, and dismissible full 64-char SHA-256 bar.
-- **Symlink-safe & plain-HTTP hardened:** Deleting or renaming a symlink only touches the symlink itself; broken and outside-root symlinks render safely without leaking metadata; mutating `POST` endpoints enforce `Origin`/`Sec-Fetch-Site` CSRF checks, optional `--read-only`, and optional `--token auto` one-click URL login (guarding `GET /_tfb/api/exif` too).
-- **Polished, responsive UI & smart menus:** Zero-shift table-header bulk selection with honest mixed counts, toggleable `···` menu, smart bulk/single right-click context menu (`Shift+Right-Click` native passthrough), custom truncated-name/symlink hover popover, monotonic `680px`/`480px` breakpoints, scroll-overflow cues, themed modals (zero native browser dialogs), and Light/Dark toggle.
+- **Symlink-safe & plain-HTTP hardened:** Deleting or renaming a symlink only touches the symlink itself; broken and outside-root symlinks render safely without leaking metadata; mutating `POST` endpoints enforce `Origin`/`Sec-Fetch-Site` CSRF checks, optional `--read-only`, and optional `--token auto` one-click URL login (guarding `/exif`, `/thumb`, `/diff`, and `?snippet=1`).
 - **Live browser + external FS sync:** Scoped RFC 6455 WebSocket hub paired with an on-demand ref-counted `DirectoryWatcher` (Linux `inotify` via stdlib `ctypes` + `1.5s` polling fallback; 0 idle watches/CPU, `.tfb-tmp-*` ignore, race-free self-change suppression, and deleted-folder recovery).
 
 ---
@@ -194,8 +195,9 @@ python3 -m unittest test_file_browser.py
 ## Documentation
 
 - [Design Document](docs/design.md) — architecture, protocols, security model, bundler pipeline, and branching workflow
+- [v2.2.1 Upgrade Plan & Design Note](docs/upgrade-v2.2.1.md) — Google Drive Drag & Drop, Card Mode, unified click/dblclick & Marquee, smooth zoom & Gallery, opt-in Hex Mode, online Diff, zero-jump picker/SHA bar & Edit Mode guards
 - [v2.2.0 Upgrade Plan & Design Note](docs/upgrade-v2.2.0.md) — smart archive naming, interactive Move/Copy picker, live FS watcher, fullscreen preview, Image Viewer Pro & EXIF drawer
 - [v2.1.3 Upgrade Plan & Design Note](docs/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
 - [v2.1.0 Upgrade Plan & Design Note](docs/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan](docs/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`)

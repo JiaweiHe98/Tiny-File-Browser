@@ -61,8 +61,14 @@ function syncSelectAllState(visible) {
     for (const e of items) {
         if (state.selected.has(e.path)) selectedVisible += 1;
     }
-    el.selectAll.checked = items.length > 0 && selectedVisible === items.length;
-    el.selectAll.indeterminate = selectedVisible > 0 && selectedVisible < items.length;
+    const allChecked = items.length > 0 && selectedVisible === items.length;
+    const indet = selectedVisible > 0 && selectedVisible < items.length;
+    el.selectAll.checked = allChecked;
+    el.selectAll.indeterminate = indet;
+    if (el.cardSelectAll) {
+        el.cardSelectAll.checked = allChecked;
+        el.cardSelectAll.indeterminate = indet;
+    }
 }
 
 let listReqId = 0;
@@ -289,6 +295,7 @@ function buildCrumbNode(crumb, { isRoot, isCurrent, onNavigate = null }) {
         node.setAttribute("aria-current", "page");
     } else {
         node.href = crumb.href || encodePathSegments(crumb.path);
+        if (!onNavigate) node.dataset.dropDir = crumb.path;
         node.addEventListener("click", (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
@@ -400,8 +407,167 @@ function exitPathEditMode() {
     fitBreadcrumbs();
 }
 
+const _touchMedia = window.matchMedia && window.matchMedia("(hover: none) and (pointer: coarse)");
+const CARD_OPAQUE_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".bmp", ".avif", ".tif", ".tiff"]);
+const CARD_ALPHA_IMAGE_EXTS = new Set([".png", ".svg", ".webp", ".gif", ".ico"]);
+const CARD_JPEG_EXTS = new Set([".jpg", ".jpeg"]);
+const CARD_ARCHIVE_EXTS = new Set([".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"]);
+const CARD_THUMB_MIN_BYTES = 128 * 1024;
+const CARD_RAW_MAX_BYTES = 5 * 1024 * 1024;
+const CARD_PREVIEW_CONCURRENCY = 4;
+
+let cardPreviewGen = 0;
+let cardPreviewObserver = null;
+let cardPreviewQueue = [];
+let cardPreviewActive = 0;
+const cardObjectUrls = [];
+let justFinishedMarquee = false;
+
+function isRegularAccessibleFile(entry) {
+    return Boolean(entry && !entry.is_dir && !entry.broken && !entry.escaped);
+}
+
+function isTouchInteraction(ev = null) {
+    if (ev && ev.pointerType === "touch") return true;
+    return state.lastPointerType === "touch" || Boolean(_touchMedia && _touchMedia.matches);
+}
+
+function didJustFinishMarquee() {
+    return justFinishedMarquee;
+}
+
+function openEntry(entry) {
+    if (!entry) return;
+    if (entry.broken || entry.escaped) {
+        toast(entry.broken ? "Broken symlink: " + entry.symlink_target : "Symlink points outside root", "error");
+        return;
+    }
+    if (entry.is_dir) {
+        loadDirectory(entry.path, { pushHistory: true });
+        return;
+    }
+    // Unified UX: opening a file always uses preview/binary card; downloads stay explicit.
+    openPreview(entry);
+}
+
+function syncSelectionDom(visible = null) {
+    const items = visible || getVisibleEntries();
+    for (const tr of el.tbody.querySelectorAll("tr[data-path]")) {
+        const checked = state.selected.has(tr.dataset.path);
+        tr.classList.toggle("selected", checked);
+        const cb = tr.querySelector("input[type='checkbox']");
+        if (cb) cb.checked = checked;
+    }
+    if (el.cardGridView) {
+        for (const card of el.cardGridView.querySelectorAll("[data-path]")) {
+            const checked = state.selected.has(card.dataset.path);
+            card.classList.toggle("selected", checked);
+            const cb = card.querySelector(".card-check");
+            if (cb) cb.checked = checked;
+        }
+    }
+    syncSelectAllState(items);
+    updateBulkBar();
+}
+
+function handleEntrySelectClick(ev, entry, index, visible) {
+    if (ev.shiftKey && state.lastCheckedIndex >= 0 && visible.length) {
+        if (!ev.ctrlKey && !ev.metaKey) clearSelection();
+        const last = Math.min(visible.length - 1, Math.max(0, state.lastCheckedIndex));
+        const start = Math.min(last, index);
+        const end = Math.max(last, index);
+        for (let i = start; i <= end; i += 1) selectEntry(visible[i]);
+    } else if (ev.ctrlKey || ev.metaKey) {
+        if (state.selected.has(entry.path)) deselectPath(entry.path);
+        else selectEntry(entry);
+        state.lastCheckedIndex = index;
+    } else {
+        clearSelection();
+        selectEntry(entry);
+        state.lastCheckedIndex = index;
+    }
+    syncSelectionDom(visible);
+}
+
+function _bindItemInteractions(node, entry, index, visible, cb) {
+    node.dataset.path = entry.path;
+    if (entry.is_dir && !entry.broken && !entry.escaped) {
+        node.dataset.dropDir = entry.path;
+    }
+    const canDrag = !state.info.read_only && !entry.broken && !entry.escaped;
+    if (canDrag) {
+        node.draggable = true;
+        node.addEventListener("dragstart", (ev) => {
+            if (!state.selected.has(entry.path)) {
+                clearSelection();
+                selectEntry(entry);
+                state.lastCheckedIndex = index;
+                syncSelectionDom(visible);
+            }
+            if (typeof beginInternalDrag === "function") {
+                beginInternalDrag(ev, Array.from(state.selected));
+            }
+        });
+    }
+
+    node.addEventListener("pointerdown", (ev) => {
+        state.lastPointerType = ev.pointerType || "mouse";
+    });
+
+    node.addEventListener("contextmenu", (ev) => {
+        if (ev.shiftKey) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        hideNameTooltip();
+        if (state.selected.size >= 2 && state.selected.has(entry.path)) {
+            openBulkContextMenu({ x: ev.clientX, y: ev.clientY }, node);
+        } else {
+            openRowMenu(entry, { x: ev.clientX, y: ev.clientY }, node);
+        }
+    });
+
+    cb.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (ev.shiftKey && state.lastCheckedIndex >= 0 && visible.length) {
+            const last = Math.min(visible.length - 1, Math.max(0, state.lastCheckedIndex));
+            const start = Math.min(last, index);
+            const end = Math.max(last, index);
+            for (let i = start; i <= end; i += 1) {
+                if (cb.checked) selectEntry(visible[i]);
+                else deselectPath(visible[i].path);
+            }
+        } else {
+            if (cb.checked) selectEntry(entry);
+            else deselectPath(entry.path);
+            state.lastCheckedIndex = index;
+        }
+        syncSelectionDom(visible);
+    });
+
+    node.addEventListener("click", (ev) => {
+        if (ev.target.closest(".row-btn, .card-more-btn, input[type='checkbox']")) return;
+        if (ev.target.closest("a.name-link")) ev.preventDefault();
+        ev.stopPropagation();
+        if (isTouchInteraction(ev)) {
+            openEntry(entry);
+            return;
+        }
+        handleEntrySelectClick(ev, entry, index, visible);
+    });
+
+    node.addEventListener("dblclick", (ev) => {
+        if (ev.target.closest(".row-btn, .card-more-btn, input[type='checkbox']")) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (isTouchInteraction(ev)) return;
+        openEntry(entry);
+    });
+}
+
 function renderHeader() {
     el.backBtn.disabled = state.parentPath === null;
+    if (state.parentPath !== null) el.backBtn.dataset.dropDir = state.parentPath;
+    else delete el.backBtn.dataset.dropDir;
     el.downloadDirBtn.href = "/_tfb/archive" + encodePathSegments(state.currentPath) + "?format=zip";
     if (el.copyPathBtn) {
         el.copyPathBtn.title = "Copy path: " + (state.currentPath || "/");
@@ -422,12 +588,394 @@ function renderSortIndicators() {
             arrow.textContent = "";
         }
     }
+    const labels = { name: "Name", size: "Size", mtime: "Modified" };
+    if (el.sortDropdown) el.sortDropdown.dataset.value = state.sortKey;
+    if (el.sortLabel) el.sortLabel.textContent = labels[state.sortKey] || "Name";
+    if (el.sortPanel) {
+        for (const opt of el.sortPanel.querySelectorAll("[role='option']")) {
+            const active = opt.dataset.value === state.sortKey;
+            opt.classList.toggle("is-selected", active);
+            opt.setAttribute("aria-selected", active ? "true" : "false");
+        }
+    }
+    if (el.sortDirBtn) {
+        el.sortDirBtn.textContent = state.sortAsc ? "\u25b2" : "\u25bc";
+        el.sortDirBtn.setAttribute("aria-label", state.sortAsc ? "Sort ascending" : "Sort descending");
+    }
+}
+
+function teardownCardPreviews() {
+    cardPreviewGen += 1;
+    if (cardPreviewObserver) {
+        cardPreviewObserver.disconnect();
+        cardPreviewObserver = null;
+    }
+    cardPreviewQueue = [];
+    cardPreviewActive = 0;
+    while (cardObjectUrls.length) {
+        try { URL.revokeObjectURL(cardObjectUrls.pop()); } catch (_) {}
+    }
+}
+
+function _syncViewChrome() {
+    const isCard = state.viewMode === "card";
+    if (el.fileTable) el.fileTable.hidden = isCard;
+    if (el.cardHeaderBar) el.cardHeaderBar.hidden = !isCard;
+    if (el.cardGridView) el.cardGridView.hidden = !isCard;
+    if (el.tableShell) el.tableShell.classList.toggle("is-card-view", isCard);
+    if (el.viewListBtn) {
+        el.viewListBtn.classList.toggle("active", !isCard);
+        el.viewListBtn.setAttribute("aria-pressed", isCard ? "false" : "true");
+    }
+    if (el.viewCardBtn) {
+        el.viewCardBtn.classList.toggle("active", isCard);
+        el.viewCardBtn.setAttribute("aria-pressed", isCard ? "true" : "false");
+    }
+}
+
+function setViewMode(mode) {
+    const next = mode === "card" ? "card" : "list";
+    if (state.viewMode === next) return;
+    state.viewMode = next;
+    try { localStorage.setItem(STORAGE_VIEW, next); } catch (_) {}
+    if (next !== "card") teardownCardPreviews();
+    _syncViewChrome();
+    el.tableWrap.scrollTop = 0;
+    renderTable();
+    scheduleScrollIndicatorUpdate();
+}
+
+function _cardTypeInfo(entry) {
+    const ext = entryExt(entry.name);
+    const badge = ext ? ext.slice(1).toUpperCase().slice(0, 6) : "FILE";
+    if (entry.preview === "image") {
+        return { cls: "is-image", badge, path: "M2 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4zm2 7l2.5-3 2 2.2 1.8-2L12 11H4zm1.5-5a1 1 0 1 0 0-2 1 1 0 0 0 0 2z" };
+    }
+    if (entry.preview === "video") {
+        return { cls: "is-video", badge, path: "M2 4a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v2.2l2.6-1.5A.5.5 0 0 1 14.3 5v6a.5.5 0 0 1-.7.4L11 9.8V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4z" };
+    }
+    if (entry.preview === "audio") {
+        return { cls: "is-audio", badge, path: "M6 12.2A1.8 1.8 0 1 1 6 8.6c.4 0 .7.1 1 .3V3.2l6-1.2v7.2a1.8 1.8 0 1 1-1-1.6V4.1L8 5v5.4a1.8 1.8 0 0 1-2 1.8z" };
+    }
+    if (entry.preview === "pdf") {
+        return { cls: "is-pdf", badge: "PDF", path: "M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm5 1.5V6h2.5L9 3.5z" };
+    }
+    if (CARD_ARCHIVE_EXTS.has(ext)) {
+        return { cls: "is-archive", badge, path: "M2.5 3.5h11v3h-11v-3zm1 3.5h9v6h-9V7zm3 2h3v1.2h-3V9z" };
+    }
+    return { cls: "", badge, path: "M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm5 1.5V6h2.5L9 3.5z" };
+}
+
+function _buildCardIconWell(entry, subLabel = "") {
+    const info = _cardTypeInfo(entry);
+    const well = document.createElement("div");
+    well.className = "card-icon-well";
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("class", "card-type-icon " + info.cls);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.2");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", info.path);
+    svg.appendChild(p);
+    well.appendChild(svg);
+    const pill = document.createElement("span");
+    pill.className = "card-type-badge";
+    pill.textContent = subLabel ? `${info.badge} \u00b7 ${subLabel}` : info.badge;
+    well.appendChild(pill);
+    return well;
+}
+
+function _mountCardImage(previewEl, src, entry, gen) {
+    if (gen !== cardPreviewGen || !previewEl.isConnected) return Promise.resolve();
+    const ext = entryExt(entry.name);
+    const isAlpha = CARD_ALPHA_IMAGE_EXTS.has(ext);
+    const isOpaque = CARD_OPAQUE_IMAGE_EXTS.has(ext) && !isAlpha;
+    return new Promise((resolve) => {
+        const img = document.createElement("img");
+        img.className = "card-thumb-img " + (isOpaque ? "is-cover" : "is-contain");
+        img.alt = "";
+        img.draggable = false;
+        img.decoding = "async";
+        img.onload = () => {
+            if (gen !== cardPreviewGen || !previewEl.isConnected) {
+                resolve();
+                return;
+            }
+            previewEl.innerHTML = "";
+            previewEl.classList.toggle("has-grid", isAlpha);
+            previewEl.appendChild(img);
+            resolve();
+        };
+        img.onerror = () => resolve();
+        img.src = src;
+    });
+}
+
+async function _loadCardPreviewTask(task) {
+    const { entry, previewEl, gen } = task;
+    if (gen !== cardPreviewGen || !previewEl.isConnected) return;
+    const ext = entryExt(entry.name);
+    if (entry.preview === "image") {
+        const size = typeof entry.size === "number" ? entry.size : 0;
+        if (CARD_JPEG_EXTS.has(ext) && size > CARD_THUMB_MIN_BYTES) {
+            try {
+                const resp = await fetch("/_tfb/api/thumb?path=" + encodeURIComponent(entry.path), {
+                    headers: { "X-TFB-Client": CLIENT_ID },
+                });
+                if (gen !== cardPreviewGen) return;
+                if (resp.status === 200) {
+                    const blob = await resp.blob();
+                    if (gen !== cardPreviewGen) return;
+                    const objUrl = URL.createObjectURL(blob);
+                    cardObjectUrls.push(objUrl);
+                    await _mountCardImage(previewEl, objUrl, entry, gen);
+                    return;
+                }
+            } catch (_) {}
+            if (gen !== cardPreviewGen) return;
+            if (size <= CARD_RAW_MAX_BYTES) {
+                await _mountCardImage(previewEl, "/_tfb/raw" + entry.href, entry, gen);
+            }
+            return;
+        }
+        if (size <= CARD_RAW_MAX_BYTES) {
+            await _mountCardImage(previewEl, "/_tfb/raw" + entry.href, entry, gen);
+        }
+        return;
+    }
+
+    if (entry.preview === "text") {
+        try {
+            const data = await apiGet("/_tfb/api/text?path=" + encodeURIComponent(entry.path) + "&snippet=1");
+            if (gen !== cardPreviewGen || !previewEl.isConnected || data.binary) return;
+            const pre = document.createElement("pre");
+            pre.className = "card-snippet-pre";
+            pre.textContent = data.content || "";
+            previewEl.innerHTML = "";
+            previewEl.appendChild(pre);
+        } catch (_) {}
+    }
+}
+
+function _pumpCardPreviewQueue() {
+    while (cardPreviewActive < CARD_PREVIEW_CONCURRENCY && cardPreviewQueue.length) {
+        const task = cardPreviewQueue.shift();
+        if (task.gen !== cardPreviewGen || !task.previewEl.isConnected) continue;
+        cardPreviewActive += 1;
+        _loadCardPreviewTask(task).finally(() => {
+            cardPreviewActive = Math.max(0, cardPreviewActive - 1);
+            if (task.gen === cardPreviewGen) _pumpCardPreviewQueue();
+        });
+    }
+}
+
+function _observeCardPreview(entry, previewEl, gen) {
+    const ext = entryExt(entry.name);
+    const size = typeof entry.size === "number" ? entry.size : 0;
+    const isJpegLarge = entry.preview === "image" && CARD_JPEG_EXTS.has(ext) && size > CARD_THUMB_MIN_BYTES;
+    const needsFetch = !entry.broken && !entry.escaped && (
+        entry.preview === "text" ||
+        (entry.preview === "image" && (isJpegLarge || size <= CARD_RAW_MAX_BYTES))
+    );
+    if (!needsFetch) return;
+
+    const enqueue = () => {
+        if (gen !== cardPreviewGen || !previewEl.isConnected) return;
+        cardPreviewQueue.push({ entry, previewEl, gen });
+        _pumpCardPreviewQueue();
+    };
+    if (!cardPreviewObserver) {
+        enqueue();
+        return;
+    }
+    previewEl._tfbEnqueue = enqueue;
+    cardPreviewObserver.observe(previewEl);
+}
+
+function renderCards(visible) {
+    teardownCardPreviews();
+    const gen = cardPreviewGen;
+    el.cardGridView.innerHTML = "";
+    if (!visible.length) {
+        const empty = document.createElement("div");
+        empty.className = "card-empty";
+        empty.textContent = state.filterText ? "No matching files or folders." : "This folder is empty.";
+        el.cardGridView.appendChild(empty);
+        syncSelectAllState([]);
+        renderFooter(visible);
+        return;
+    }
+
+    if (typeof IntersectionObserver === "function") {
+        cardPreviewObserver = new IntersectionObserver((entries) => {
+            for (const io of entries) {
+                if (!io.isIntersecting) continue;
+                const node = io.target;
+                cardPreviewObserver.unobserve(node);
+                if (typeof node._tfbEnqueue === "function") {
+                    const fn = node._tfbEnqueue;
+                    node._tfbEnqueue = null;
+                    fn();
+                }
+            }
+        }, { root: el.tableWrap, rootMargin: "150px 0px" });
+    }
+
+    const indexMap = new Map();
+    visible.forEach((entry, idx) => indexMap.set(entry.path, idx));
+    const folders = visible.filter((e) => e.is_dir);
+    const files = visible.filter((e) => !e.is_dir);
+
+    const buildMoreBtn = (entry, card) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "row-btn card-more-btn";
+        btn.textContent = "\u00b7\u00b7\u00b7";
+        btn.setAttribute("aria-label", "Actions for " + entry.name);
+        btn.setAttribute("aria-haspopup", "menu");
+        btn.setAttribute("aria-expanded", "false");
+        btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            openRowMenu(entry, btn, card);
+        });
+        return btn;
+    };
+
+    const buildTitle = (entry) => {
+        const titleBtn = document.createElement("a");
+        titleBtn.className = "card-title-btn name-link";
+        if (entry.broken) titleBtn.classList.add("broken");
+        if (entry.escaped) titleBtn.classList.add("escaped");
+        titleBtn.href = entry.is_dir ? entry.href : ("/_tfb/download" + entry.href);
+        titleBtn.draggable = false;
+        titleBtn.title = entry.symlink_target ? (entry.name + " -> " + entry.symlink_target) : entry.name;
+
+        const icon = document.createElement("span");
+        icon.className = "item-icon " + (entry.is_dir ? "icon-dir" : (entry.kind === "symlink" ? "icon-symlink" : "icon-file"));
+        titleBtn.appendChild(icon);
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "card-name";
+        nameSpan.textContent = entry.name;
+        titleBtn.appendChild(nameSpan);
+
+        attachNameTooltip(titleBtn, {
+            isTruncated: () => nameSpan.scrollWidth > nameSpan.clientWidth + 1,
+            getText: () => entry.name,
+            symlinkTarget: entry.symlink_target || "",
+            symlinkClass: entry.broken ? "broken" : (entry.escaped ? "escaped" : ""),
+        });
+        return titleBtn;
+    };
+
+    if (folders.length) {
+        const sec = document.createElement("section");
+        const heading = document.createElement("h2");
+        heading.className = "card-section-title";
+        heading.textContent = "Folders";
+        sec.appendChild(heading);
+        const grid = document.createElement("div");
+        grid.className = "folder-grid";
+
+        for (const entry of folders) {
+            const idx = indexMap.get(entry.path);
+            const card = document.createElement("div");
+            card.className = "folder-card";
+            if (state.selected.has(entry.path)) card.classList.add("selected");
+
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.className = "card-check";
+            cb.checked = state.selected.has(entry.path);
+            cb.setAttribute("aria-label", "Select " + entry.name);
+
+            card.appendChild(cb);
+            card.appendChild(buildTitle(entry));
+            card.appendChild(buildMoreBtn(entry, card));
+            _bindItemInteractions(card, entry, idx, visible, cb);
+            grid.appendChild(card);
+        }
+        sec.appendChild(grid);
+        el.cardGridView.appendChild(sec);
+    }
+
+    if (files.length) {
+        const sec = document.createElement("section");
+        const heading = document.createElement("h2");
+        heading.className = "card-section-title";
+        heading.textContent = "Files";
+        sec.appendChild(heading);
+        const grid = document.createElement("div");
+        grid.className = "file-grid";
+
+        for (const entry of files) {
+            const idx = indexMap.get(entry.path);
+            const card = document.createElement("div");
+            card.className = "file-card";
+            if (state.selected.has(entry.path)) card.classList.add("selected");
+
+            const head = document.createElement("div");
+            head.className = "card-head";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.className = "card-check";
+            cb.checked = state.selected.has(entry.path);
+            cb.setAttribute("aria-label", "Select " + entry.name);
+            head.appendChild(cb);
+            head.appendChild(buildTitle(entry));
+            head.appendChild(buildMoreBtn(entry, card));
+            card.appendChild(head);
+
+            const preview = document.createElement("div");
+            preview.className = "card-preview";
+            const ext = entryExt(entry.name);
+            const isLargeImg = entry.preview === "image" && !CARD_JPEG_EXTS.has(ext) && typeof entry.size === "number" && entry.size > CARD_RAW_MAX_BYTES;
+            preview.appendChild(_buildCardIconWell(entry, isLargeImg ? (entry.size_human || "") : ""));
+            card.appendChild(preview);
+            _observeCardPreview(entry, preview, gen);
+
+            const foot = document.createElement("div");
+            foot.className = "card-foot";
+            const left = document.createElement("span");
+            left.textContent = entry.size_human || "";
+            const right = document.createElement("span");
+            if (state.searchEntries !== null) {
+                right.textContent = entry.path.slice(0, Math.max(1, entry.path.lastIndexOf("/")));
+            } else {
+                right.textContent = entry.mtime_str || "";
+            }
+            foot.appendChild(left);
+            foot.appendChild(right);
+            card.appendChild(foot);
+
+            _bindItemInteractions(card, entry, idx, visible, cb);
+            grid.appendChild(card);
+        }
+        sec.appendChild(grid);
+        el.cardGridView.appendChild(sec);
+    }
+
+    syncSelectAllState(visible);
+    renderFooter(visible);
 }
 
 function renderTable() {
     hideNameTooltip();
+    _syncViewChrome();
     renderSortIndicators();
     const visible = getVisibleEntries();
+
+    if (state.viewMode === "card") {
+        renderCards(visible);
+        return;
+    }
+
+    teardownCardPreviews();
     el.tbody.innerHTML = "";
 
     if (!visible.length) {
@@ -450,19 +998,6 @@ function renderTable() {
         const tr = document.createElement("tr");
         if (state.selected.has(entry.path)) tr.classList.add("selected");
 
-        // Right-click context menu on data rows (Shift+Right-Click keeps native browser menu).
-        tr.addEventListener("contextmenu", (ev) => {
-            if (ev.shiftKey) return;
-            ev.preventDefault();
-            ev.stopPropagation();
-            hideNameTooltip();
-            if (state.selected.size >= 2 && state.selected.has(entry.path)) {
-                openBulkContextMenu({ x: ev.clientX, y: ev.clientY }, tr);
-            } else {
-                openRowMenu(entry, { x: ev.clientX, y: ev.clientY }, tr);
-            }
-        });
-
         // Checkbox
         const checkTd = document.createElement("td");
         checkTd.className = "check-cell";
@@ -470,25 +1005,6 @@ function renderTable() {
         cb.type = "checkbox";
         cb.checked = state.selected.has(entry.path);
         cb.setAttribute("aria-label", "Select " + entry.name);
-        cb.addEventListener("click", (ev) => {
-            if (ev.shiftKey && state.lastCheckedIndex >= 0 && visible.length) {
-                const last = Math.min(visible.length - 1, Math.max(0, state.lastCheckedIndex));
-                const start = Math.min(last, index);
-                const end = Math.max(last, index);
-                for (let i = start; i <= end; i += 1) {
-                    if (cb.checked) selectEntry(visible[i]);
-                    else deselectPath(visible[i].path);
-                }
-                renderTable();
-            } else {
-                if (cb.checked) selectEntry(entry);
-                else deselectPath(entry.path);
-                tr.classList.toggle("selected", cb.checked);
-                syncSelectAllState(visible);
-            }
-            state.lastCheckedIndex = index;
-            updateBulkBar();
-        });
         checkTd.appendChild(cb);
         tr.appendChild(checkTd);
 
@@ -502,6 +1018,7 @@ function renderTable() {
         if (entry.broken) a.classList.add("broken");
         if (entry.escaped) a.classList.add("escaped");
         a.href = entry.is_dir ? entry.href : ("/_tfb/download" + entry.href);
+        a.draggable = false;
         a.title = entry.symlink_target ? (entry.name + " -> " + entry.symlink_target) : entry.name;
 
         const icon = document.createElement("span");
@@ -518,23 +1035,6 @@ function renderTable() {
             getText: () => entry.name,
             symlinkTarget: entry.symlink_target || "",
             symlinkClass: entry.broken ? "broken" : (entry.escaped ? "escaped" : ""),
-        });
-
-        a.addEventListener("click", (ev) => {
-            if (entry.broken || entry.escaped) {
-                ev.preventDefault();
-                toast(entry.broken ? "Broken symlink: " + entry.symlink_target : "Symlink points outside root", "error");
-                return;
-            }
-            if (entry.is_dir) {
-                ev.preventDefault();
-                loadDirectory(entry.path, { pushHistory: true });
-                return;
-            }
-            if (entry.preview) {
-                ev.preventDefault();
-                openPreview(entry);
-            }
         });
 
         nameWrap.appendChild(a);
@@ -596,12 +1096,135 @@ function renderTable() {
         actTd.appendChild(actGroup);
         tr.appendChild(actTd);
 
+        _bindItemInteractions(tr, entry, index, visible, cb);
         frag.appendChild(tr);
     });
 
     el.tbody.appendChild(frag);
     syncSelectAllState(visible);
     renderFooter(visible);
+}
+
+function initCardMarquee() {
+    if (!el.tableWrap || !el.marqueeBox) return;
+    let pointerId = null;
+    let active = false;
+    let startX = 0;
+    let startY = 0;
+    let lastClientX = 0;
+    let lastClientY = 0;
+    let additive = false;
+    let preSelected = new Set();
+    let preMeta = new Map();
+    let rafId = 0;
+
+    const finish = () => {
+        if (pointerId === null) return;
+        const wasActive = active;
+        pointerId = null;
+        active = false;
+        if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+        }
+        el.marqueeBox.hidden = true;
+        document.body.classList.remove("marquee-active");
+        if (wasActive) {
+            justFinishedMarquee = true;
+            setTimeout(() => { justFinishedMarquee = false; }, 0);
+        }
+    };
+
+    const updateMarquee = () => {
+        rafId = 0;
+        if (pointerId === null) return;
+        const wrap = el.tableWrap;
+        const wr = wrap.getBoundingClientRect();
+        if (active) {
+            if (lastClientY < wr.top + 28) wrap.scrollTop = Math.max(0, wrap.scrollTop - 12);
+            else if (lastClientY > wr.bottom - 28) wrap.scrollTop = Math.min(wrap.scrollHeight, wrap.scrollTop + 12);
+        }
+        const curX = Math.max(0, Math.min(wrap.scrollWidth, lastClientX - wr.left + wrap.scrollLeft));
+        const curY = Math.max(0, Math.min(wrap.scrollHeight, lastClientY - wr.top + wrap.scrollTop));
+        if (!active) {
+            if (Math.hypot(curX - startX, curY - startY) < 5) return;
+            active = true;
+            document.body.classList.add("marquee-active");
+            el.marqueeBox.hidden = false;
+        }
+
+        const left = Math.min(startX, curX);
+        const top = Math.min(startY, curY);
+        const width = Math.abs(curX - startX);
+        const height = Math.abs(curY - startY);
+        el.marqueeBox.style.left = left + "px";
+        el.marqueeBox.style.top = top + "px";
+        el.marqueeBox.style.width = width + "px";
+        el.marqueeBox.style.height = height + "px";
+
+        const mLeft = left - wrap.scrollLeft + wr.left;
+        const mRight = left + width - wrap.scrollLeft + wr.left;
+        const mTop = top - wrap.scrollTop + wr.top;
+        const mBottom = top + height - wrap.scrollTop + wr.top;
+
+        const visible = getVisibleEntries();
+        const byPath = new Map(visible.map((e) => [e.path, e]));
+        const nextSel = additive ? new Set(preSelected) : new Set();
+        const nextMeta = additive ? new Map(preMeta) : new Map();
+
+        for (const card of el.cardGridView.querySelectorAll(".folder-card, .file-card")) {
+            const r = card.getBoundingClientRect();
+            const hit = r.right > mLeft && r.left < mRight && r.bottom > mTop && r.top < mBottom;
+            const p = card.dataset.path;
+            if (!p || !hit) continue;
+            if (additive && preSelected.has(p)) {
+                nextSel.delete(p);
+                nextMeta.delete(p);
+            } else {
+                const item = byPath.get(p) || resolveEntry(p);
+                if (item) {
+                    nextSel.add(p);
+                    nextMeta.set(p, item);
+                }
+            }
+        }
+        state.selected = nextSel;
+        state.selectedMeta = nextMeta;
+        syncSelectionDom(visible);
+
+        if (lastClientY < wr.top + 28 || lastClientY > wr.bottom - 28) {
+            rafId = requestAnimationFrame(updateMarquee);
+        }
+    };
+
+    el.tableWrap.addEventListener("pointerdown", (ev) => {
+        if (state.viewMode !== "card" || ev.pointerType !== "mouse" || ev.button !== 0) return;
+        if (ev.target.closest(".folder-card, .file-card, .card-header-bar, button, a, input, .tfb-dropdown, #marquee-box")) return;
+        const wr = el.tableWrap.getBoundingClientRect();
+        if (ev.clientX - wr.left >= el.tableWrap.clientWidth || ev.clientY - wr.top >= el.tableWrap.clientHeight) return;
+
+        pointerId = ev.pointerId;
+        active = false;
+        additive = ev.ctrlKey || ev.metaKey;
+        preSelected = new Set(state.selected);
+        preMeta = new Map(state.selectedMeta);
+        startX = ev.clientX - wr.left + el.tableWrap.scrollLeft;
+        startY = ev.clientY - wr.top + el.tableWrap.scrollTop;
+        lastClientX = ev.clientX;
+        lastClientY = ev.clientY;
+    });
+    window.addEventListener("pointermove", (ev) => {
+        if (pointerId === null || ev.pointerId !== pointerId) return;
+        lastClientX = ev.clientX;
+        lastClientY = ev.clientY;
+        if (!rafId) rafId = requestAnimationFrame(updateMarquee);
+    });
+    window.addEventListener("pointerup", (ev) => {
+        if (ev.pointerId === pointerId) finish();
+    });
+    window.addEventListener("pointercancel", (ev) => {
+        if (ev.pointerId === pointerId) finish();
+    });
 }
 
 let footerBaseText = "";
@@ -625,8 +1248,11 @@ function updateTableScrollIndicators() {
     const st = wrap.scrollTop;
     const ch = wrap.clientHeight;
     const sh = wrap.scrollHeight;
-    const theadH = el.fileTable.tHead ? Math.round(el.fileTable.tHead.getBoundingClientRect().height) : 0;
-    const checkCell = el.fileTable.querySelector("th.check-cell");
+    const isCard = state.viewMode === "card";
+    const theadH = isCard
+        ? (el.cardHeaderBar ? Math.round(el.cardHeaderBar.getBoundingClientRect().height) : 39)
+        : (el.fileTable.tHead ? Math.round(el.fileTable.tHead.getBoundingClientRect().height) : 0);
+    const checkCell = isCard ? null : el.fileTable.querySelector("th.check-cell");
     const checkW = checkCell ? Math.round(checkCell.getBoundingClientRect().width) : 38;
     const vw = Math.max(0, wrap.offsetWidth - wrap.clientWidth);
     const hh = Math.max(0, wrap.offsetHeight - ch);
@@ -643,8 +1269,8 @@ function updateTableScrollIndicators() {
     shell.classList.toggle("can-scroll-up", canUp);
     shell.classList.toggle("can-scroll-down", canDown);
 
-    const rows = el.tbody.rows;
-    if ((canUp || canDown) && footerTotalCount > 0 && rows.length === footerTotalCount) {
+    const rows = isCard ? [] : el.tbody.rows;
+    if (!isCard && (canUp || canDown) && footerTotalCount > 0 && rows.length === footerTotalCount) {
         const n = rows.length;
         const mid = (i) => rows[i].offsetTop + rows[i].offsetHeight / 2;
         const search = (lo, target, wantFirst) => {
@@ -714,6 +1340,8 @@ function updateBulkBar() {
     el.bulkBar.hidden = count === 0;
     el.tableShell.classList.toggle("has-selection", count > 0);
     if (!count) {
+        state.bulkSingleFile = null;
+        if (el.bulkDiffBtn) el.bulkDiffBtn.hidden = true;
         scheduleScrollIndicatorUpdate();
         return;
     }
@@ -721,8 +1349,10 @@ function updateBulkBar() {
     let fileCount = 0;
     let fileBytes = 0;
     let unknownCount = 0;
+    const regFiles = [];
     for (const p of state.selected) {
         const item = resolveEntry(p);
+        if (isRegularAccessibleFile(item)) regFiles.push(item);
         if (item && item.is_dir) dirCount += 1;
         else if (item && typeof item.size === "number" && Number.isFinite(item.size)) {
             fileCount += 1;
@@ -731,6 +1361,19 @@ function updateBulkBar() {
             unknownCount += 1;
         }
     }
+    if (count === 1 && regFiles.length === 1) {
+        state.bulkSingleFile = regFiles[0];
+        el.bulkZipBtn.textContent = "Download";
+        el.bulkZipBtn.title = "Download " + regFiles[0].name;
+    } else {
+        state.bulkSingleFile = null;
+        el.bulkZipBtn.innerHTML = '<span><span class="bulk-zip-prefix">Download </span>ZIP</span>';
+        el.bulkZipBtn.title = "Download selected as ZIP";
+    }
+    if (el.bulkDiffBtn) {
+        el.bulkDiffBtn.hidden = !(count === 2 && regFiles.length === 2);
+    }
+
     let summary;
     let title;
     if (dirCount === 0 && unknownCount === 0) {
