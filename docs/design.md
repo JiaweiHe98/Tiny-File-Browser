@@ -1,6 +1,6 @@
 # Tiny File Browser — Design Document
 
-> **Baseline Version:** `v2.2.1` (single source of truth: `VERSION`)  
+> **Baseline Version:** `v2.2.2` (single source of truth: `VERSION`)  
 > **Status:** Stable Entry Point — Detailed living specifications live under `docs/architecture/`.
 
 This document serves as the permanent top-level entry point to Tiny File Browser's architecture so external bookmarks remain stable while each subsystem evolves in its own living document.

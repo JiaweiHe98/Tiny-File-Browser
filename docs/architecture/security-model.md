@@ -1,6 +1,6 @@
 # Security Model & Trust Boundary
 
-> **Baseline:** `v2.2.1`  
+> **Baseline:** `v2.2.2`  
 > **Scope:** Plain-HTTP over VPN trust boundary, network binding, two-tier symlink confinement, CSRF, token auth, read-only enforcement, sandboxing, atomic writes, and zero-outbound-network guarantees.
 
 ---

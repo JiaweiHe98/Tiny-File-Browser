@@ -1,6 +1,6 @@
 # Frontend UI & Responsive Architecture
 
-> **Baseline:** `v2.2.1`  
+> **Baseline:** `v2.2.2`  
 > **Scope:** Current SPA static asset inventory, subsystem design, responsive/theme invariants, and z-index / top-layer contract.
 
 ---

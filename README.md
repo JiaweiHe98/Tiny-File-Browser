@@ -1,6 +1,6 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.2.1`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.2.2`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 [Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
@@ -178,16 +178,19 @@ PYTHONPATH=src python3 -m tfb --root . --bind 127.0.0.1 --port 8000
 npm ci
 
 # Rebuild standalone single-file file_browser.py
-python3 scripts/build.py
+python3 -BP scripts/build.py
 
 # Verify file_browser.py matches src/tfb/ and VERSION
-python3 scripts/build.py --check
+python3 -BP scripts/build.py --check
 
 # Print per-module and frontend compression breakdown
-python3 scripts/build.py --stats
+python3 -BP scripts/build.py --stats
 
-# Run full test suite (unit, integration, HTTP gzip/ETag, stdin CLI & Playwright E2E in tests/test_e2e_browser.py)
-python3 -m unittest test_file_browser.py
+# Run unified verification gate (guardrails, test integrity, build check, JS syntax & Playwright E2E with 0 skipped)
+python3 -BP scripts/verify.py --full
+
+# Run full test suite directly (unit, integration, HTTP gzip/ETag, stdin CLI, security matrix & Playwright E2E)
+python3 -BP -m unittest test_file_browser.py
 ```
 
 ---
@@ -202,4 +205,4 @@ python3 -m unittest test_file_browser.py
 - [v2.1.3 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
 - [v2.1.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan (Archived)](docs/archive/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`)

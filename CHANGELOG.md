@@ -5,6 +5,29 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.2] - 2026-12-27
+
+### Added
+- **Living Documentation Architecture & Governance Registries (`docs/`):**
+  - Added `docs/README.md` (master index, task-routing guide, Information Ownership Table, and `docs/screenshots/` catalog), 6 subsystem specs under `docs/architecture/` (`overview.md`, `backend-and-api.md`, `frontend-ui.md`, `security-model.md`, `build-and-budget.md`, `dev-test-workflow.md`), machine-readable `docs/architecture/budgets.json` (artifact ceilings, Antigravity byte/line caps, and test floors), and `docs/waivers.json` (canonical Human-approved exception registry).
+  - Archived 5 historical plan/upgrade docs verbatim into `docs/archive/` (`improvement-plan.md`, `upgrade-v2.1.0.md`, `upgrade-v2.1.3.md`, `upgrade-v2.2.0.md`, `upgrade-v2.2.1.md`) and slimmed `docs/design.md` into a stable permanent entry point.
+- **Zero-Duplication Dual-Layer Scoped Rules (`AGENTS.md`, `.agents/rules/`):**
+  - Added 5 single-source directory guides (`src/tfb/AGENTS.md`, `src/tfb/static/AGENTS.md`, `tests/AGENTS.md`, `scripts/AGENTS.md`, `docs/AGENTS.md`) paired with 6 flat `.agents/rules/*.md` `trigger: glob` thin wrappers (`@[label](path)` inline includes plus `agent-framework.md`).
+- **Modern `.agents/skills/` Workflow Runbooks (6 Skills + 4 Templates):**
+  - Added `verify-project`, `dev-feature` (with `references/handoff-manifest.md`), `independent-testing` (with `traceability-matrix.md`, `defect-report.md`, `evidence-report.md`), `release-version`, `regenerate-screenshots`, and `maintain-docs`.
+- **Anti-Erosion Tooling Scripts, Native Hooks & CI (`scripts/`, `.agents/hooks.json`, `.github/`):**
+  - Added pure-stdlib `scripts/check_guardrails.py`, 5-mode `scripts/check_test_integrity.py` (`static`, `dev-diff`, `test-diff`, `dev-provenance`, `governance-audit`), programmatic `scripts/verify.py` (custom `unittest.TestResult`, exact AST test-ID set inclusion, symlink-overlay `--run-from-ref`, JSON receipts), deterministic Playwright `scripts/generate_screenshots.py`, and Antigravity `SessionStart`/`PreToolUse` `scripts/guard_hook.py` registered in `.agents/hooks.json`.
+  - Added `.github/workflows/ci.yml` (`verify-full`, `integrity-audit` with PR source-branch gate & Git DAG provenance, and per-commit `governance-audit`), `.github/CODEOWNERS`, and `.github/pull_request_template.md`.
+- **Independent Test Suite Additions (Phase 5 PR #11 on permanent `test` branch):**
+  - Added `tests/test_agent_framework.py` (22 self-tests covering guardrails, all 5 integrity modes, live `.agents/hooks.json` execution from `cwd=.agents/`, and strict `verify.py` enforcement).
+  - Added the canonical `/_tfb/*` `EndpointSecurityMatrixTests` in `tests/test_ws_security_cli.py` (verifying auth, CSRF, read-only, confinement, and the `POST /_tfb/api/archive` read-only-safe exception) and Playwright zero-outbound-network request guard in `tests/test_e2e_browser.py` (`24` E2E tests total).
+
+### Changed / Documentation
+- **Zero functional or runtime code changes:** Runtime logic (`src/tfb/*.py`), HTML, CSS, JS, and `scripts/build.py` remained strictly frozen (runtime code modularization is deferred to `v2.2.3`). Only version strings in `VERSION`, `src/tfb/config.py`, and `src/tfb/http_handler.py` docstring were synchronized (`2.2.1` -> `2.2.2`), and `file_browser.py` was deterministically rebuilt (`ShellAsset.plain` differs strictly in `v2.2.1` -> `v2.2.2`).
+- **4-role governance & permanent 3-branch workflow (`main`, `dev`, `test`):** Replaced the single-`dev` workflow in root `AGENTS.md` with mathematically disjoint path ownership, Two-Pass separated Dev/Test conversations, Merge-Commit-only PRs, and `.gitignore` hygiene (`.agents/teamwork/`, `.agents/scratch/`, `.agents/*.local.*`).
+- **Hardened `package.json` & decoupled `tests/`:** Upgraded `package.json` scripts to `python3 -BP` (keeping `devDependencies` strictly pinned to `esbuild@0.28.2`); decoupled hardcoded version/budget strings across `tests/__init__.py`, `tests/helpers.py`, `tests/test_fs_multipart.py`, `tests/test_frontend_build_and_http.py`, and `tests/test_e2e_browser.py` (total suite: `113` tests, `0 skipped`).
+- Regenerated and visually inspected all 4 `1280×800` screenshots in `docs/screenshots/` via `scripts/generate_screenshots.py` against the rebuilt `v2.2.2` bundle (`file_browser.py`: `252.1 KB` / `258,196 B` disk, `5,657 lines`, `93.8 KB` / `96,072 B` `gzip -9` wire; cold shell: `51.8 KB` / `53,018 B` gzipped).
+
 ## [2.2.1] - 2026-12-26
 
 ### Added

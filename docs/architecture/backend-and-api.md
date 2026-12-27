@@ -1,6 +1,6 @@
 # Backend Modules & HTTP/WS API Specification
 
-> **Baseline:** `v2.2.1`  
+> **Baseline:** `v2.2.2`  
 > **Scope:** Exact 14-module backend inventory under `src/tfb/`, flat bundled namespace rules, HTTP/1.1 transport/caching, complete `/_tfb/*` endpoint contract, and WebSocket / filesystem watcher lifecycle.
 
 ---
