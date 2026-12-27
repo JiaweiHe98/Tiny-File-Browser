@@ -4,362 +4,362 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import tempfile
 
 from .e2e_harness import E2EBaseCase
 
 
 class E2EViewsDndTests(E2EBaseCase):
     def test_select_all_indeterminate_shift_clamp_escape_and_honest_sizing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
-            root = Path(tmp)
-            outside_file = Path(outside_tmp) / "secret.txt"
-            outside_file.write_text("X" * 9999, encoding="utf-8")
-            (root / "dir_a").mkdir()
-            (root / "dir_empty").mkdir()
-            (root / "a_file.txt").write_text("hello", encoding="utf-8")  # 5 B
-            (root / "b_empty.txt").write_bytes(b"")  # 0 B
-            (root / "c_file.txt").write_text("world!", encoding="utf-8")  # 6 B
-            os.symlink("missing_target", root / "d_broken")
-            os.symlink(str(outside_file), root / "e_escaped")
+        tmp = self._make_temp_dir()
+        outside_tmp = self._make_temp_dir()
+        root = Path(tmp)
+        outside_file = Path(outside_tmp) / "secret.txt"
+        outside_file.write_text("X" * 9999, encoding="utf-8")
+        (root / "dir_a").mkdir()
+        (root / "dir_empty").mkdir()
+        (root / "a_file.txt").write_text("hello", encoding="utf-8")  # 5 B
+        (root / "b_empty.txt").write_bytes(b"")  # 0 B
+        (root / "c_file.txt").write_text("world!", encoding="utf-8")  # 6 B
+        os.symlink("missing_target", root / "d_broken")
+        os.symlink(str(outside_file), root / "e_escaped")
 
-            srv = self._start_bundle_server(root)
-            page = self._open_page(viewport=(1280, 800))
-            page.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(page)
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
 
-            def _sa() -> dict[str, bool]:
-                return page.evaluate(
-                    "() => { const s = document.getElementById('select-all'); return { checked: s.checked, ind: s.indeterminate }; }"
-                )
+        def _sa() -> dict[str, bool]:
+            return page.evaluate(
+                "() => { const s = document.getElementById('select-all'); return { checked: s.checked, ind: s.indeterminate }; }"
+            )
 
-            def _row_cb(name: str):
-                return page.locator(f'input[aria-label="Select {name}"]')
+        def _row_cb(name: str):
+            return page.locator(f'input[aria-label="Select {name}"]')
 
-            # Initial indeterminate state & footer mixed stats
-            self.assertEqual(_sa(), {"checked": False, "ind": False})
-            footer_mixed = page.locator("#footer-stats").text_content() or ""
-            self.assertEqual(footer_mixed, "7 items (2 folders, 3 files: 11 B, 2 other)")
+        # Initial indeterminate state & footer mixed stats
+        self.assertEqual(_sa(), {"checked": False, "ind": False})
+        footer_mixed = page.locator("#footer-stats").text_content() or ""
+        self.assertEqual(footer_mixed, "7 items (2 folders, 3 files: 11 B, 2 other)")
 
-            # Single select -> indeterminate; pure folder
-            _row_cb("dir_a").click()
-            self.assertEqual(_sa(), {"checked": False, "ind": True})
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (1 folder)")
-            self.assertIn("folder sizes are not calculated", page.locator("#bulk-summary").get_attribute("title") or "")
+        # Single select -> indeterminate; pure folder
+        _row_cb("dir_a").click()
+        self.assertEqual(_sa(), {"checked": False, "ind": True})
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (1 folder)")
+        self.assertIn("folder sizes are not calculated", page.locator("#bulk-summary").get_attribute("title") or "")
 
-            # Folder + file mix -> never show partial byte sum in main text
-            _row_cb("a_file.txt").click()
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 folder, 1 file)")
-            mixed_title = page.locator("#bulk-summary").get_attribute("title") or ""
-            self.assertIn("2 selected (1 folder, 1 file)", mixed_title)
-            self.assertIn("1 file: 5 B", mixed_title)
+        # Folder + file mix -> never show partial byte sum in main text
+        _row_cb("a_file.txt").click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 folder, 1 file)")
+        mixed_title = page.locator("#bulk-summary").get_attribute("title") or ""
+        self.assertIn("2 selected (1 folder, 1 file)", mixed_title)
+        self.assertIn("1 file: 5 B", mixed_title)
 
-            # Dropdown-first Escape: open row menu, 1st Escape closes menu keeping selection, 2nd clears selection
-            page.click('button[aria-label="Actions for a_file.txt"]')
-            page.wait_for_selector("#row-menu:not([hidden])")
-            page.keyboard.press("Escape")
-            self.assertTrue(page.locator("#row-menu").is_hidden())
-            self.assertTrue(page.locator("#bulk-bar").is_visible())
-            page.keyboard.press("Escape")
-            self.assertTrue(page.locator("#bulk-bar").is_hidden())
-            self.assertEqual(_sa(), {"checked": False, "ind": False})
+        # Dropdown-first Escape: open row menu, 1st Escape closes menu keeping selection, 2nd clears selection
+        page.click('button[aria-label="Actions for a_file.txt"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.keyboard.press("Escape")
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        self.assertTrue(page.locator("#bulk-bar").is_visible())
+        page.keyboard.press("Escape")
+        self.assertTrue(page.locator("#bulk-bar").is_hidden())
+        self.assertEqual(_sa(), {"checked": False, "ind": False})
 
-            # Pure 0 B empty file
-            _row_cb("b_empty.txt").click()
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (0 B)")
-            self.assertEqual(page.locator("#bulk-summary").get_attribute("title"), "1 selected (0 B)")
+        # Pure 0 B empty file
+        _row_cb("b_empty.txt").click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (0 B)")
+        self.assertEqual(page.locator("#bulk-summary").get_attribute("title"), "1 selected (0 B)")
 
-            # Pure measurable files
-            _row_cb("a_file.txt").click()
-            _row_cb("c_file.txt").click()
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "3 selected (11 B)")
-            page.click("#bulk-clear-btn")
+        # Pure measurable files
+        _row_cb("a_file.txt").click()
+        _row_cb("c_file.txt").click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "3 selected (11 B)")
+        page.click("#bulk-clear-btn")
 
-            # Single broken symlink, broken + file, escaped + file (no external size leak)
-            _row_cb("d_broken").click()
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (1 other)")
-            _row_cb("a_file.txt").click()
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 file, 1 other)")
-            _row_cb("d_broken").click()
-            _row_cb("e_escaped").click()
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 file, 1 other)")
-            esc_title = page.locator("#bulk-summary").get_attribute("title") or ""
-            self.assertNotIn("9.8 KB", esc_title)
-            self.assertIn("1 file: 5 B", esc_title)
-            page.click("#bulk-clear-btn")
+        # Single broken symlink, broken + file, escaped + file (no external size leak)
+        _row_cb("d_broken").click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (1 other)")
+        _row_cb("a_file.txt").click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 file, 1 other)")
+        _row_cb("d_broken").click()
+        _row_cb("e_escaped").click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 file, 1 other)")
+        esc_title = page.locator("#bulk-summary").get_attribute("title") or ""
+        self.assertNotIn("9.8 KB", esc_title)
+        self.assertIn("1 file: 5 B", esc_title)
+        page.click("#bulk-clear-btn")
 
-            # Manually select all visible -> checked=true, ind=false; uncheck 1 -> ind=true
-            all_names = ["dir_a", "dir_empty", "a_file.txt", "b_empty.txt", "c_file.txt", "d_broken", "e_escaped"]
-            for n in all_names:
-                _row_cb(n).click()
-            self.assertEqual(_sa(), {"checked": True, "ind": False})
-            _row_cb("c_file.txt").click()
-            self.assertEqual(_sa(), {"checked": False, "ind": True})
-            page.click("#bulk-clear-btn")
+        # Manually select all visible -> checked=true, ind=false; uncheck 1 -> ind=true
+        all_names = ["dir_a", "dir_empty", "a_file.txt", "b_empty.txt", "c_file.txt", "d_broken", "e_escaped"]
+        for n in all_names:
+            _row_cb(n).click()
+        self.assertEqual(_sa(), {"checked": True, "ind": False})
+        _row_cb("c_file.txt").click()
+        self.assertEqual(_sa(), {"checked": False, "ind": True})
+        page.click("#bulk-clear-btn")
 
-            # selectedMeta retention across filter hiding selected rows
-            _row_cb("dir_a").click()
-            _row_cb("a_file.txt").click()
-            page.fill("#filter-input", "c_file")
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 folder, 1 file)")
-            # Filter shrink + Shift+Click must not throw TypeError
-            _row_cb("c_file.txt").click(modifiers=["Shift"])
-            page.fill("#filter-input", "")
-            page.click("#bulk-clear-btn")
+        # selectedMeta retention across filter hiding selected rows
+        _row_cb("dir_a").click()
+        _row_cb("a_file.txt").click()
+        page.fill("#filter-input", "c_file")
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (1 folder, 1 file)")
+        # Filter shrink + Shift+Click must not throw TypeError
+        _row_cb("c_file.txt").click(modifiers=["Shift"])
+        page.fill("#filter-input", "")
+        page.click("#bulk-clear-btn")
 
-            # preserveScroll refresh prunes externally deleted file
-            _row_cb("a_file.txt").click()
-            _row_cb("c_file.txt").click()
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (11 B)")
-            (root / "c_file.txt").unlink()
-            page.click("#refresh-btn")
-            page.wait_for_function("() => !document.getElementById('file-tbody').textContent.includes('c_file.txt')")
-            self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (5 B)")
-            page.click("#bulk-clear-btn")
+        # preserveScroll refresh prunes externally deleted file
+        _row_cb("a_file.txt").click()
+        _row_cb("c_file.txt").click()
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "2 selected (11 B)")
+        (root / "c_file.txt").unlink()
+        page.click("#refresh-btn")
+        page.wait_for_function("() => !document.getElementById('file-tbody').textContent.includes('c_file.txt')")
+        self.assertEqual(page.locator("#bulk-summary").text_content(), "1 selected (5 B)")
+        page.click("#bulk-clear-btn")
 
-            # Folder-only view omits 0 B; empty folder shows 0 items & unchecked select-all
-            page.locator('.name-link:has-text("dir_a")').dblclick()
-            page.wait_for_url("**/dir_a")
-            self._wait_ready(page)
-            self.assertEqual(page.locator("#footer-stats").text_content(), "0 items")
-            self.assertEqual(_sa(), {"checked": False, "ind": False})
-            page.click("#back-btn")
-            page.wait_for_url(f"{srv.base_url}/")
-            (root / "folder_only_test").mkdir()
-            (root / "folder_only_test" / "sub1").mkdir()
-            (root / "folder_only_test" / "sub2").mkdir()
-            page.click("#refresh-btn")
-            page.wait_for_selector('.name-link:has-text("folder_only_test")')
-            page.locator('.name-link:has-text("folder_only_test")').dblclick()
-            page.wait_for_url("**/folder_only_test")
-            self._wait_ready(page)
-            self.assertEqual(page.locator("#footer-stats").text_content(), "2 items (2 folders)")
+        # Folder-only view omits 0 B; empty folder shows 0 items & unchecked select-all
+        page.locator('.name-link:has-text("dir_a")').dblclick()
+        page.wait_for_url("**/dir_a")
+        self._wait_ready(page)
+        self.assertEqual(page.locator("#footer-stats").text_content(), "0 items")
+        self.assertEqual(_sa(), {"checked": False, "ind": False})
+        page.click("#back-btn")
+        page.wait_for_url(f"{srv.base_url}/")
+        (root / "folder_only_test").mkdir()
+        (root / "folder_only_test" / "sub1").mkdir()
+        (root / "folder_only_test" / "sub2").mkdir()
+        page.click("#refresh-btn")
+        page.wait_for_selector('.name-link:has-text("folder_only_test")')
+        page.locator('.name-link:has-text("folder_only_test")').dblclick()
+        page.wait_for_url("**/folder_only_test")
+        self._wait_ready(page)
+        self.assertEqual(page.locator("#footer-stats").text_content(), "2 items (2 folders)")
 
     def test_v220_cold_start_2rtt_smart_zip_toggle_and_context_menus(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "workspace"
-            root.mkdir()
-            sub = root / "reports"
-            sub.mkdir()
-            for idx in range(1, 6):
-                (sub / f"q{idx}.pdf").write_bytes(b"%PDF-1.4\n")
-            (root / "a.txt").write_text("alpha", encoding="utf-8")
-            (root / "b.txt").write_text("beta", encoding="utf-8")
-            (root / "c.txt").write_text("gamma", encoding="utf-8")
-            (root / "d.txt").write_text("delta", encoding="utf-8")
-            srv = self._start_bundle_server(root)
+        tmp = self._make_temp_dir()
+        root = Path(tmp) / "workspace"
+        root.mkdir()
+        sub = root / "reports"
+        sub.mkdir()
+        for idx in range(1, 6):
+            (sub / f"q{idx}.pdf").write_bytes(b"%PDF-1.4\n")
+        (root / "a.txt").write_text("alpha", encoding="utf-8")
+        (root / "b.txt").write_text("beta", encoding="utf-8")
+        (root / "c.txt").write_text("gamma", encoding="utf-8")
+        (root / "d.txt").write_text("delta", encoding="utf-8")
+        srv = self._start_bundle_server(root)
 
-            # 1. Cold-start 2-RTT check + zero /_tfb/api/exif on boot
-            reqs: list[str] = []
-            page = self._open_page(viewport=(1280, 800))
-            page.on("request", lambda r: reqs.append(r.url))
-            page.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(page)
-            api_reqs = [u for u in reqs if "/_tfb/api/" in u]
-            self.assertEqual(len(api_reqs), 1, f"expected strictly 1 API RTT on cold boot: {api_reqs}")
-            self.assertIn("/_tfb/api/list?path=%2F&include_info=1", api_reqs[0])
-            for lazy_ep in ("/_tfb/api/exif", "/_tfb/api/thumb", "/_tfb/api/diff", "snippet=1"):
-                self.assertFalse(any(lazy_ep in u for u in reqs), f"unexpected eager call {lazy_ep}: {reqs}")
+        # 1. Cold-start 2-RTT check + zero /_tfb/api/exif on boot
+        reqs: list[str] = []
+        page = self._open_page(viewport=(1280, 800))
+        page.on("request", lambda r: reqs.append(r.url))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        api_reqs = [u for u in reqs if "/_tfb/api/" in u]
+        self.assertEqual(len(api_reqs), 1, f"expected strictly 1 API RTT on cold boot: {api_reqs}")
+        self.assertIn("/_tfb/api/list?path=%2F&include_info=1", api_reqs[0])
+        for lazy_ep in ("/_tfb/api/exif", "/_tfb/api/thumb", "/_tfb/api/diff", "snippet=1"):
+            self.assertFalse(any(lazy_ep in u for u in reqs), f"unexpected eager call {lazy_ep}: {reqs}")
 
-            # 2. Smart #bulk-bar: 1 folder -> Download ZIP, 1 regular file -> direct Download, >=2 -> smart ZIP
-            page.locator('input[aria-label="Select reports"]').click()
-            self.assertIn("ZIP", page.locator("#bulk-zip-btn").text_content() or "")
-            with page.expect_download() as dl_dir:
-                page.click("#bulk-zip-btn")
-            self.assertEqual(dl_dir.value.suggested_filename, "reports.zip")
-            page.click("#bulk-clear-btn")
+        # 2. Smart #bulk-bar: 1 folder -> Download ZIP, 1 regular file -> direct Download, >=2 -> smart ZIP
+        page.locator('input[aria-label="Select reports"]').click()
+        self.assertIn("ZIP", page.locator("#bulk-zip-btn").text_content() or "")
+        with page.expect_download() as dl_dir:
+            page.click("#bulk-zip-btn")
+        self.assertEqual(dl_dir.value.suggested_filename, "reports.zip")
+        page.click("#bulk-clear-btn")
 
-            page.locator('.name-link:has-text("reports")').dblclick()
-            page.wait_for_selector('.name-link:has-text("q1.pdf")')
-            cbs = page.locator("#file-tbody input[type='checkbox']")
-            cbs.nth(0).click()
-            self.assertEqual((page.locator("#bulk-zip-btn").text_content() or "").strip(), "Download")
-            with page.expect_download() as dl1:
-                page.click("#bulk-zip-btn")
-            self.assertEqual(dl1.value.suggested_filename, "q1.pdf")
+        page.locator('.name-link:has-text("reports")').dblclick()
+        page.wait_for_selector('.name-link:has-text("q1.pdf")')
+        cbs = page.locator("#file-tbody input[type='checkbox']")
+        cbs.nth(0).click()
+        self.assertEqual((page.locator("#bulk-zip-btn").text_content() or "").strip(), "Download")
+        with page.expect_download() as dl1:
+            page.click("#bulk-zip-btn")
+        self.assertEqual(dl1.value.suggested_filename, "q1.pdf")
 
-            cbs.nth(1).click()
-            self.assertIn("ZIP", page.locator("#bulk-zip-btn").text_content() or "")
-            with page.expect_download() as dl2:
-                page.click("#bulk-zip-btn")
-            self.assertRegex(dl2.value.suggested_filename, r"^reports_q1_q2_\d{8}-\d{4}\.zip$")
+        cbs.nth(1).click()
+        self.assertIn("ZIP", page.locator("#bulk-zip-btn").text_content() or "")
+        with page.expect_download() as dl2:
+            page.click("#bulk-zip-btn")
+        self.assertRegex(dl2.value.suggested_filename, r"^reports_q1_q2_\d{8}-\d{4}\.zip$")
 
-            cbs.nth(2).click()
-            cbs.nth(3).click()
-            cbs.nth(4).click()
-            with page.expect_download() as dl5:
-                page.click("#bulk-zip-btn")
-            self.assertRegex(dl5.value.suggested_filename, r"^reports_q1\+4more_\d{8}-\d{4}\.zip$")
-            self.assertNotIn("selection.zip", dl5.value.suggested_filename)
+        cbs.nth(2).click()
+        cbs.nth(3).click()
+        cbs.nth(4).click()
+        with page.expect_download() as dl5:
+            page.click("#bulk-zip-btn")
+        self.assertRegex(dl5.value.suggested_filename, r"^reports_q1\+4more_\d{8}-\d{4}\.zip$")
+        self.assertNotIn("selection.zip", dl5.value.suggested_filename)
 
-            # Recursive cross-directory ZIP download
-            page.click("#back-btn")
-            page.wait_for_selector('.name-link:has-text("a.txt")')
-            page.check("#recursive-toggle")
-            page.fill("#filter-input", "q")
-            page.wait_for_selector('.name-link:has-text("q5.pdf")')
-            page.check("#select-all")
-            with page.expect_download() as dlr:
-                page.click("#bulk-zip-btn")
-            self.assertRegex(dlr.value.suggested_filename, r"^reports_q1\+4more_\d{8}-\d{4}\.zip$")
-            page.fill("#filter-input", "")
-            page.uncheck("#recursive-toggle")
-            page.click("#bulk-clear-btn")
+        # Recursive cross-directory ZIP download
+        page.click("#back-btn")
+        page.wait_for_selector('.name-link:has-text("a.txt")')
+        page.check("#recursive-toggle")
+        page.fill("#filter-input", "q")
+        page.wait_for_selector('.name-link:has-text("q5.pdf")')
+        page.check("#select-all")
+        with page.expect_download() as dlr:
+            page.click("#bulk-zip-btn")
+        self.assertRegex(dlr.value.suggested_filename, r"^reports_q1\+4more_\d{8}-\d{4}\.zip$")
+        page.fill("#filter-input", "")
+        page.uncheck("#recursive-toggle")
+        page.click("#bulk-clear-btn")
 
-            # 3. Toggleable '...' row menu (aria-expanded + .menu-open)
-            page.wait_for_selector('button[aria-label="Actions for a.txt"]')
-            more_btn = page.locator('button[aria-label="Actions for a.txt"]')
-            more_btn.click()
-            page.wait_for_selector("#row-menu:not([hidden])")
-            self.assertEqual(more_btn.get_attribute("aria-expanded"), "true")
-            self.assertTrue(page.locator("#file-tbody tr:has-text('a.txt')").evaluate("el => el.classList.contains('menu-open')"))
-            more_btn.click()
-            self.assertTrue(page.locator("#row-menu").is_hidden())
-            self.assertEqual(more_btn.get_attribute("aria-expanded"), "false")
-            self.assertFalse(page.locator("#file-tbody tr:has-text('a.txt')").evaluate("el => el.classList.contains('menu-open')"))
+        # 3. Toggleable '...' row menu (aria-expanded + .menu-open)
+        page.wait_for_selector('button[aria-label="Actions for a.txt"]')
+        more_btn = page.locator('button[aria-label="Actions for a.txt"]')
+        more_btn.click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        self.assertEqual(more_btn.get_attribute("aria-expanded"), "true")
+        self.assertTrue(page.locator("#file-tbody tr:has-text('a.txt')").evaluate("el => el.classList.contains('menu-open')"))
+        more_btn.click()
+        self.assertTrue(page.locator("#row-menu").is_hidden())
+        self.assertEqual(more_btn.get_attribute("aria-expanded"), "false")
+        self.assertFalse(page.locator("#file-tbody tr:has-text('a.txt')").evaluate("el => el.classList.contains('menu-open')"))
 
-            # 4. Smart right-click context menu: single-row, bulk mode, unselected row, bottom-right clamp, inputs untouched
-            row_a = page.locator("#file-tbody tr:has-text('a.txt')")
-            row_a.click(button="right")
-            page.wait_for_selector("#row-menu:not([hidden])")
-            self.assertIn("Preview", page.locator("#row-menu").text_content() or "")
-            page.keyboard.press("Escape")
+        # 4. Smart right-click context menu: single-row, bulk mode, unselected row, bottom-right clamp, inputs untouched
+        row_a = page.locator("#file-tbody tr:has-text('a.txt')")
+        row_a.click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        self.assertIn("Preview", page.locator("#row-menu").text_content() or "")
+        page.keyboard.press("Escape")
 
-            # Select 2 rows (a.txt, b.txt) -> right-click selected row shows Bulk Context Menu
-            row_a.locator("input[type='checkbox']").click()
-            page.locator("#file-tbody tr:has-text('b.txt') input[type='checkbox']").click()
-            row_a.click(button="right")
-            page.wait_for_selector("#row-menu:not([hidden])")
-            bulk_menu_text = page.locator("#row-menu").text_content() or ""
-            for expected in ("2 selected", "Download ZIP", "Move...", "Copy...", "Delete", "Clear selection"):
-                self.assertIn(expected, bulk_menu_text)
+        # Select 2 rows (a.txt, b.txt) -> right-click selected row shows Bulk Context Menu
+        row_a.locator("input[type='checkbox']").click()
+        page.locator("#file-tbody tr:has-text('b.txt') input[type='checkbox']").click()
+        row_a.click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        bulk_menu_text = page.locator("#row-menu").text_content() or ""
+        for expected in ("2 selected", "Download ZIP", "Move...", "Copy...", "Delete", "Clear selection"):
+            self.assertIn(expected, bulk_menu_text)
 
-            # Right-click unselected row (c.txt) outside the open menu shows single-row menu
-            page.locator("#file-tbody tr:has-text('c.txt')").click(button="right", position={"x": 200, "y": 16})
-            page.wait_for_selector("#row-menu:not([hidden])")
-            self.assertNotIn("2 selected", page.locator("#row-menu").text_content() or "")
-            self.assertIn("Rename", page.locator("#row-menu").text_content() or "")
+        # Right-click unselected row (c.txt) outside the open menu shows single-row menu
+        page.locator("#file-tbody tr:has-text('c.txt')").click(button="right", position={"x": 200, "y": 16})
+        page.wait_for_selector("#row-menu:not([hidden])")
+        self.assertNotIn("2 selected", page.locator("#row-menu").text_content() or "")
+        self.assertIn("Rename", page.locator("#row-menu").text_content() or "")
 
-            # Edge clamp check
-            menu_box = page.locator("#row-menu").bounding_box()
-            assert menu_box
-            self.assertLessEqual(menu_box["x"] + menu_box["width"], 1280)
-            self.assertLessEqual(menu_box["y"] + menu_box["height"], 800)
+        # Edge clamp check
+        menu_box = page.locator("#row-menu").bounding_box()
+        assert menu_box
+        self.assertLessEqual(menu_box["x"] + menu_box["width"], 1280)
+        self.assertLessEqual(menu_box["y"] + menu_box["height"], 800)
 
-            # Input right-click does NOT open #row-menu
-            page.click("#filter-input", button="right")
-            self.assertTrue(page.locator("#row-menu").is_hidden())
+        # Input right-click does NOT open #row-menu
+        page.click("#filter-input", button="right")
+        self.assertTrue(page.locator("#row-menu").is_hidden())
 
-            # Read-only bulk right-click hides write actions
-            ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
-            ro_page = self._open_page(viewport=(1280, 800))
-            ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(ro_page)
-            ro_cbs = ro_page.locator("#file-tbody input[type='checkbox']")
-            ro_cbs.nth(1).click()
-            ro_cbs.nth(2).click()
-            ro_page.locator("#file-tbody tr").nth(1).click(button="right")
-            ro_page.wait_for_selector("#row-menu:not([hidden])")
-            ro_text = ro_page.locator("#row-menu").text_content() or ""
-            self.assertIn("Download ZIP", ro_text)
-            self.assertIn("Clear selection", ro_text)
-            for forbidden in ("Move...", "Copy...", "Delete"):
-                self.assertNotIn(forbidden, ro_text)
+        # Read-only bulk right-click hides write actions
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800))
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_cbs = ro_page.locator("#file-tbody input[type='checkbox']")
+        ro_cbs.nth(1).click()
+        ro_cbs.nth(2).click()
+        ro_page.locator("#file-tbody tr").nth(1).click(button="right")
+        ro_page.wait_for_selector("#row-menu:not([hidden])")
+        ro_text = ro_page.locator("#row-menu").text_content() or ""
+        self.assertIn("Download ZIP", ro_text)
+        self.assertIn("Clear selection", ro_text)
+        for forbidden in ("Move...", "Copy...", "Delete"):
+            self.assertNotIn(forbidden, ro_text)
 
     def test_v220_interactive_picker_dialog_and_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "workspace"
-            root.mkdir()
-            (root / "src").mkdir()
-            (root / "src" / "nested").mkdir()
-            (root / "dest").mkdir()
-            (root / "dest" / "conflict.txt").write_text("existing", encoding="utf-8")
-            (root / "conflict.txt").write_text("incoming", encoding="utf-8")
-            (root / "note.txt").write_text("hello", encoding="utf-8")
-            srv = self._start_bundle_server(root)
+        tmp = self._make_temp_dir()
+        root = Path(tmp) / "workspace"
+        root.mkdir()
+        (root / "src").mkdir()
+        (root / "src" / "nested").mkdir()
+        (root / "dest").mkdir()
+        (root / "dest" / "conflict.txt").write_text("existing", encoding="utf-8")
+        (root / "conflict.txt").write_text("incoming", encoding="utf-8")
+        (root / "note.txt").write_text("hello", encoding="utf-8")
+        srv = self._start_bundle_server(root)
 
-            page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
-            page.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(page)
+        page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
 
-            # Move same-dir disabled; select dest -> CTA updates; deselect -> reverts; live conflict
-            page.locator('button[aria-label="Actions for conflict.txt"]').click()
-            page.locator('#row-menu .menu-item:has-text("Move...")').click()
-            page.wait_for_selector("#picker-dialog[open]")
-            page.wait_for_selector("#picker-status:has-text('Already in this folder')")
-            self.assertTrue(page.locator("#picker-submit-btn").is_disabled())
+        # Move same-dir disabled; select dest -> CTA updates; deselect -> reverts; live conflict
+        page.locator('button[aria-label="Actions for conflict.txt"]').click()
+        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        page.wait_for_selector("#picker-status:has-text('Already in this folder')")
+        self.assertTrue(page.locator("#picker-submit-btn").is_disabled())
 
-            dest_row = page.locator('.picker-row[data-path="/dest"]')
-            dest_row.click()
-            self.assertEqual(page.locator("#picker-submit-btn").text_content(), 'Move to "dest"')
-            self.assertFalse(page.locator("#picker-submit-btn").is_disabled())
-            # Click submit -> backend 409 keeps picker open inline!
-            page.click("#picker-submit-btn")
-            page.wait_for_selector('#picker-status.error:has-text("already exists")')
-            self.assertTrue(page.evaluate("() => document.getElementById('picker-dialog').open"))
+        dest_row = page.locator('.picker-row[data-path="/dest"]')
+        dest_row.click()
+        self.assertEqual(page.locator("#picker-submit-btn").text_content(), 'Move to "dest"')
+        self.assertFalse(page.locator("#picker-submit-btn").is_disabled())
+        # Click submit -> backend 409 keeps picker open inline!
+        page.click("#picker-submit-btn")
+        page.wait_for_selector('#picker-status.error:has-text("already exists")')
+        self.assertTrue(page.evaluate("() => document.getElementById('picker-dialog').open"))
 
-            # Enter dest via trailing chevron -> live conflict disables Move here
-            dest_row.locator(".picker-enter-btn").click()
-            page.wait_for_selector(".picker-empty")
-            self.assertTrue(page.locator("#picker-submit-btn").is_disabled())
-            self.assertIn("already exists", page.locator("#picker-status").text_content() or "")
+        # Enter dest via trailing chevron -> live conflict disables Move here
+        dest_row.locator(".picker-enter-btn").click()
+        page.wait_for_selector(".picker-empty")
+        self.assertTrue(page.locator("#picker-submit-btn").is_disabled())
+        self.assertIn("already exists", page.locator("#picker-status").text_content() or "")
 
-            # Ctrl+L invalid path stays open with error; layered Escape exits path edit first
-            page.keyboard.press("Control+l")
-            page.wait_for_selector("#picker-path-form:not([hidden])")
-            page.fill("#picker-path-input", "/does-not-exist")
-            page.locator("#picker-path-input").press("Enter")
-            page.wait_for_selector("#picker-status.error")
-            page.keyboard.press("Escape")
-            self.assertTrue(page.locator("#picker-path-form").is_hidden())
-            self.assertTrue(page.evaluate("() => document.getElementById('picker-dialog').open"))
+        # Ctrl+L invalid path stays open with error; layered Escape exits path edit first
+        page.keyboard.press("Control+l")
+        page.wait_for_selector("#picker-path-form:not([hidden])")
+        page.fill("#picker-path-input", "/does-not-exist")
+        page.locator("#picker-path-input").press("Enter")
+        page.wait_for_selector("#picker-status.error")
+        page.keyboard.press("Escape")
+        self.assertTrue(page.locator("#picker-path-form").is_hidden())
+        self.assertTrue(page.evaluate("() => document.getElementById('picker-dialog').open"))
 
-            # Backspace navigates up; inline + New folder auto-selects; layered Escape closes mkdir only
-            page.keyboard.press("Backspace")
-            page.wait_for_function("() => document.getElementById('picker-dest').textContent.endsWith(': /')")
-            page.click("#picker-mkdir-btn")
-            page.wait_for_selector("#picker-mkdir-form:not([hidden])")
-            page.keyboard.press("Escape")
-            self.assertTrue(page.locator("#picker-mkdir-form").is_hidden())
-            self.assertTrue(page.evaluate("() => document.getElementById('picker-dialog').open"))
+        # Backspace navigates up; inline + New folder auto-selects; layered Escape closes mkdir only
+        page.keyboard.press("Backspace")
+        page.wait_for_function("() => document.getElementById('picker-dest').textContent.endsWith(': /')")
+        page.click("#picker-mkdir-btn")
+        page.wait_for_selector("#picker-mkdir-form:not([hidden])")
+        page.keyboard.press("Escape")
+        self.assertTrue(page.locator("#picker-mkdir-form").is_hidden())
+        self.assertTrue(page.evaluate("() => document.getElementById('picker-dialog').open"))
 
-            page.click("#picker-mkdir-btn")
-            page.fill("#picker-mkdir-input", "created_here")
-            page.click("#picker-mkdir-submit")
-            page.wait_for_selector('.picker-row.is-selected[data-path="/created_here"]')
-            page.click("#picker-submit-btn")
-            page.wait_for_function("() => !document.getElementById('picker-dialog').open")
-            page.wait_for_selector("#toast-container .toast:has-text('Moved 1 item to /created_here')")
-            self.assertTrue((root / "created_here" / "conflict.txt").exists())
+        page.click("#picker-mkdir-btn")
+        page.fill("#picker-mkdir-input", "created_here")
+        page.click("#picker-mkdir-submit")
+        page.wait_for_selector('.picker-row.is-selected[data-path="/created_here"]')
+        page.click("#picker-submit-btn")
+        page.wait_for_function("() => !document.getElementById('picker-dialog').open")
+        page.wait_for_selector("#toast-container .toast:has-text('Moved 1 item to /created_here')")
+        self.assertTrue((root / "created_here" / "conflict.txt").exists())
 
-            # Self-nesting disabled for real dir; Copy same-dir allowed with exact "Copied" grammar
-            page.locator('button[aria-label="Actions for src"]').click()
-            page.locator('#row-menu .menu-item:has-text("Move...")').click()
-            page.wait_for_selector("#picker-dialog[open]")
-            page.wait_for_selector('.picker-row[data-path="/src"]')
-            self.assertIn("Selected", page.locator('.picker-row[data-path="/src"]').text_content() or "")
-            self.assertTrue(page.locator('.picker-row[data-path="/src"]').evaluate("el => el.classList.contains('is-disabled')"))
-            page.click("#picker-cancel-btn")
+        # Self-nesting disabled for real dir; Copy same-dir allowed with exact "Copied" grammar
+        page.locator('button[aria-label="Actions for src"]').click()
+        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        page.wait_for_selector('.picker-row[data-path="/src"]')
+        self.assertIn("Selected", page.locator('.picker-row[data-path="/src"]').text_content() or "")
+        self.assertTrue(page.locator('.picker-row[data-path="/src"]').evaluate("el => el.classList.contains('is-disabled')"))
+        page.click("#picker-cancel-btn")
 
-            page.locator('button[aria-label="Actions for note.txt"]').click()
-            page.locator('#row-menu .menu-item:has-text("Copy...")').click()
-            page.wait_for_selector("#picker-dialog[open]")
-            page.wait_for_function("() => document.getElementById('picker-dest').textContent.endsWith(': /')")
-            self.assertFalse(page.locator("#picker-submit-btn").is_disabled())
-            page.click("#picker-submit-btn")
-            page.wait_for_selector("#toast-container .toast:has-text('Copied 1 item to /')")
-            self.assertNotIn("Copyd", page.locator("#toast-container").text_content() or "")
-            self.assertTrue((root / "note (1).txt").exists())
+        page.locator('button[aria-label="Actions for note.txt"]').click()
+        page.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        page.wait_for_function("() => document.getElementById('picker-dest').textContent.endsWith(': /')")
+        self.assertFalse(page.locator("#picker-submit-btn").is_disabled())
+        page.click("#picker-submit-btn")
+        page.wait_for_selector("#toast-container .toast:has-text('Copied 1 item to /')")
+        self.assertNotIn("Copyd", page.locator("#toast-container").text_content() or "")
+        self.assertTrue((root / "note (1).txt").exists())
 
-            # Mobile 360x640 + dark mode overflow check
-            mob = self._open_page(viewport=(360, 640), color_scheme="dark")
-            mob.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(mob)
-            mob.locator('button[aria-label="Actions for note.txt"]').click()
-            mob.locator('#row-menu .menu-item:has-text("Copy...")').click()
-            mob.wait_for_selector("#picker-dialog[open]")
-            ov = mob.evaluate("() => { const d = document.getElementById('picker-dialog'); return d.scrollWidth <= d.clientWidth + 1; }")
-            self.assertTrue(ov, "picker overflowed horizontally at 360px")
+        # Mobile 360x640 + dark mode overflow check
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('button[aria-label="Actions for note.txt"]').click()
+        mob.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        mob.wait_for_selector("#picker-dialog[open]")
+        ov = mob.evaluate("() => { const d = document.getElementById('picker-dialog'); return d.scrollWidth <= d.clientWidth + 1; }")
+        self.assertTrue(ov, "picker overflowed horizontally at 360px")
 
     def test_v221_picker_zero_jump_and_sha_bar_zero_shift(self) -> None:
         import struct

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import tempfile
 
 from .e2e_harness import E2EBaseCase, _is_allowed_browser_request_url
 
@@ -19,15 +18,15 @@ class E2EPreviewDiffTests(E2EBaseCase):
             b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
             b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
         )
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / long_txt).write_text("preview header layout check\n", encoding="utf-8")
-            (root / long_png).write_bytes(tiny_png)
-            srv = self._start_bundle_server(root)
+        tmp = self._make_temp_dir()
+        root = Path(tmp)
+        (root / long_txt).write_text("preview header layout check\n", encoding="utf-8")
+        (root / long_png).write_bytes(tiny_png)
+        srv = self._start_bundle_server(root)
 
-            def _metrics(pg) -> dict[str, object]:
-                return pg.evaluate(
-                    """() => {
+        def _metrics(pg) -> dict[str, object]:
+            return pg.evaluate(
+                """() => {
                         const dlg = document.getElementById('preview-dialog');
                         const dRect = dlg.getBoundingClientRect();
                         const tg = dlg.querySelector('.modal-title-group').getBoundingClientRect();
@@ -65,47 +64,47 @@ class E2EPreviewDiffTests(E2EBaseCase):
                             maxCenterDiff: Math.max(...centers) - Math.min(...centers),
                         };
                     }"""
-                )
+            )
 
-            # Desktop check: 1280x800 and 900x600 for both long .txt and long .png
-            for vp in ((1280, 800), (900, 600)):
-                page = self._open_page(viewport=vp)
-                page.goto(f"{srv.base_url}/", wait_until="networkidle")
-                self._wait_ready(page)
+        # Desktop check: 1280x800 and 900x600 for both long .txt and long .png
+        for vp in ((1280, 800), (900, 600)):
+            page = self._open_page(viewport=vp)
+            page.goto(f"{srv.base_url}/", wait_until="networkidle")
+            self._wait_ready(page)
 
-                for fname, wait_sel in ((long_txt, "#preview-edit-btn:not([hidden])"), (long_png, "#preview-image")):
-                    page.locator(f'.name-link[title="{fname}"]').dblclick()
-                    page.wait_for_selector("#preview-dialog[open]")
-                    page.wait_for_selector(wait_sel)
-                    self._wait_raf(page, 2)
-                    m = _metrics(page)
-                    self.assertEqual(m["titleAttr"], fname)
-                    self.assertGreater(m["titleScrollW"], m["titleClientW"], f"expected ellipsis at {vp} for {fname}")
-                    self.assertLess(m["titleH"], 28, f"expected single-line title at {vp}: {m}")
-                    self.assertLess(m["titleRight"], m["actionsLeft"], f"title overlapped actions at {vp}: {m}")
-                    self.assertLessEqual(m["maxCenterDiff"], 4.0, f"header buttons wrapped at {vp} for {fname}: {m}")
-                    self.assertLessEqual(m["fsRight"], m["closeLeft"] + 1, f"fullscreen overlapped close at {vp}: {m}")
-                    self.assertLessEqual(m["closeRight"], m["dlgRight"] + 1, f"close btn overflowed at {vp}: {m}")
-                    self.assertLessEqual(m["dlgScrollW"], m["dlgClientW"] + 1, f"dialog overflowed at {vp}: {m}")
-                    page.click("#preview-close-btn")
-                    page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+            for fname, wait_sel in ((long_txt, "#preview-edit-btn:not([hidden])"), (long_png, "#preview-image")):
+                page.locator(f'.name-link[title="{fname}"]').dblclick()
+                page.wait_for_selector("#preview-dialog[open]")
+                page.wait_for_selector(wait_sel)
+                self._wait_raf(page, 2)
+                m = _metrics(page)
+                self.assertEqual(m["titleAttr"], fname)
+                self.assertGreater(m["titleScrollW"], m["titleClientW"], f"expected ellipsis at {vp} for {fname}")
+                self.assertLess(m["titleH"], 28, f"expected single-line title at {vp}: {m}")
+                self.assertLess(m["titleRight"], m["actionsLeft"], f"title overlapped actions at {vp}: {m}")
+                self.assertLessEqual(m["maxCenterDiff"], 4.0, f"header buttons wrapped at {vp} for {fname}: {m}")
+                self.assertLessEqual(m["fsRight"], m["closeLeft"] + 1, f"fullscreen overlapped close at {vp}: {m}")
+                self.assertLessEqual(m["closeRight"], m["dlgRight"] + 1, f"close btn overflowed at {vp}: {m}")
+                self.assertLessEqual(m["dlgScrollW"], m["dlgClientW"] + 1, f"dialog overflowed at {vp}: {m}")
+                page.click("#preview-close-btn")
+                page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
-            # Mobile check: 360x640 -> fullscreen + close stay top-right on Row 1, actions below Row 1, no overflow
-            mob = self._open_page(viewport=(360, 640))
-            mob.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(mob)
-            mob.locator(f'.name-link[title="{long_txt}"]').dblclick()
-            mob.wait_for_selector("#preview-dialog[open]")
-            mob.wait_for_selector("#preview-edit-btn:not([hidden])")
-            self._wait_raf(mob, 2)
-            mm = _metrics(mob)
-            self.assertEqual(mm["titleAttr"], long_txt)
-            self.assertLessEqual(mm["fsTop"], mm["titleGroupBottom"], f"fullscreen dropped below title group on mobile: {mm}")
-            self.assertLessEqual(mm["closeTop"], mm["titleGroupBottom"], f"close dropped below title group on mobile: {mm}")
-            self.assertLessEqual(mm["fsRight"], mm["closeLeft"] + 1, f"fullscreen overlapped close on mobile: {mm}")
-            self.assertLessEqual(mm["closeRight"], mm["dlgRight"] + 1, f"close overflowed on mobile: {mm}")
-            self.assertGreaterEqual(mm["actionsTop"], mm["titleGroupBottom"] - 1, f"actions overlapped row 1 on mobile: {mm}")
-            self.assertLessEqual(mm["dlgScrollW"], mm["dlgClientW"] + 1, f"mobile dialog overflowed: {mm}")
+        # Mobile check: 360x640 -> fullscreen + close stay top-right on Row 1, actions below Row 1, no overflow
+        mob = self._open_page(viewport=(360, 640))
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator(f'.name-link[title="{long_txt}"]').dblclick()
+        mob.wait_for_selector("#preview-dialog[open]")
+        mob.wait_for_selector("#preview-edit-btn:not([hidden])")
+        self._wait_raf(mob, 2)
+        mm = _metrics(mob)
+        self.assertEqual(mm["titleAttr"], long_txt)
+        self.assertLessEqual(mm["fsTop"], mm["titleGroupBottom"], f"fullscreen dropped below title group on mobile: {mm}")
+        self.assertLessEqual(mm["closeTop"], mm["titleGroupBottom"], f"close dropped below title group on mobile: {mm}")
+        self.assertLessEqual(mm["fsRight"], mm["closeLeft"] + 1, f"fullscreen overlapped close on mobile: {mm}")
+        self.assertLessEqual(mm["closeRight"], mm["dlgRight"] + 1, f"close overflowed on mobile: {mm}")
+        self.assertGreaterEqual(mm["actionsTop"], mm["titleGroupBottom"] - 1, f"actions overlapped row 1 on mobile: {mm}")
+        self.assertLessEqual(mm["dlgScrollW"], mm["dlgClientW"] + 1, f"mobile dialog overflowed: {mm}")
 
     def test_v220_modal_toast_layer_sha_bar_tooltip_fullscreen_and_image_exif(self) -> None:
         import hashlib
@@ -140,208 +139,208 @@ class E2EPreviewDiffTests(E2EBaseCase):
         tiff_le = HttpApiFeatureTests._build_synthetic_tiff_exif("<")
         app1 = b"Exif\x00\x00" + tiff_le
         exif_jpg = base_jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + base_jpeg[2:]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "workspace"
-            root.mkdir()
-            (root / long_name).write_bytes(content)
-            (root / "short.txt").write_text("hi", encoding="utf-8")
-            (root / "alpha.png").write_bytes(tiny_png)
-            (root / "camera.jpg").write_bytes(exif_jpg)
-            link_target = root / "short.txt"
-            (root / "to_short").symlink_to(link_target)
-            srv = self._start_bundle_server(root)
+        tmp = self._make_temp_dir()
+        root = Path(tmp) / "workspace"
+        root.mkdir()
+        (root / long_name).write_bytes(content)
+        (root / "short.txt").write_text("hi", encoding="utf-8")
+        (root / "alpha.png").write_bytes(tiny_png)
+        (root / "camera.jpg").write_bytes(exif_jpg)
+        link_target = root / "short.txt"
+        (root / "to_short").symlink_to(link_target)
+        srv = self._start_bundle_server(root)
 
-            page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
-            page.add_init_script("Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });")
-            checksum_reqs: list[str] = []
-            page.on("request", lambda r: checksum_reqs.append(r.url) if "/_tfb/api/checksum" in r.url else None)
-            page.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(page)
+        page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
+        page.add_init_script("Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });")
+        checksum_reqs: list[str] = []
+        page.on("request", lambda r: checksum_reqs.append(r.url) if "/_tfb/api/checksum" in r.url else None)
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
 
-            # Custom #name-tooltip: truncated name shows >= 13px and stashes/restores title; short name stays hidden
-            short_link = page.locator('.name-link[title="short.txt"]')
-            short_link.hover()
-            page.wait_for_timeout(320)
-            self.assertTrue(page.locator("#name-tooltip").is_hidden())
+        # Custom #name-tooltip: truncated name shows >= 13px and stashes/restores title; short name stays hidden
+        short_link = page.locator('.name-link[title="short.txt"]')
+        short_link.hover()
+        page.wait_for_timeout(320)
+        self.assertTrue(page.locator("#name-tooltip").is_hidden())
 
-            sym_link = page.locator('.name-link[title^="to_short"]')
-            sym_link.hover()
-            page.wait_for_selector("#name-tooltip:not([hidden])")
-            self.assertIn("\u2192", page.locator("#name-tooltip").text_content() or "")
-            page.mouse.move(10, 10)
-            page.wait_for_selector("#name-tooltip[hidden]", state="attached")
+        sym_link = page.locator('.name-link[title^="to_short"]')
+        sym_link.hover()
+        page.wait_for_selector("#name-tooltip:not([hidden])")
+        self.assertIn("\u2192", page.locator("#name-tooltip").text_content() or "")
+        page.mouse.move(10, 10)
+        page.wait_for_selector("#name-tooltip[hidden]", state="attached")
 
-            long_link = page.locator('#file-tbody tr:has-text("super_long_descriptive_filename") .name-link')
-            self.assertEqual(long_link.get_attribute("title"), long_name)
-            long_link.hover()
-            page.wait_for_selector("#name-tooltip:not([hidden])")
-            tip_fs = page.evaluate("() => parseFloat(getComputedStyle(document.querySelector('.name-tooltip-main')).fontSize)")
-            self.assertGreaterEqual(tip_fs, 13.0)
-            self.assertIsNone(long_link.get_attribute("title"))
-            page.mouse.move(10, 10)
-            page.wait_for_selector("#name-tooltip[hidden]", state="attached")
-            self.assertEqual(long_link.get_attribute("title"), long_name)
+        long_link = page.locator('#file-tbody tr:has-text("super_long_descriptive_filename") .name-link')
+        self.assertEqual(long_link.get_attribute("title"), long_name)
+        long_link.hover()
+        page.wait_for_selector("#name-tooltip:not([hidden])")
+        tip_fs = page.evaluate("() => parseFloat(getComputedStyle(document.querySelector('.name-tooltip-main')).fontSize)")
+        self.assertGreaterEqual(tip_fs, 13.0)
+        self.assertIsNone(long_link.get_attribute("title"))
+        page.mouse.move(10, 10)
+        page.wait_for_selector("#name-tooltip[hidden]", state="attached")
+        self.assertEqual(long_link.get_attribute("title"), long_name)
 
-            # Open preview -> hover truncated #preview-title -> tooltip paints .in-modal above backdrop
-            long_link.dblclick()
-            page.wait_for_selector("#preview-dialog[open]")
-            page.wait_for_selector("#preview-edit-btn:not([hidden])")
-            page.locator("#preview-title").hover()
-            page.wait_for_selector("#name-tooltip.in-modal:not([hidden])")
-            self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').contains(document.getElementById('name-tooltip'))"))
-            page.mouse.move(10, 10)
+        # Open preview -> hover truncated #preview-title -> tooltip paints .in-modal above backdrop
+        long_link.dblclick()
+        page.wait_for_selector("#preview-dialog[open]")
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.locator("#preview-title").hover()
+        page.wait_for_selector("#name-tooltip.in-modal:not([hidden])")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').contains(document.getElementById('name-tooltip'))"))
+        page.mouse.move(10, 10)
 
-            # SHA-256 button -> Top-Layer toast via elementFromPoint, .is-copied, 64-hex bar, cache hit
-            page.click("#preview-sha-btn")
-            page.wait_for_selector("#preview-sha-bar:not([hidden])")
-            page.wait_for_selector("#toast-container.in-modal .toast")
-            self.assertEqual(page.locator("#preview-sha-value").text_content(), expected_sha)
-            self.assertTrue(page.locator("#preview-sha-btn").evaluate("el => el.classList.contains('is-copied')"))
-            top_check = page.evaluate(
-                """() => {
+        # SHA-256 button -> Top-Layer toast via elementFromPoint, .is-copied, 64-hex bar, cache hit
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-bar:not([hidden])")
+        page.wait_for_selector("#toast-container.in-modal .toast")
+        self.assertEqual(page.locator("#preview-sha-value").text_content(), expected_sha)
+        self.assertTrue(page.locator("#preview-sha-btn").evaluate("el => el.classList.contains('is-copied')"))
+        top_check = page.evaluate(
+            """() => {
                     const t = document.querySelector('#toast-container .toast');
                     const r = t.getBoundingClientRect();
                     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
                     return Boolean(hit && t.contains(hit));
                 }"""
-            )
-            self.assertTrue(top_check, "toast rendered behind dialog::backdrop")
-            self.assertEqual(len(checksum_reqs), 1)
-            page.click("#preview-sha-close-btn")
-            self.assertTrue(page.locator("#preview-sha-bar").is_hidden())
-            page.click("#preview-sha-btn")
-            page.wait_for_selector("#preview-sha-bar:not([hidden])")
-            self.assertEqual(len(checksum_reqs), 1, "re-clicking SHA-256 should hit cache")
+        )
+        self.assertTrue(top_check, "toast rendered behind dialog::backdrop")
+        self.assertEqual(len(checksum_reqs), 1)
+        page.click("#preview-sha-close-btn")
+        self.assertTrue(page.locator("#preview-sha-bar").is_hidden())
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-bar:not([hidden])")
+        self.assertEqual(len(checksum_reqs), 1, "re-clicking SHA-256 should hit cache")
 
-            # Saving invalidates SHA cache & hides bar
-            page.click("#preview-edit-btn")
-            page.fill("#preview-editor-textarea", "updated content\n")
-            page.click("#preview-save-btn")
-            page.wait_for_selector("#preview-sha-bar[hidden]", state="attached")
+        # Saving invalidates SHA cache & hides bar
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "updated content\n")
+        page.click("#preview-save-btn")
+        page.wait_for_selector("#preview-sha-bar[hidden]", state="attached")
 
-            # Fullscreen toggle via button and 'f'; 1st Esc exits fullscreen, 2nd Esc closes preview
-            page.click("#preview-fullscreen-btn")
-            self._wait_animations(page)
-            self._wait_raf(page, 2)
-            dlg_box = page.locator("#preview-dialog").bounding_box()
-            assert dlg_box
-            self.assertAlmostEqual(dlg_box["width"], 1280, delta=2)
-            self.assertAlmostEqual(dlg_box["height"], 800, delta=2)
-            page.keyboard.press("Escape")
-            self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
-            self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
-            page.keyboard.press("f")
-            self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
-            page.keyboard.press("Escape")
-            page.keyboard.press("Escape")
-            page.wait_for_function("() => !document.getElementById('preview-dialog').open")
-            # Closing modal fires async 'close' event which returns #toast-container as first child of #floating-dock
-            page.wait_for_function(
-                "() => document.getElementById('floating-dock').firstElementChild === document.getElementById('toast-container')"
-            )
+        # Fullscreen toggle via button and 'f'; 1st Esc exits fullscreen, 2nd Esc closes preview
+        page.click("#preview-fullscreen-btn")
+        self._wait_animations(page)
+        self._wait_raf(page, 2)
+        dlg_box = page.locator("#preview-dialog").bounding_box()
+        assert dlg_box
+        self.assertAlmostEqual(dlg_box["width"], 1280, delta=2)
+        self.assertAlmostEqual(dlg_box["height"], 800, delta=2)
+        page.keyboard.press("Escape")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+        page.keyboard.press("f")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        # Closing modal fires async 'close' event which returns #toast-container as first child of #floating-dock
+        page.wait_for_function(
+            "() => document.getElementById('floating-dock').firstElementChild === document.getElementById('toast-container')"
+        )
 
-            # Image Viewer Pro: alpha PNG grid default ON, padding 0px, zoom/fit/1:1/pan/g toggle, EXIF drawer
-            page.locator('.name-link:has-text("alpha.png")').dblclick()
-            page.wait_for_selector("#preview-image")
-            self.assertEqual(page.evaluate("() => getComputedStyle(document.getElementById('preview-body')).padding"), "0px")
-            self.assertTrue(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
-            page.click("#preview-img-grid-btn")
-            self.assertFalse(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
-            page.keyboard.press("g")
-            self.assertTrue(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
-            page.click("#preview-img-zoom-in")
-            self.assertNotEqual(page.locator("#preview-img-zoom-val").text_content(), "100%")
-            page.click("#preview-img-actual-btn")
-            self.assertEqual(page.locator("#preview-img-zoom-val").text_content(), "100%")
-            page.click("#preview-exif-btn")
-            page.wait_for_selector("#preview-exif-drawer:not([hidden])")
-            page.wait_for_function("() => document.getElementById('preview-exif-drawer').textContent.includes('No EXIF metadata found')")
-            page.click("#preview-close-btn")
+        # Image Viewer Pro: alpha PNG grid default ON, padding 0px, zoom/fit/1:1/pan/g toggle, EXIF drawer
+        page.locator('.name-link:has-text("alpha.png")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self.assertEqual(page.evaluate("() => getComputedStyle(document.getElementById('preview-body')).padding"), "0px")
+        self.assertTrue(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
+        page.click("#preview-img-grid-btn")
+        self.assertFalse(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
+        page.keyboard.press("g")
+        self.assertTrue(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
+        page.click("#preview-img-zoom-in")
+        self.assertNotEqual(page.locator("#preview-img-zoom-val").text_content(), "100%")
+        page.click("#preview-img-actual-btn")
+        self.assertEqual(page.locator("#preview-img-zoom-val").text_content(), "100%")
+        page.click("#preview-exif-btn")
+        page.wait_for_selector("#preview-exif-drawer:not([hidden])")
+        page.wait_for_function("() => document.getElementById('preview-exif-drawer').textContent.includes('No EXIF metadata found')")
+        page.click("#preview-close-btn")
 
-            # JPEG alpha grid default OFF; EXIF drawer parses Camera/Exposure/GPS + Copy GPS .is-copied
-            page.locator('.name-link:has-text("camera.jpg")').dblclick()
-            page.wait_for_selector("#preview-image")
-            self.assertFalse(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
-            page.click("#preview-exif-btn")
-            page.wait_for_function("() => document.getElementById('preview-exif-drawer').textContent.includes('TestCam X100')")
-            exif_text = page.locator("#preview-exif-drawer").text_content() or ""
-            self.assertIn("f/1.8", exif_text)
-            self.assertIn("1/250 s", exif_text)
-            self.assertIn("37.774917, -122.419417", exif_text)
-            page.locator('#preview-exif-drawer button:has-text("Copy GPS")').click()
-            page.wait_for_selector('#preview-exif-drawer .exif-footer button.is-copied')
-            page.wait_for_selector('#toast-container.in-modal .toast:has-text("GPS coordinates copied")')
-            page.click("#preview-close-btn")
+        # JPEG alpha grid default OFF; EXIF drawer parses Camera/Exposure/GPS + Copy GPS .is-copied
+        page.locator('.name-link:has-text("camera.jpg")').dblclick()
+        page.wait_for_selector("#preview-image")
+        self.assertFalse(page.locator("#preview-image").evaluate("el => el.classList.contains('has-grid')"))
+        page.click("#preview-exif-btn")
+        page.wait_for_function("() => document.getElementById('preview-exif-drawer').textContent.includes('TestCam X100')")
+        exif_text = page.locator("#preview-exif-drawer").text_content() or ""
+        self.assertIn("f/1.8", exif_text)
+        self.assertIn("1/250 s", exif_text)
+        self.assertIn("37.774917, -122.419417", exif_text)
+        page.locator('#preview-exif-drawer button:has-text("Copy GPS")').click()
+        page.wait_for_selector('#preview-exif-drawer .exif-footer button.is-copied')
+        page.wait_for_selector('#toast-container.in-modal .toast:has-text("GPS coordinates copied")')
+        page.click("#preview-close-btn")
 
-            # Tier 2 fallback inside fullscreen preview: Escape closes Tier 2 ONLY without exiting fullscreen, and button NOT .is-copied
-            t2 = self._open_page(viewport=(1280, 800))
-            t2.add_init_script(
-                """
+        # Tier 2 fallback inside fullscreen preview: Escape closes Tier 2 ONLY without exiting fullscreen, and button NOT .is-copied
+        t2 = self._open_page(viewport=(1280, 800))
+        t2.add_init_script(
+            """
                 Object.defineProperty(navigator, 'clipboard', {
                     value: { writeText: () => Promise.reject(new Error('blocked')) },
                     configurable: true,
                 });
                 document.execCommand = () => false;
                 """
-            )
-            t2.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(t2)
-            t2.locator('.name-link:has-text("short.txt")').dblclick()
-            t2.wait_for_selector("#preview-copy-btn:not([hidden])")
-            t2.click("#preview-fullscreen-btn")
-            t2.click("#preview-copy-btn")
-            t2.wait_for_selector("#prompt-dialog[open]")
-            self.assertFalse(t2.locator("#preview-copy-btn").evaluate("el => el.classList.contains('is-copied')"))
-            t2.keyboard.press("Escape")
-            t2.wait_for_function("() => !document.getElementById('prompt-dialog').open")
-            self.assertTrue(t2.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+        )
+        t2.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(t2)
+        t2.locator('.name-link:has-text("short.txt")').dblclick()
+        t2.wait_for_selector("#preview-copy-btn:not([hidden])")
+        t2.click("#preview-fullscreen-btn")
+        t2.click("#preview-copy-btn")
+        t2.wait_for_selector("#prompt-dialog[open]")
+        self.assertFalse(t2.locator("#preview-copy-btn").evaluate("el => el.classList.contains('is-copied')"))
+        t2.keyboard.press("Escape")
+        t2.wait_for_function("() => !document.getElementById('prompt-dialog').open")
+        self.assertTrue(t2.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
 
-            # Reduced motion disables preview transition
-            rm = self._open_page(viewport=(1280, 800), reduced_motion="reduce")
-            rm.goto(f"{srv.base_url}/", wait_until="networkidle")
-            self._wait_ready(rm)
-            rm.locator('.name-link:has-text("short.txt")').dblclick()
-            rm.wait_for_selector("#preview-dialog[open]")
-            dur = rm.evaluate("() => getComputedStyle(document.getElementById('preview-dialog')).transitionDuration")
-            self.assertEqual(dur, "0s")
+        # Reduced motion disables preview transition
+        rm = self._open_page(viewport=(1280, 800), reduced_motion="reduce")
+        rm.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(rm)
+        rm.locator('.name-link:has-text("short.txt")').dblclick()
+        rm.wait_for_selector("#preview-dialog[open]")
+        dur = rm.evaluate("() => getComputedStyle(document.getElementById('preview-dialog')).transitionDuration")
+        self.assertEqual(dur, "0s")
 
     def test_v220_external_fs_live_sync_and_deleted_folder_recovery(self) -> None:
         import shutil
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "workspace"
-            root.mkdir()
-            folder = root / "watched_dir"
-            folder.mkdir()
-            (folder / "doc.txt").write_text("initial text\n", encoding="utf-8")
-            srv = self._start_bundle_server(root)
+        tmp = self._make_temp_dir()
+        root = Path(tmp) / "workspace"
+        root.mkdir()
+        folder = root / "watched_dir"
+        folder.mkdir()
+        (folder / "doc.txt").write_text("initial text\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
 
-            page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
-            page.goto(f"{srv.base_url}/watched_dir", wait_until="networkidle")
-            self._wait_ready(page)
-            page.wait_for_selector('.name-link:has-text("doc.txt")')
+        page = self._open_page(viewport=(1280, 800), allow_console_errors=True)
+        page.goto(f"{srv.base_url}/watched_dir", wait_until="networkidle")
+        self._wait_ready(page)
+        page.wait_for_selector('.name-link:has-text("doc.txt")')
 
-            # External create updates browser automatically
-            (folder / "sftp_new.txt").write_text("arrived externally", encoding="utf-8")
-            page.wait_for_selector('.name-link:has-text("sftp_new.txt")', timeout=5000)
+        # External create updates browser automatically
+        (folder / "sftp_new.txt").write_text("arrived externally", encoding="utf-8")
+        page.wait_for_selector('.name-link:has-text("sftp_new.txt")', timeout=5000)
 
-            # Open inline editor -> unsaved text MUST be preserved on external modification
-            page.locator('.name-link:has-text("doc.txt")').dblclick()
-            page.wait_for_selector("#preview-edit-btn:not([hidden])")
-            page.click("#preview-edit-btn")
-            page.fill("#preview-editor-textarea", "my unsaved draft")
-            (folder / "sftp_second.txt").write_text("another file", encoding="utf-8")
-            page.wait_for_selector('.name-link:has-text("sftp_second.txt")', timeout=5000)
-            self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "my unsaved draft")
-            page.click("#preview-close-btn")
-            page.wait_for_selector("#confirm-dialog[open]")
-            page.click("#confirm-alt-btn")
-            page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        # Open inline editor -> unsaved text MUST be preserved on external modification
+        page.locator('.name-link:has-text("doc.txt")').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "my unsaved draft")
+        (folder / "sftp_second.txt").write_text("another file", encoding="utf-8")
+        page.wait_for_selector('.name-link:has-text("sftp_second.txt")', timeout=5000)
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "my unsaved draft")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
-            # External deletion of current folder recovers automatically to parent '/'
-            shutil.rmtree(folder)
-            page.wait_for_function("() => window.location.pathname === '/'", timeout=5000)
-            page.wait_for_selector("#toast-container .toast:has-text('moved or removed')", timeout=5000)
+        # External deletion of current folder recovers automatically to parent '/'
+        shutil.rmtree(folder)
+        page.wait_for_function("() => window.location.pathname === '/'", timeout=5000)
+        page.wait_for_selector("#toast-container .toast:has-text('moved or removed')", timeout=5000)
 
     def test_v221_smooth_zoom_image_gallery_and_opt_in_hex_viewer(self) -> None:
         png_1x1 = bytes.fromhex(
