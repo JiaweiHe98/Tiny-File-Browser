@@ -489,6 +489,79 @@ class GuardrailsAuditorTests(unittest.TestCase):
             ):
                 self.assertIn(needle, joined)
 
+    def test_js_forward_ref_duplicate_fn_and_required_manifest_guardrails(self) -> None:
+        errs_real: list[str] = []
+        GUARDRAILS._check_js_forward_refs(REPO_ROOT, errs_real)
+        self.assertEqual(errs_real, [])
+        self.assertIn("src/tfb/static/manifest.json", GUARDRAILS.REQUIRED_FILES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            static_dir = root / "src" / "tfb" / "static"
+            _write(static_dir / "css" / "a.css", "body{}\n")
+            _write(
+                static_dir / "manifest.json",
+                json.dumps({"schema_version": 1, "css": ["css/a.css"], "js": ["js/a.js", "js/b.js"]}),
+            )
+
+            # Positive: clean order, backward calls, comments/strings/templates, and member calls
+            _write(
+                static_dir / "js" / "a.js",
+                "function earlyFn() { return 1; }\n"
+                "// laterFn() in line comment\n"
+                "/* laterAsyncFn() in block comment */\n"
+                'const s1 = "laterFn(\\"quoted\\")";\n'
+                "const s2 = 'laterAsyncFn()';\n"
+                "const s3 = `laterFn() ${'laterAsyncFn()'}`;\n"
+                "obj.laterFn();\n"
+                "foo.bar.laterAsyncFn();\n",
+            )
+            _write(
+                static_dir / "js" / "b.js",
+                "function laterFn() { return earlyFn(); }\n"
+                "async function laterAsyncFn() { return laterFn(); }\n",
+            )
+            errs_clean: list[str] = []
+            GUARDRAILS._check_js_forward_refs(root, errs_clean)
+            self.assertEqual(errs_clean, [])
+
+            # Negative: sync/async forward refs and duplicate top-level JS function
+            _write(
+                static_dir / "js" / "a.js",
+                "function dupFn() { return 1; }\n"
+                "laterFn();\n"
+                "laterAsyncFn();\n",
+            )
+            _write(
+                static_dir / "js" / "b.js",
+                "function laterFn() { return 2; }\n"
+                "async function laterAsyncFn() { return 3; }\n"
+                "async function dupFn() { return 4; }\n",
+            )
+            errs_bad: list[str] = []
+            GUARDRAILS._check_js_forward_refs(root, errs_bad)
+            joined = "\n".join(errs_bad)
+            for needle in (
+                "src/tfb/static/js/a.js: cross-file JS forward reference to laterFn() (defined later in src/tfb/static/js/b.js)",
+                "src/tfb/static/js/a.js: cross-file JS forward reference to laterAsyncFn() (defined later in src/tfb/static/js/b.js)",
+                "duplicate top-level JS function dupFn() in js/a.js and js/b.js",
+            ):
+                self.assertIn(needle, joined)
+
+        # Negative: missing required src/tfb/static/manifest.json rejected by guardrails and build.py
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp)
+            _copy_repo_snapshot(snap, include_git=False)
+            (snap / "src" / "tfb" / "static" / "manifest.json").unlink()
+            errs_missing: list[str] = []
+            GUARDRAILS._check_completeness_and_bans(snap, errs_missing)
+            self.assertIn("missing required framework file: src/tfb/static/manifest.json", errs_missing)
+
+            build_mod = _load_script("tfb_test_build_script", "scripts/build.py")
+            with self.assertRaises(RuntimeError) as ctx:
+                build_mod.load_static_manifest(snap / "src" / "tfb" / "static")
+            self.assertIn("missing static manifest", str(ctx.exception))
+
 
 class TestIntegrityAuditorTests(unittest.TestCase):
     """Comprehensive tests for all 5 modes of scripts/check_test_integrity.py."""

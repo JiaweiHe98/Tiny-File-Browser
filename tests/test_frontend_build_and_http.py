@@ -245,6 +245,14 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     with self.assertRaises((RuntimeError, json.JSONDecodeError)):
                         dev_assets._load_static_manifest()
 
+                (tmp_dir / "manifest.json").unlink()
+                with self.assertRaises(RuntimeError) as b_ctx:
+                    BUILD.load_static_manifest(tmp_dir)
+                self.assertIn("missing static manifest", str(b_ctx.exception))
+                with self.assertRaises(RuntimeError) as d_ctx:
+                    dev_assets._load_static_manifest()
+                self.assertIn("missing static manifest", str(d_ctx.exception))
+
 
 class HttpNegotiationCachingAndBootTests(ServerCase):
     def test_shell_gzip_identity_q0_head_and_etag_304(self) -> None:
