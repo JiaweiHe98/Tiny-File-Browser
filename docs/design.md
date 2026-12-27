@@ -22,8 +22,8 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 
 ## Active Plan & Historical Archive
 
-- **Active Upgrade Plan:** [upgrade-v2.2.3.md](upgrade-v2.2.3.md) — `v2.2.3` functional code modularization (completed on `dev`; pending final release sign-off)
-- **Historical Archive:** [docs/archive/](README.md#6-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.2`)
+- **Active Upgrade Plan:** [upgrade-v2.2.4.md](upgrade-v2.2.4.md) — `v2.2.4` data integrity, concurrency safety, and lossless operations release (planned; Waves `0`–`4`)
+- **Historical Archive:** [docs/archive/](README.md#6-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.3`)
 - **Release History:** `CHANGELOG.md`
 
 ---
