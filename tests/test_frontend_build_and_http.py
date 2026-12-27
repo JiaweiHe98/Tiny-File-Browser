@@ -237,19 +237,23 @@ class HttpNegotiationCachingAndBootTests(ServerCase):
         for idx in range(60):
             (self.root / f"sample_file_{idx:03d}.txt").write_text("data", encoding="utf-8")
 
-        s_plain, h_plain, b_plain = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip;q=0"})
-        self.assertEqual(s_plain, 200)
-        self.assertNotIn("content-encoding", h_plain)
-        self.assertGreaterEqual(len(b_plain), 1024)
-        plain_obj = json.loads(b_plain.decode("utf-8"))
-        self.assertNotIn("info", plain_obj)
+        # Freeze a real disk usage snapshot across the plain vs. gzip pair so
+        # background host disk I/O cannot drift disk.used/disk.free between requests.
+        disk_snapshot = BUNDLE.disk_usage_info(self.root)
+        with mock.patch.object(BUNDLE, "disk_usage_info", return_value=disk_snapshot):
+            s_plain, h_plain, b_plain = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip;q=0"})
+            self.assertEqual(s_plain, 200)
+            self.assertNotIn("content-encoding", h_plain)
+            self.assertGreaterEqual(len(b_plain), 1024)
+            plain_obj = json.loads(b_plain.decode("utf-8"))
+            self.assertNotIn("info", plain_obj)
 
-        s_gz, h_gz, b_gz = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip"})
-        self.assertEqual(s_gz, 200)
-        self.assertEqual(h_gz.get("content-encoding"), "gzip")
-        self.assertEqual(h_gz.get("vary"), "Accept-Encoding")
-        self.assertLess(len(b_gz), len(b_plain))
-        self.assertEqual(json.loads(gzip.decompress(b_gz).decode("utf-8")), plain_obj)
+            s_gz, h_gz, b_gz = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(s_gz, 200)
+            self.assertEqual(h_gz.get("content-encoding"), "gzip")
+            self.assertEqual(h_gz.get("vary"), "Accept-Encoding")
+            self.assertLess(len(b_gz), len(b_plain))
+            self.assertEqual(json.loads(gzip.decompress(b_gz).decode("utf-8")), plain_obj)
 
         # ?include_info=1 embeds info and calls disk_usage_info exactly once
         with mock.patch.object(BUNDLE, "disk_usage_info", wraps=BUNDLE.disk_usage_info) as disk_spy:
