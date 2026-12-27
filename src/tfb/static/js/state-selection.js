@@ -1,0 +1,437 @@
+// ---- Server Info, Directory Loading, Selection State & View Controls ----
+
+function applyInfo(info) {
+    if (!info) return;
+    state.info = info;
+    if (info.hostname) {
+        el.hostBadge.textContent = info.hostname;
+        el.hostBadge.hidden = false;
+    }
+    if (info.read_only) {
+        el.readonlyBadge.hidden = false;
+        el.writeControls.hidden = true;
+        for (const node of document.querySelectorAll(".write-only")) {
+            node.hidden = true;
+        }
+    }
+    if (state.breadcrumbs.length && !state.pathEditing) {
+        _renderHeader();
+    }
+}
+
+async function loadInfo() {
+    try {
+        const info = await apiGet("/_tfb/api/info");
+        applyInfo(info);
+    } catch (err) {
+        toast(err.message, "error");
+    }
+}
+
+function selectEntry(entry) {
+    if (!entry || !entry.path) return;
+    state.selected.add(entry.path);
+    state.selectedMeta.set(entry.path, entry);
+}
+
+function deselectPath(path) {
+    state.selected.delete(path);
+    state.selectedMeta.delete(path);
+}
+
+function clearSelection() {
+    state.selected.clear();
+    state.selectedMeta.clear();
+    state.lastCheckedIndex = -1;
+}
+
+function resolveEntry(path) {
+    if (state.searchEntries) {
+        const match = state.searchEntries.find((e) => e.path === path);
+        if (match) return match;
+    }
+    const entry = state.entries.find((e) => e.path === path);
+    if (entry) return entry;
+    return state.selectedMeta.get(path) || null;
+}
+
+function syncSelectAllState(visible) {
+    const items = visible || getVisibleEntries();
+    let selectedVisible = 0;
+    for (const e of items) {
+        if (state.selected.has(e.path)) selectedVisible += 1;
+    }
+    const allChecked = items.length > 0 && selectedVisible === items.length;
+    const indet = selectedVisible > 0 && selectedVisible < items.length;
+    el.selectAll.checked = allChecked;
+    el.selectAll.indeterminate = indet;
+    if (el.cardSelectAll) {
+        el.cardSelectAll.checked = allChecked;
+        el.cardSelectAll.indeterminate = indet;
+    }
+}
+
+let listReqId = 0;
+
+async function recoverDeletedDirectory(missingPath, reqId = null) {
+    const activeReqId = reqId === null ? (listReqId += 1) : reqId;
+    const parts = String(missingPath || "/").split("/").filter(Boolean);
+    while (parts.length > 0) {
+        parts.pop();
+        const candidate = parts.length ? "/" + parts.join("/") : "/";
+        try {
+            const data = await apiGet("/_tfb/api/list?path=" + encodeURIComponent(candidate));
+            if (activeReqId !== listReqId) return null;
+            state.currentPath = data.path;
+            state.parentPath = data.parent;
+            state.breadcrumbs = data.breadcrumbs || [];
+            state.entries = data.entries || [];
+            state.disk = data.disk || null;
+            state.searchEntries = null;
+            state.searchTruncated = false;
+            clearSelection();
+            state.focusedPath = null;
+            window.history.replaceState({ path: state.currentPath }, "", encodePathSegments(state.currentPath));
+            document.title = (state.currentPath === "/" ? "/" : state.currentPath.split("/").pop()) + " \u2014 Tiny File Browser";
+            _renderHeader();
+            _renderView();
+            updateBulkBar();
+            el.tableWrap.scrollTop = 0;
+            _scheduleScroll?.();
+            sendWatch(state.currentPath);
+            toast("Folder was moved or removed \u2014 opened " + state.currentPath);
+            return data;
+        } catch (err) {
+            if (activeReqId !== listReqId) return null;
+            if (err && err.status && err.status !== 404) break;
+        }
+    }
+    return null;
+}
+
+async function loadDirectory(path, { pushHistory = false, preserveScroll = false, includeInfo = false, fromSync = false } = {}) {
+    const reqId = (listReqId += 1);
+    const scrollTop = preserveScroll ? el.tableWrap.scrollTop : 0;
+    try {
+        const qs = "/_tfb/api/list?path=" + encodeURIComponent(path) + (includeInfo ? "&include_info=1" : "");
+        const data = await apiGet(qs);
+        if (reqId !== listReqId) return null;
+        if (data.info) {
+            applyInfo(data.info);
+        }
+        state.currentPath = data.path;
+        state.parentPath = data.parent;
+        state.breadcrumbs = data.breadcrumbs || [];
+        state.entries = data.entries || [];
+        state.disk = data.disk || null;
+        state.searchEntries = null;
+        state.searchTruncated = false;
+
+        if (!preserveScroll) {
+            clearSelection();
+            state.focusedPath = null;
+        } else {
+            const byPath = new Map(state.entries.map((e) => [e.path, e]));
+            for (const p of Array.from(state.selected)) {
+                const fresh = byPath.get(p);
+                if (fresh) state.selectedMeta.set(p, fresh);
+                else deselectPath(p);
+            }
+        }
+
+        if (fromSync && state.previewEntry) {
+            const freshPreview = state.entries.find((e) => e.path === state.previewEntry.path);
+            if (freshPreview && (freshPreview.size !== state.previewEntry.size || freshPreview.mtime !== state.previewEntry.mtime)) {
+                state.previewEntry = freshPreview;
+                _invalidatePreviewCaches?.();
+            }
+        }
+
+        if (pushHistory) {
+            window.history.pushState({ path: state.currentPath }, "", encodePathSegments(state.currentPath));
+        }
+        document.title = (state.currentPath === "/" ? "/" : state.currentPath.split("/").pop()) + " \u2014 Tiny File Browser";
+        _renderHeader();
+        _renderView();
+        updateBulkBar();
+        el.tableWrap.scrollTop = preserveScroll ? scrollTop : 0;
+        _scheduleScroll?.();
+        sendWatch(state.currentPath);
+        return data;
+    } catch (err) {
+        if (reqId !== listReqId) return null;
+        if (fromSync && err && (err.status === 404 || /does not exist|not found/i.test(err.message || ""))) {
+            return recoverDeletedDirectory(path, reqId);
+        }
+        toast(err.message, "error");
+        return null;
+    }
+}
+
+let searchTimer = null;
+async function runRecursiveSearch() {
+    const q = state.filterText.trim();
+    if (!state.recursiveSearch || !q) {
+        state.searchEntries = null;
+        state.searchTruncated = false;
+        _renderView();
+        return;
+    }
+    try {
+        const data = await apiGet(
+            "/_tfb/api/search?path=" + encodeURIComponent(state.currentPath) + "&q=" + encodeURIComponent(q)
+        );
+        state.searchEntries = data.entries || [];
+        state.searchTruncated = Boolean(data.truncated);
+        _renderView();
+    } catch (err) {
+        toast(err.message, "error");
+    }
+}
+
+function getVisibleEntries() {
+    let items = state.searchEntries !== null ? state.searchEntries.slice() : state.entries.slice();
+    if (!state.showHidden) {
+        items = items.filter((e) => !e.hidden);
+    }
+    const needle = state.filterText.trim().toLowerCase();
+    if (needle && state.searchEntries === null) {
+        items = items.filter((e) => e.name.toLowerCase().includes(needle));
+    }
+    const dirFactor = state.sortAsc ? 1 : -1;
+    items.sort((a, b) => {
+        if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+        if (state.sortKey === "size") {
+            const sa = a.size === null ? -1 : a.size;
+            const sb = b.size === null ? -1 : b.size;
+            if (sa !== sb) return (sa - sb) * dirFactor;
+        } else if (state.sortKey === "mtime") {
+            if (a.mtime !== b.mtime) return (a.mtime - b.mtime) * dirFactor;
+        }
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) * dirFactor;
+    });
+    return items;
+}
+
+
+const _touchMedia = window.matchMedia && window.matchMedia("(hover: none) and (pointer: coarse)");
+const CARD_OPAQUE_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".bmp", ".avif", ".tif", ".tiff"]);
+const CARD_ALPHA_IMAGE_EXTS = new Set([".png", ".svg", ".webp", ".gif", ".ico"]);
+const CARD_JPEG_EXTS = new Set([".jpg", ".jpeg"]);
+const CARD_ARCHIVE_EXTS = new Set([".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"]);
+const CARD_THUMB_MIN_BYTES = 128 * 1024;
+const CARD_RAW_MAX_BYTES = 5 * 1024 * 1024;
+const CARD_PREVIEW_CONCURRENCY = 4;
+
+let justFinishedMarquee = false;
+let footerBaseText = "";
+let footerTotalCount = 0;
+
+function isRegularAccessibleFile(entry) {
+    return Boolean(entry && !entry.is_dir && !entry.broken && !entry.escaped);
+}
+
+function isTouchInteraction(ev = null) {
+    if (ev && ev.pointerType === "touch") return true;
+    return state.lastPointerType === "touch" || Boolean(_touchMedia && _touchMedia.matches);
+}
+
+function didJustFinishMarquee() {
+    return justFinishedMarquee;
+}
+
+
+function syncSelectionDom(visible = null) {
+    const items = visible || getVisibleEntries();
+    for (const tr of el.tbody.querySelectorAll("tr[data-path]")) {
+        const checked = state.selected.has(tr.dataset.path);
+        tr.classList.toggle("selected", checked);
+        const cb = tr.querySelector("input[type='checkbox']");
+        if (cb) cb.checked = checked;
+    }
+    if (el.cardGridView) {
+        for (const card of el.cardGridView.querySelectorAll("[data-path]")) {
+            const checked = state.selected.has(card.dataset.path);
+            card.classList.toggle("selected", checked);
+            const cb = card.querySelector(".card-check");
+            if (cb) cb.checked = checked;
+        }
+    }
+    if (state.selected.size > 0 && state.focusedPath) {
+        state.focusedPath = null;
+        syncFocusDom();
+    }
+    syncSelectAllState(items);
+    updateBulkBar();
+}
+
+function syncFocusDom() {
+    for (const n of document.querySelectorAll("#file-tbody tr[data-path], #card-grid-view [data-path]")) {
+        n.classList.toggle("focused", Boolean(state.focusedPath && n.dataset.path === state.focusedPath));
+    }
+}
+function setFocusedPath(p, i = -1) {
+    state.focusedPath = p || null;
+    if (i >= 0) state.lastCheckedIndex = i;
+    syncFocusDom();
+}
+function clearFocus() {
+    if (state.focusedPath) setFocusedPath(null);
+}
+
+function renderSortIndicators() {
+    for (const th of el.fileTable.querySelectorAll("th.sortable")) {
+        const arrow = th.querySelector(".sort-arrow");
+        if (!arrow) continue;
+        if (th.dataset.sort === state.sortKey) {
+            arrow.textContent = state.sortAsc ? "\u25b2" : "\u25bc";
+        } else {
+            arrow.textContent = "";
+        }
+    }
+    const labels = { name: "Name", size: "Size", mtime: "Modified" };
+    if (el.sortDropdown) el.sortDropdown.dataset.value = state.sortKey;
+    if (el.sortLabel) el.sortLabel.textContent = labels[state.sortKey] || "Name";
+    if (el.sortPanel) {
+        for (const opt of el.sortPanel.querySelectorAll("[role='option']")) {
+            const active = opt.dataset.value === state.sortKey;
+            opt.classList.toggle("is-selected", active);
+            opt.setAttribute("aria-selected", active ? "true" : "false");
+        }
+    }
+    if (el.sortDirBtn) {
+        const arrow = state.sortAsc ? "\u2191" : "\u2193";
+        const dirText = state.sortAsc ? "Asc" : "Desc";
+        el.sortDirBtn.innerHTML = `<span class="sort-dir-arrow" aria-hidden="true">${arrow}</span><span class="sort-dir-label"> ${dirText}</span>`;
+        el.sortDirBtn.setAttribute("aria-label", state.sortAsc ? "Sort ascending" : "Sort descending");
+        el.sortDirBtn.title = state.sortAsc ? "Sort ascending (click for descending)" : "Sort descending (click for ascending)";
+    }
+}
+
+
+function _syncViewChrome() {
+    const isCard = state.viewMode === "card";
+    if (el.fileTable) el.fileTable.hidden = isCard;
+    if (el.cardHeaderBar) el.cardHeaderBar.hidden = !isCard;
+    if (el.cardGridView) el.cardGridView.hidden = !isCard;
+    if (el.tableShell) el.tableShell.classList.toggle("is-card-view", isCard);
+    if (el.viewListBtn) {
+        el.viewListBtn.classList.toggle("active", !isCard);
+        el.viewListBtn.setAttribute("aria-pressed", isCard ? "false" : "true");
+    }
+    if (el.viewCardBtn) {
+        el.viewCardBtn.classList.toggle("active", isCard);
+        el.viewCardBtn.setAttribute("aria-pressed", isCard ? "true" : "false");
+    }
+}
+
+function setViewMode(mode) {
+    const next = mode === "card" ? "card" : "list";
+    if (state.viewMode === next) return;
+    state.viewMode = next;
+    lsSet(STORAGE_VIEW, next);
+    if (next !== "card") _teardownCardPreviews?.();
+    _syncViewChrome();
+    el.tableWrap.scrollTop = 0;
+    _renderView();
+    _scheduleScroll?.();
+}
+
+
+function renderFooter(visible) {
+    let dirs = 0;
+    let sizedFiles = 0;
+    let totalBytes = 0;
+    let otherItems = 0;
+    for (const e of visible) {
+        if (e.is_dir) dirs += 1;
+        else if (typeof e.size === "number" && Number.isFinite(e.size)) {
+            sizedFiles += 1;
+            totalBytes += e.size;
+        } else {
+            otherItems += 1;
+        }
+    }
+    const parts = [];
+    if (dirs > 0) parts.push(`${dirs} folder${dirs === 1 ? "" : "s"}`);
+    if (sizedFiles > 0) parts.push(`${sizedFiles} file${sizedFiles === 1 ? "" : "s"}: ${humanSize(totalBytes)}`);
+    if (otherItems > 0) parts.push(`${otherItems} other`);
+    let text = parts.length
+        ? `${visible.length} item${visible.length === 1 ? "" : "s"} (${parts.join(", ")})`
+        : "0 items";
+    if (state.searchTruncated) text += " \u2014 search truncated";
+    footerBaseText = text;
+    footerTotalCount = visible.length;
+    el.footerStats.textContent = text;
+    el.footerStats.title = text;
+    if (state.disk && state.disk.free_human) {
+        const diskText = `Disk free: ${state.disk.free_human} / ${state.disk.total_human}`;
+        el.footerDisk.textContent = diskText;
+        el.footerDisk.title = diskText;
+    }
+    _scheduleScroll?.();
+}
+
+function updateBulkBar() {
+    const count = state.selected.size;
+    el.bulkBar.hidden = count === 0;
+    el.tableShell.classList.toggle("has-selection", count > 0);
+    if (!count) {
+        state.bulkSingleFile = null;
+        if (el.bulkDiffBtn) el.bulkDiffBtn.hidden = true;
+        _scheduleScroll?.();
+        return;
+    }
+    let dirCount = 0;
+    let fileCount = 0;
+    let fileBytes = 0;
+    let unknownCount = 0;
+    const regFiles = [];
+    for (const p of state.selected) {
+        const item = resolveEntry(p);
+        if (isRegularAccessibleFile(item)) regFiles.push(item);
+        if (item && item.is_dir) dirCount += 1;
+        else if (item && typeof item.size === "number" && Number.isFinite(item.size)) {
+            fileCount += 1;
+            fileBytes += item.size;
+        } else {
+            unknownCount += 1;
+        }
+    }
+    if (count === 1 && regFiles.length === 1) {
+        state.bulkSingleFile = regFiles[0];
+        el.bulkZipBtn.textContent = "Download";
+        el.bulkZipBtn.title = "Download " + regFiles[0].name;
+    } else {
+        state.bulkSingleFile = null;
+        el.bulkZipBtn.innerHTML = '<span><span class="bulk-zip-prefix">Download </span>ZIP</span>';
+        el.bulkZipBtn.title = "Download selected as ZIP";
+    }
+    if (el.bulkDiffBtn) {
+        el.bulkDiffBtn.hidden = !(count === 2 && regFiles.length === 2);
+    }
+
+    let summary;
+    let title;
+    if (dirCount === 0 && unknownCount === 0) {
+        summary = `${count} selected (${humanSize(fileBytes)})`;
+        title = summary;
+    } else {
+        const parts = [];
+        if (dirCount > 0) parts.push(`${dirCount} folder${dirCount === 1 ? "" : "s"}`);
+        if (fileCount > 0) parts.push(`${fileCount} file${fileCount === 1 ? "" : "s"}`);
+        if (unknownCount > 0) parts.push(`${unknownCount} other`);
+        summary = `${count} selected (${parts.join(", ")})`;
+        let note = unknownCount > 0
+            ? "some selected item sizes are not calculated"
+            : "folder sizes are not calculated";
+        if (fileCount > 0) {
+            note += `; ${fileCount} file${fileCount === 1 ? "" : "s"}: ${humanSize(fileBytes)}`;
+        }
+        title = `${summary} \u2014 ${note}`;
+    }
+    el.bulkSummary.textContent = summary;
+    el.bulkSummary.title = title;
+    _updateScroll?.();
+}
+

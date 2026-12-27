@@ -30,12 +30,10 @@ _DEV_CACHE: dict[tuple[str, str], tuple[tuple[tuple[str, int, int], ...], ShellA
 
 
 def _load_static_manifest() -> tuple[list[Path], list[Path]]:
-    """Return ordered (css_paths, js_paths) from manifest.json (with temp fallback pre-Phase 2b)."""
+    """Return ordered (css_paths, js_paths) from required manifest.json."""
     manifest_path = _STATIC_DIR / "manifest.json"
     if not manifest_path.is_file():
-        css_files = sorted((_STATIC_DIR / "css").glob("*.css"), key=lambda p: p.name)
-        js_files = sorted((_STATIC_DIR / "js").glob("*.js"), key=lambda p: p.name)
-        return css_files, js_files
+        raise RuntimeError(f"missing static manifest: {manifest_path}")
 
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("schema_version") != 1:
@@ -69,15 +67,9 @@ def _load_static_manifest() -> tuple[list[Path], list[Path]]:
 
 
 def _iter_static_paths() -> list[Path]:
-    """Return index.html, manifest.json (when present), and ordered CSS/JS module paths."""
+    """Return index.html, manifest.json, and ordered CSS/JS module paths."""
     css_files, js_files = _load_static_manifest()
-    paths = [_STATIC_DIR / "index.html"]
-    manifest_path = _STATIC_DIR / "manifest.json"
-    if manifest_path.is_file():
-        paths.append(manifest_path)
-    paths.extend(css_files)
-    paths.extend(js_files)
-    return paths
+    return [_STATIC_DIR / "index.html", _STATIC_DIR / "manifest.json", *css_files, *js_files]
 
 
 def _load_static_assets() -> tuple[str, str, str]:
