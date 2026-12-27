@@ -194,10 +194,12 @@ python3 -m unittest test_file_browser.py
 
 ## Documentation
 
-- [Design Document](docs/design.md) — architecture, protocols, security model, bundler pipeline, and branching workflow
-- [v2.2.1 Upgrade Plan & Design Note](docs/upgrade-v2.2.1.md) — Google Drive Drag & Drop, Card Mode, unified click/dblclick & Marquee, smooth zoom & Gallery, opt-in Hex Mode, online Diff, zero-jump picker/SHA bar & Edit Mode guards
-- [v2.2.0 Upgrade Plan & Design Note](docs/upgrade-v2.2.0.md) — smart archive naming, interactive Move/Copy picker, live FS watcher, fullscreen preview, Image Viewer Pro & EXIF drawer
-- [v2.1.3 Upgrade Plan & Design Note](docs/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
-- [v2.1.0 Upgrade Plan & Design Note](docs/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
-- [Audit & Improvement Plan](docs/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
+- [Documentation Index](docs/README.md) — master index of living architecture docs, screenshots, budgets, waivers, and archives
+- [Design Document](docs/design.md) — stable architecture entry point linking to living specs under `docs/architecture/`
+- [v2.2.2 Upgrade Plan & Design Note](docs/upgrade-v2.2.2.md) — active Agent-First framework, governance, and independent Dev/Test workflow plan
+- [v2.2.1 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.1.md) — Google Drive Drag & Drop, Card Mode, unified click/dblclick & Marquee, smooth zoom & Gallery, opt-in Hex Mode, online Diff, zero-jump picker/SHA bar & Edit Mode guards
+- [v2.2.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.0.md) — smart archive naming, interactive Move/Copy picker, live FS watcher, fullscreen preview, Image Viewer Pro & EXIF drawer
+- [v2.1.3 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
+- [v2.1.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
+- [Audit & Improvement Plan (Archived)](docs/archive/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
 - [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`)

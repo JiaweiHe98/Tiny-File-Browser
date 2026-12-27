@@ -1,0 +1,22 @@
+# Governance-Protected Paths
+/AGENTS.md @JiaweiHe98
+**/AGENTS.md @JiaweiHe98
+**/GEMINI.md @JiaweiHe98
+**/CLAUDE.md @JiaweiHe98
+/.agents/ @JiaweiHe98
+**/.agents/ @JiaweiHe98
+**/.agent/ @JiaweiHe98
+**/_agents/ @JiaweiHe98
+**/_agent/ @JiaweiHe98
+/.agents/*.local.json @JiaweiHe98
+/.github/ @JiaweiHe98
+/.gitignore @JiaweiHe98
+/scripts/ @JiaweiHe98
+/package.json @JiaweiHe98
+/package-lock.json @JiaweiHe98
+/docs/architecture/budgets.json @JiaweiHe98
+/docs/waivers.json @JiaweiHe98
+
+# Test-Code Paths
+/tests/ @JiaweiHe98
+/test_file_browser.py @JiaweiHe98

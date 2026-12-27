@@ -1,0 +1,96 @@
+# Backend Modules & HTTP/WS API Specification
+
+> **Baseline:** `v2.2.1`  
+> **Scope:** Exact 14-module backend inventory under `src/tfb/`, flat bundled namespace rules, HTTP/1.1 transport/caching, complete `/_tfb/*` endpoint contract, and WebSocket / filesystem watcher lifecycle.
+
+---
+
+## 1. Backend Module Inventory (`14` Python Files)
+
+### 1.1 Bundled Modules (`scripts/build.py:MODULE_ORDER`, 11 Files)
+
+Modules are concatenated in topological order into `file_browser.py`:
+
+| Order | Module | Private Prefix(es) | Responsibility |
+| :---: | :--- | :--- | :--- |
+| 1 | `src/tfb/config.py` | — | `APP_NAME`, `__version__`, `INTERNAL_PREFIX`, `ServerConfig` dataclass |
+| 2 | `src/tfb/fs.py` | `_FS_*` | Two-tier path confinement, `lstat()` inspection, 2-pass move/copy planners, search, Range parsing, binary detection, SHA-256 |
+| 3 | `src/tfb/exif.py` | `_EXIF_*` | Bounded pure-stdlib EXIF/IFD1 JPEG thumbnail & image-dimension parser (JPEG/PNG/WebP/TIFF/GIF/BMP/SVG) |
+| 4 | `src/tfb/diff.py` | `_DIFF_*` | Pure-stdlib text/binary/image diff engine (`O(N)` trim, expandable gap slices, word marks, bounded head/tail diff) |
+| 5 | `src/tfb/multipart.py` | — | Streaming `multipart/form-data` parser and RFC 5987 `Content-Disposition` decoder |
+| 6 | `src/tfb/archive.py` | `_ARCHIVE_*` | Chunked zero-temp-disk streaming ZIP/TAR/TAR.GZ generator and `build_archive_basename()` |
+| 7 | `src/tfb/ws.py` | — | Thread-safe RFC 6455 `WebSocketHub` (per-client write lock, async queue, Ping/Pong heartbeat) |
+| 8 | `src/tfb/watcher.py` | `_WATCH_*`, `_IN_*` | On-demand ref-counted `DirectoryWatcher` (Linux `inotify` via `ctypes` + `1.5s` `scandir` polling fallback) |
+| 9 | `src/tfb/http_handler.py` | — | `FileBrowserHandler` (HTTP/1.1 `TCP_NODELAY`, guards, routing, JSON APIs, Range/`sendfile`, archive, upload, WS upgrade) |
+| 10 | `src/tfb/server.py` | — | Dual-stack IPv4/IPv6 `ReusableTCPServer`, NIC IP resolution, `fs_watcher` wiring, idle timeout watchdog |
+| 11 | `src/tfb/cli.py` | — | CLI argument parser, auto-port fallback (`8000`–`8020` -> ephemeral `0`), startup banner |
+
+### 1.2 Package & Dev-Only Modules (3 Files, Outside `MODULE_ORDER`)
+
+| Module | Private Prefix(es) | Responsibility |
+| :--- | :--- | :--- |
+| `src/tfb/__init__.py` | — | Package entrypoint re-exporting public metadata/CLI helpers |
+| `src/tfb/__main__.py` | — | Enables `PYTHONPATH=src python3 -m tfb` execution |
+| `src/tfb/assets.py` | `_DEV_*`, `_STATIC_DIR` | Dev-mode unminified static asset loader with multi-file `(rel_path, mtime_ns, size)` cache (replaced in `file_browser.py` by embedded base85-gzip after `ws.py`) |
+
+### 1.3 Flat Bundled Namespace & Internal Coupling Rules
+- Because `scripts/build.py` strips relative imports and merges all 11 `MODULE_ORDER` modules into a single flat module namespace, every module-private helper and constant must use a unique prefix (`_ARCHIVE_*`, `_EXIF_*`, `_DIFF_*`, `_WATCH_*`, `_IN_*`, `_FS_*`, `_DEV_*`, `_STATIC_DIR`).
+- Keep stdlib import aliases consistent across all modules (for example, `import datetime as _dt`, `import stat as _stat`).
+- `src/tfb/http_handler.py` currently imports **8** lower-layer internal modules directly (`archive`, `assets`, `config`, `diff`, `exif`, `fs`, `multipart`, `ws`) and accesses `watcher.py` dynamically via `getattr(self.server, "fs_watcher", None)`. Splitting `http_handler.py` (1,603 lines, 50 methods) is deferred to `v2.2.3`.
+
+---
+
+## 2. HTTP/1.1 Transport, Caching & 2-RTT Boot
+
+- **`TCP_NODELAY`:** `FileBrowserHandler.disable_nagle_algorithm = True` eliminates Nagle / Delayed ACK pauses on HTTP/1.1 keep-alive sockets.
+- **SPA shell negotiation (`send_shell_response()`):** Serves pre-gzipped `ShellAsset.gzip` bytes when `Accept-Encoding` permits `gzip` (respecting RFC 9110 `q=0`), emits representation-specific ETags (`"<sha256[:16]>-gz"` vs `"<sha256[:16]>"`), `Cache-Control: no-cache, private`, and `Vary: Accept-Encoding`, and returns `304 Not Modified` (`0 B`) on matching `If-None-Match` (exact, weak `W/`, comma list, or `*`). See [build-and-budget.md](build-and-budget.md) for current sizes and ceilings.
+- **Dynamic JSON gzip (`send_json()`):** Compresses JSON responses `>= 1,024 B` (`compresslevel=6, mtime=0`) when accepted and strictly smaller, setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`.
+- **2-RTT cold boot:** Initial SPA load issues a single `GET /_tfb/api/list?path=/...&include_info=1` request (reusing one `disk_usage_info()` call) instead of serializing `/_tfb/api/info` before `/_tfb/api/list`. All auxiliary endpoints (`/checksum`, `/exif`, `/thumb`, `/diff`, `?snippet=1`) are strictly lazy on-demand.
+
+---
+
+## 3. Internal Endpoint Contract (`/_tfb/*`)
+
+All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confinement (unless noted). All mutating endpoints enforce `_check_auth()`, `_check_csrf()`, `_check_writable()`, and `resolve_entry_path()` (symlink-safe). See [security-model.md](security-model.md) for details.
+
+| Method | Endpoint | Guards | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/_tfb/api/info` | Auth | Server metadata (`version`, `hostname`, `read_only`, `follow_symlinks`, limits, disk usage) |
+| `GET` | `/_tfb/api/list?path=/...&include_info=0\|1` | Auth, Browse | `lstat`-safe directory entries, breadcrumbs, parent, disk usage, optional coalesced `info` |
+| `GET` | `/_tfb/api/search?path=/...&q=...` | Auth, Browse | Bounded recursive case-insensitive filename search |
+| `GET` | `/_tfb/api/checksum?path=/...` | Auth, Browse | On-demand SHA-256 hex digest |
+| `GET` | `/_tfb/api/exif?path=/...` | Auth, Browse | Lazy pure-stdlib EXIF metadata & image dimensions |
+| `GET` | `/_tfb/api/thumb?path=/...` | Auth, Browse | Lazy IFD1 JPEG thumbnail (`200 image/jpeg` + `ETag`/`304`, `nosniff`, `CSP: default-src 'none'`; `204` if absent) |
+| `GET` | `/_tfb/api/diff?a=/...&b=/...` | Auth, Browse (both sides) | Pure-stdlib diff (`text` / `binary` / `image`, `context`, `ignore_ws`, `tail`, `slice_a=S:E&slice_b=S:E`) |
+| `GET` | `/_tfb/api/text?path=/...&tail=0\|1&snippet=0\|1` | Auth, Browse | Safe UTF-8 head/tail preview (`snippet=1` caps at `<= 1,024 B`, `<= 10` lines) with binary detection |
+| `POST` | `/_tfb/api/save` | Auth, CSRF, Writable, Entry | Atomic UTF-8 text save (`{"path", "content"}`) |
+| `POST` | `/_tfb/api/mkdir` | Auth, CSRF, Writable, Entry | Create folder (`{"path", "name"}`) |
+| `POST` | `/_tfb/api/rename` | Auth, CSRF, Writable, Entry | Symlink-safe rename (`{"path", "new_name"}`) |
+| `POST` | `/_tfb/api/move` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated move (`{"sources": [...], "destination"}`) |
+| `POST` | `/_tfb/api/copy` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated copy (`{"sources": [...], "destination"}`) |
+| `POST` | `/_tfb/api/delete` | Auth, CSRF, Writable, Entry | Batch symlink-safe delete (`{"paths": [...]}`) |
+| `POST` | `/_tfb/api/upload?path=/...&conflict=rename\|overwrite\|skip` | Auth, CSRF, Writable, Entry | Atomic raw single-file (`X-TFB-Filename`) or multipart upload (incl. `empty_dirs`) |
+| `POST` | `/_tfb/api/archive` | **Auth, CSRF** *(read-only-safe exception)* | Zero-temp-disk streaming archive for multi-selected `paths` using `build_archive_basename()` and dual `Content-Disposition` headers |
+| `GET`/`HEAD` | `/_tfb/download/<path>` | Auth, Browse | Attachment download with `Accept-Ranges`, `206`/`416`, `ETag`/`304`, `If-Range`, and POSIX `os.sendfile()` |
+| `GET`/`HEAD` | `/_tfb/raw/<path>` | Auth, Browse | Inline preview with `Range` + strict CSP sandbox |
+| `GET`/`HEAD` | `/_tfb/archive/<path>?format=zip\|tar&compress=0\|1` | Auth, Browse | Chunked streaming archive with dual `Content-Disposition` (`filename` + RFC 5987 `filename*`) |
+| `GET` | `/_tfb/ws` | Auth | Scoped RFC 6455 live-sync WebSocket (`hello`, client `watch` frames, internal/external `changed` events, Ping/Pong) |
+
+> **Intentional Read-Only Exception (`POST /_tfb/api/archive`):** In `src/tfb/http_handler.py:357-360`, `_route_post()` dispatches `POST /_tfb/api/archive` after `_check_auth()` and `_check_csrf()` **before** `_check_writable()`, because creating a streaming archive does not mutate disk and multi-file downloads must stay usable under `--read-only`.
+
+---
+
+## 4. Direct, Legacy & Error-Handling Routes
+
+- `GET /<dir>` serves the SPA shell hydrated for that directory; `GET /<file>` streams the file directly for `curl`/`wget`.
+- Legacy v1 routes `GET /__ws` and `POST /<path>?action=upload|rename|delete` remain routed through the hardened v2 handlers.
+- Early-rejected `POST` responses emit `Connection: close` so unread request bodies never corrupt HTTP/1.1 keep-alive framing.
+- `FileBrowserHandler` tracks active transfers (`_begin_transfer()` / `_end_transfer()`) to pause the server idle-timeout watchdog during uploads, downloads, and archive streams.
+
+---
+
+## 5. WebSocket & On-Demand `DirectoryWatcher`
+
+- `WebSocketHub` isolates per-client socket writes with a dedicated lock and write timeout, uses `recv_exact()`, caps incoming client frames (`max_ws_frame_bytes = 64 KiB`), and sends periodic server Pings (`ws_ping_interval = 25s`).
+- `DirectoryWatcher` is ref-counted and holds **0 OS watches and consumes 0 CPU** when no WebSocket client is connected.
+- On Linux it prefers `inotify` via stdlib `ctypes` with automatic `1.5s` `scandir` polling fallback elsewhere; ignores sibling `.tfb-tmp-*` files, debounces/throttles bursts, and suppresses echo events via `mark_internal_change()`.

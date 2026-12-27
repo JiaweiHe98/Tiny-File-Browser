@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "artifacts": {
+    "file_browser_disk_bytes": 276480,
+    "file_browser_gzip_bytes": 98304,
+    "shell_gzip_bytes": 53248
+  },
+  "agent_context": {
+    "max_rule_bytes": 24000,
+    "max_root_agents_bytes": 10000,
+    "max_root_agents_lines": 160,
+    "max_scoped_agents_bytes": 6000,
+    "max_skill_lines": 500,
+    "max_skill_bytes": 24000,
+    "default_rules_token_budget": 20000,
+    "default_customization_token_budget": 20000
+  },
+  "tests": {
+    "min_e2e_tests": 23,
+    "min_agent_framework_tests": 12
+  }
+}

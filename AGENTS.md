@@ -1,5 +1,7 @@
 # Agent Guidelines
 
+> **Governance:** This file (`AGENTS.md`) is Governance-Protected. Detailed subsystem specs live under [docs/architecture/](docs/README.md).
+
 ## Repository Language Policy
 
 - All repository artifacts — source code, comments, UI strings, docs, `README.md`, `CHANGELOG.md`, commit messages, and PR descriptions — MUST be written in English.
@@ -7,59 +9,70 @@
 
 ## Architecture & Zero-Runtime-Dependency Invariants
 
-- **100% Python standard library at runtime:** Both bundled `file_browser.py` and dev execution (`PYTHONPATH=src python3 -m tfb`) MUST require zero third-party runtime dependencies. Build-time tooling is strictly limited to pinned `esbuild` declared in `package.json` (`devDependencies` only).
-- **Never edit `file_browser.py` directly:** Make all changes under `src/tfb/` and regenerate via `python3 scripts/build.py`. Always verify byte-exact determinism with `python3 scripts/build.py --check`.
-- **Flat bundled Python namespace:** `scripts/build.py` concatenates every module in `MODULE_ORDER` into a single standalone module. Prefix module-private helpers and constants uniquely (e.g., `_ARCHIVE_*`, `_EXIF_*`, `_WATCH_*`, `_IN_*`) and keep stdlib import aliases consistent across modules (e.g., `import datetime as _dt`).
-- **Plain-HTTP / VPN security boundary:** Every read endpoint MUST run behind `_check_auth()` and enforce `resolve_browse_path()` confinement; every mutating endpoint MUST enforce `_check_auth()`, `_check_csrf()`, `_check_writable()`, and `resolve_entry_path()` (operating on symlinks themselves without dereferencing targets). Never add external CDN dependencies or outbound network calls in the frontend.
+- **100% Python standard library at runtime:** Both bundled `file_browser.py` and dev execution (`PYTHONPATH=src python3 -m tfb`) require zero third-party runtime dependencies. Build-time tooling is strictly limited to pinned `esbuild@0.28.2` in `package.json` (`devDependencies` only).
+- **Never edit `file_browser.py` directly:** Make changes under `src/tfb/` and regenerate via `python3 -BP scripts/build.py`. Always verify determinism with `python3 -BP scripts/build.py --check`.
+- **Flat bundled Python namespace:** `scripts/build.py` concatenates `MODULE_ORDER` into one standalone module. Prefix module-private helpers/constants uniquely (`_ARCHIVE_*`, `_EXIF_*`, `_DIFF_*`, `_WATCH_*`, `_IN_*`, `_FS_*`, `_DEV_*`) and keep stdlib import aliases consistent.
+- **Plain-HTTP / VPN security boundary:** Read endpoints enforce `_check_auth()` and `resolve_browse_path()`; mutating endpoints enforce `_check_auth()`, `_check_csrf()`, `_check_writable()`, and `resolve_entry_path()` (symlink-safe). Exception: `POST /_tfb/api/archive` (`src/tfb/http_handler.py:357-360`) requires auth + CSRF and runs read-only-safe before `_check_writable()`. Never add external CDN dependencies or non-loopback outbound calls in the frontend.
 
 ## Cold-Start Performance & Frontend Consistency Invariants
 
-- **2-RTT boot & single pre-gzipped shell:** Never add extra startup HTTP round trips before the file table renders. Auxiliary endpoints (checksum, EXIF) MUST stay lazy on-demand; background watchers MUST hold 0 watches and consume 0 CPU when no client is connected.
-- **WireGuard TCP window budget:** Keep cold `ShellAsset.gzip` comfortably below `~36 KB` (within 2 WireGuard MTU-1420 TCP congestion windows) and inspect `python3 scripts/build.py --stats` after every change.
-- **Zero native dialogs & zero `<select>`:** Never call `window.alert()`, `window.confirm()`, `window.prompt()`, or render `<select>`; always use the themed `<dialog>` modals and `.tfb-dropdown` system.
-- **Top-layer & cross-environment UI invariants:** Any floating UI triggered while a `<dialog>` is open (`#toast-container`, `#name-tooltip`) MUST reparent into the topmost open `<dialog>` (`.in-modal`) so it paints above `::backdrop`. Every UI change MUST preserve Light/Dark theme parity, `360px` mobile zero horizontal overflow, `prefers-reduced-motion: reduce`, and `--read-only` compatibility.
+- **2-RTT boot & single pre-gzipped shell:** Never add startup HTTP round trips before the file table renders. Auxiliary endpoints (`/checksum`, `/exif`, `/thumb`, `/diff`, `?snippet=1`) stay lazy on-demand; background watchers hold 0 watches and consume 0 CPU when no client is connected.
+- **Artifact & context budgets (Single Source of Truth):** Follow [docs/architecture/build-and-budget.md](docs/architecture/build-and-budget.md) and [docs/architecture/budgets.json](docs/architecture/budgets.json) for all bundle/shell ceilings, Antigravity byte caps, and test-count floors. Inspect `python3 -BP scripts/build.py --stats` after every change.
+- **Zero native dialogs & zero `<select>`:** Never call `window.alert()`, `window.confirm()`, `window.prompt()`, or render `<select>`; use themed `<dialog>` modals and `.tfb-dropdown`.
+- **Top-layer & cross-environment UI invariants:** Any floating UI triggered while a `<dialog>` is open (`#toast-container`, `#name-tooltip`) MUST reparent into the topmost open `<dialog>` (`.in-modal`). Preserve Light/Dark parity, `360px` mobile zero horizontal overflow, `prefers-reduced-motion: reduce`, and `--read-only` compatibility.
+
+## Task-to-Directory Routing Table (Mandatory Context Lookup)
+
+Because directory-based `AGENTS.md` discovery walks upward only, **read the matching scoped guide below before editing any file in that directory** (even when working from repository root, Codex CLI, or Remote Agents):
+
+| Working On... | Read Scoped Guide | Canonical Architecture Doc |
+| :--- | :--- | :--- |
+| Backend Python (`src/tfb/**/*.py`, `file_browser.py`) | [src/tfb/AGENTS.md](src/tfb/AGENTS.md) | [backend-and-api.md](docs/architecture/backend-and-api.md), [security-model.md](docs/architecture/security-model.md) |
+| Frontend static assets (`src/tfb/static/**`) | [src/tfb/static/AGENTS.md](src/tfb/static/AGENTS.md) | [frontend-ui.md](docs/architecture/frontend-ui.md) |
+| Tests & E2E (`tests/**/*.py`, `test_file_browser.py`) | [tests/AGENTS.md](tests/AGENTS.md) | [dev-test-workflow.md](docs/architecture/dev-test-workflow.md) |
+| Build, checks, hooks, CI (`scripts/**`, `package*.json`, `.github/**`) | [scripts/AGENTS.md](scripts/AGENTS.md) | [build-and-budget.md](docs/architecture/build-and-budget.md) |
+| Docs & registries (`docs/**`, `README.md`, `CHANGELOG.md`) | [docs/AGENTS.md](docs/AGENTS.md) | [docs/README.md](docs/README.md) |
+| Agent rules, skills, hooks (`.agents/**`) | `.agents/rules/agent-framework.md` | [dev-test-workflow.md](docs/architecture/dev-test-workflow.md) |
 
 ## Git Commit Identity (Mandatory)
 
-Never create commits using a container or system default Git identity such as `Antigravity <noreply@github.com>` or any generic `noreply@github.com` address. On GitHub, `noreply@github.com` resolves to GitHub's `web-flow` account, making it difficult to track who authored and authorized a commit.
-
-Do **not** hardcode any specific person's name or email in repository config or scripts. Always resolve the Git identity dynamically from the active developer's environment or currently signed-in GitHub account.
+Never create commits using a container or system default identity such as `Antigravity <noreply@github.com>` or generic `noreply@github.com`. Do **not** hardcode any person's name or email in repository config or scripts; resolve dynamically from the active environment or signed-in GitHub account.
 
 Before running `git commit` in a fresh environment or session:
 
-1. If GitHub CLI (`gh`) is available, run `gh auth status` first so any container-managed GitHub integration syncs the signed-in account's Git identity into user-level config.
-2. Check the effective Git identity and its source:
+1. If `gh` is available, run `gh auth status` first so GitHub integration syncs the signed-in identity.
+2. Check effective Git identity and source:
    ```bash
    git config --show-origin user.name
    git config --show-origin user.email
    ```
-3. If `user.email` is already configured to a real developer address (not unset, not `noreply@github.com`, and `user.name` is not `Antigravity`), keep it as-is.
-4. Otherwise (if `user.name`/`user.email` is unset or falls back to a container/system default such as `/etc/gitconfig` with `Antigravity` or `noreply@github.com`):
-   - Derive the identity dynamically from the currently signed-in GitHub account and set it in repo-local Git config:
-     ```bash
-     git config user.name "$(gh api user --jq 'if (.name // "") != "" then .name else .login end')"
-     git config user.email "$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
-     ```
-   - If `gh` is not authenticated or cannot resolve the account, stop and ask the user for the `user.name` and `user.email` to use before committing.
-5. After committing, verify the latest commit identity before pushing:
+3. If `user.email` is already a real developer address (not unset, not `noreply@github.com`, and `user.name` is not `Antigravity`), keep it as-is.
+4. Otherwise, derive dynamically from GitHub and set repo-locally:
+   ```bash
+   git config user.name "$(gh api user --jq 'if (.name // "") != "" then .name else .login end')"
+   git config user.email "$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+   ```
+   If `gh` is unauthenticated or cannot resolve the account, stop and ask the user before committing.
+5. Verify the latest commit identity before pushing:
    ```bash
    git log -1 --format="%an <%ae> | %cn <%ce>"
    ```
 
-## Branch, Confirmation & Release Workflow
+## 3-Branch Governance, Confirmation & Release Workflow
 
-- Always work on the single permanent `dev` branch (fast-forward/sync with `main` before starting new work, open a Pull Request into `main` rather than pushing directly to `main`, and **never delete `dev`** after merge).
-- **Always obtain explicit user confirmation before running `git commit`, `git push`, opening/merging a PR, or creating release tags.**
-- On every version release, synchronize: `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py`, rebuilt `file_browser.py`, `tests/__init__.py`, `tests/test_fs_multipart.py`, `tests/test_frontend_build_and_http.py` (size guards), `CHANGELOG.md`, `docs/design.md`, `README.md`, `docs/upgrade-vX.Y.Z.md`, and all README screenshots.
-
-## Release Screenshots (Mandatory on Version Changes)
-
-- Whenever the project version changes (e.g., updating `VERSION` / `src/tfb/config.py`), regenerate **all** UI screenshots referenced in `README.md` (`docs/screenshots/*.png`, currently `main-view.png`, `bulk-and-actions.png`, `shortcuts-modal.png`, and `dark-mode.png`) against the rebuilt `vX.Y.Z` bundle so every screenshot matches the new version badge and current UI.
+- **Permanent 3-branch topology (`main`, `dev`, `test` — never delete `dev` or `test`):** See [docs/architecture/dev-test-workflow.md](docs/architecture/dev-test-workflow.md) for the complete 4-role disjoint path-ownership matrix and Two-Pass protocol.
+  - **Dev Agent (`dev`):** Runtime code (`src/tfb/**` excl. `AGENTS.md`), rebuilt `file_browser.py`, and ordinary docs. Never weaken or edit `tests/` on `dev`.
+  - **Independent Test/QA Agent (`test`, fresh conversation):** Test-Code Paths ONLY (`tests/**` excl. `AGENTS.md`, plus `test_file_browser.py`). Never edit `src/tfb/` or `file_browser.py` on `test`.
+  - **Governance Mode (`dev`, isolated commit):** `scripts/**`, `package*.json`, `.gitignore`, `.agents/**`, `.github/**`, `**/AGENTS.md`, `budgets.json`, `waivers.json`, and uncatalogued paths — never mix with runtime `src/tfb/` edits in one commit.
+- **Merge-Commit-only (`--no-ff`) PRs** for `test -> dev` and `dev -> main`. Always push `origin/dev` **before** pushing `test`.
+- **Mandatory user confirmation:** Obtain explicit user approval before every `git commit`, `git push`, branch merge, PR creation/merge, or release tag.
+- **Version release sync:** On every release, synchronize `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` version docstring, rebuilt `file_browser.py`, all 4 `docs/screenshots/*.png` (regenerated via `scripts/generate_screenshots.py` against the rebuilt bundle), `CHANGELOG.md`, `README.md`, `docs/design.md`, and the active upgrade plan — zero `tests/` edits on `dev` once version-decoupled.
 
 ## Verification & Testing Gate (Mandatory)
 
-- Before finishing any code task, verify:
-  - `python3 scripts/build.py --check` exits `0` and `python3 scripts/build.py --stats` fits approved ceilings.
+- Before finishing any code or framework task, verify:
+  - `python3 -BP scripts/build.py --check --stats` exits `0` within [budgets.json](docs/architecture/budgets.json) ceilings.
   - `node --check` passes on frontend JS sources.
-  - `python3 -m unittest -v test_file_browser.py` passes 100% with **`0 skipped`** (Playwright real-browser E2E MUST run, with zero uncaught page/console errors and zero unexpected native browser dialogs).
-- Every new backend/frontend feature MUST ship with unit, HTTP/API (including error, auth, and read-only paths), and Playwright E2E coverage (desktop + `360px` mobile + Light/Dark).
+  - `python3 -BP -m unittest -v test_file_browser.py` passes 100% with **`0 skipped`** (Playwright real-browser E2E MUST run, zero console/page errors, zero unexpected native dialogs, zero non-loopback requests).
+  - Once installed (Phase 4), run `python3 -BP scripts/verify.py --full` as the single mandatory verification gate.
+- Every new feature/fix ships with 5-layer coverage (Unit/Boundary, HTTP/API & Security, Bundle Parity/CLI, Playwright E2E desktop + `360px` + Light/Dark + `--read-only`, Adversarial/Regression) authored in an Independent Test Conversation on `test`.

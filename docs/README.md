@@ -1,0 +1,79 @@
+# Documentation Index
+
+Master navigation guide for **Tiny File Browser** documentation. Documents are separated strictly into **living architecture specs**, **active upgrade plan**, **machine-readable governance registries**, **UI screenshots**, and the **immutable historical archive**.
+
+---
+
+## 1. Living Architecture Documentation
+
+| Document | Scope |
+| :--- | :--- |
+| [design.md](design.md) | Stable architecture entry point and release/branching summary |
+| [architecture/overview.md](architecture/overview.md) | Product identity, design principles, non-goals, repo layout, and runtime topology |
+| [architecture/backend-and-api.md](architecture/backend-and-api.md) | 14-module backend inventory, flat namespace rules, HTTP/1.1, `/_tfb/*` contract, WS/watcher |
+| [architecture/frontend-ui.md](architecture/frontend-ui.md) | Static asset inventory, SPA subsystems, responsive/theme invariants, z-index contract |
+| [architecture/security-model.md](architecture/security-model.md) | VPN trust boundary, confinement, CSRF, token auth, read-only mode, CSP, atomic writes |
+| [architecture/build-and-budget.md](architecture/build-and-budget.md) | `scripts/build.py` pipeline, byte-unit convention, ceilings, and waiver policy |
+| [architecture/budgets.json](architecture/budgets.json) | Canonical machine-readable artifact ceilings, context caps, and test-count floors |
+| [waivers.json](waivers.json) | Canonical human-approved exception registry (`test-deletion`, `budget-ceiling`, etc.) |
+| [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) | 4-role ownership, permanent `main`/`dev`/`test` workflow, Two-Pass QA, and defense layers |
+
+---
+
+## 2. Task-to-Documentation Routing Guide
+
+| If you are working on... | Start with... |
+| :--- | :--- |
+| Adding or modifying a backend route or module | [architecture/backend-and-api.md](architecture/backend-and-api.md) + [architecture/security-model.md](architecture/security-model.md) |
+| Modifying UI layout, modals, themes, or mobile responsiveness | [architecture/frontend-ui.md](architecture/frontend-ui.md) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
+| Rebuilding `file_browser.py` or checking size/context caps | [architecture/build-and-budget.md](architecture/build-and-budget.md) + [architecture/budgets.json](architecture/budgets.json) |
+| Running feature dev, independent QA, PRs, or releases | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) |
+| Requesting a test/budget/security exception | [waivers.json](waivers.json) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
+| Checking `v2.2.2` framework rollout status | [upgrade-v2.2.2.md](upgrade-v2.2.2.md) |
+| Researching why a past version made a specific choice | [Historical Archive](#6-historical-archive-docsarchive) |
+
+---
+
+## 3. Single-Source-of-Truth Information Ownership
+
+| Information Category | Canonical Owner | Rule for Other Files |
+| :--- | :--- | :--- |
+| Repo constitutional invariants & task routing | Root `AGENTS.md` | Link here; never duplicate the full constitution |
+| Directory invariants & module catalogs | `<dir>/AGENTS.md` *(planned Phase 2)* | `.agents/rules/*.md` inline via `@[label](path)` with zero duplication |
+| System architecture, routes & security model | `docs/architecture/{overview,backend-and-api,frontend-ui,security-model}.md` | [design.md](design.md) links here; rules summarize constraints only |
+| Numeric ceilings, context caps & test floors | [architecture/budgets.json](architecture/budgets.json) | Companion docs, guardrails, and tests cite/read `budgets.json` |
+| Approved exceptions & ceiling waivers | [waivers.json](waivers.json) | Cite `WAIVER-vX.Y.Z-NN` IDs only; no ad-hoc inline waivers |
+| 4-role ownership, 3-branch Git & Two-Pass QA | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) | Skills reference workflow/templates without duplicating prose |
+| Multi-step procedural runbooks | `.agents/skills/<name>/SKILL.md` *(planned Phase 3)* | Keep concise (`< 500` lines); invoke scripts as black-box CLIs |
+| Historical release notes & past plans | `docs/archive/*.md`, `CHANGELOG.md` | Immutable historical records; excluded from live stale-term checks |
+
+---
+
+## 4. UI Screenshots (`docs/screenshots/`)
+
+All 4 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated against the rebuilt bundle on every version bump:
+
+| Screenshot | Captures |
+| :--- | :--- |
+| [screenshots/main-view.png](screenshots/main-view.png) | Main interface, unified address bar, `#view-toggle`, and custom dropdown |
+| [screenshots/bulk-and-actions.png](screenshots/bulk-and-actions.png) | Multi-select bulk action bar with `Diff` and smart right-click context menu |
+| [screenshots/shortcuts-modal.png](screenshots/shortcuts-modal.png) | Keyboard shortcuts modal (`?`) |
+| [screenshots/dark-mode.png](screenshots/dark-mode.png) | Dark theme and table scroll-overflow cues |
+
+---
+
+## 5. Active Upgrade Plan
+
+- [upgrade-v2.2.2.md](upgrade-v2.2.2.md) — `v2.2.2` Agent-First engineering framework, 4-role governance, guardrails, CI, and independent Dev/Test workflow *(archived to `docs/archive/` when `v2.2.3` starts)*
+
+---
+
+## 6. Historical Archive (`docs/archive/`)
+
+These documents are preserved verbatim as **immutable historical records**. Do not treat their paths, metrics, or checklists as current architecture specifications.
+
+- [archive/upgrade-v2.2.1.md](archive/upgrade-v2.2.1.md) — `v2.2.0 -> v2.2.1` upgrade plan & design note
+- [archive/upgrade-v2.2.0.md](archive/upgrade-v2.2.0.md) — `v2.1.3 -> v2.2.0` upgrade plan & design note
+- [archive/upgrade-v2.1.3.md](archive/upgrade-v2.1.3.md) — `v2.1.2 -> v2.1.3` upgrade plan & design note
+- [archive/upgrade-v2.1.0.md](archive/upgrade-v2.1.0.md) — `v2.0.0 -> v2.1.0` frontend compilation & shell caching note
+- [archive/improvement-plan.md](archive/improvement-plan.md) — `v1.0.0 -> v2.0.0` initial audit & improvement roadmap
