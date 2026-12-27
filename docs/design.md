@@ -22,8 +22,8 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 
 ## Active Plan & Historical Archive
 
-- **Active Upgrade Plan:** [upgrade-v2.2.2.md](upgrade-v2.2.2.md) — `v2.2.2` Agent-First framework upgrade (zero functional code changes; modularization deferred to `v2.2.3`)
-- **Historical Archive:** [docs/archive/](README.md#6-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.1`)
+- **Active Upgrade Plan:** [upgrade-v2.2.3.md](upgrade-v2.2.3.md) — `v2.2.3` functional code modularization (backend `http_*.py`, shared static manifest, JS/CSS split, zero forward refs, and Playwright E2E split)
+- **Historical Archive:** [docs/archive/](README.md#6-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.2`)
 - **Release History:** `CHANGELOG.md`
 
 ---
