@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -71,7 +72,10 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         self.assertIn("[hidden]{display:none!important}", css_min)
 
         node_bin = shutil.which("node")
-        if node_bin:
+        if not node_bin:
+            if os.environ.get("TFB_REQUIRE_NODE") == "1":
+                self.fail("node is required when TFB_REQUIRE_NODE=1")
+        else:
             js_dir = REPO_ROOT / "src" / "tfb" / "static" / "js"
             for js_file in sorted(js_dir.glob("*.js")):
                 mod_chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, check=False)
@@ -101,13 +105,19 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         bundle_gz = gzip.compress(bundle_bytes, compresslevel=9, mtime=0)
         asset = BUNDLE.get_shell_asset(BUNDLE.APP_NAME, BUNDLE.__version__)
 
-        # Regression ceilings for v2.2.1 (approved single-shell budget)
-        self.assertLess(len(bundle_bytes), 270 * 1024, f"bundle exceeded 270 KB: {len(bundle_bytes)} B")
-        self.assertLess(len(bundle_gz), 96 * 1024, f"gzip wire exceeded 96 KB: {len(bundle_gz)} B")
-        self.assertLess(len(asset.gzip), 52 * 1024, f"shell gzip exceeded 52 KB: {len(asset.gzip)} B")
+        # Regression ceilings sourced from docs/architecture/budgets.json (SSOT)
+        budgets = json.loads((REPO_ROOT / "docs" / "architecture" / "budgets.json").read_text(encoding="utf-8"))
+        artifacts = budgets["artifacts"]
+        disk_ceil = int(artifacts["file_browser_disk_bytes"])
+        gz_ceil = int(artifacts["file_browser_gzip_bytes"])
+        shell_gz_ceil = int(artifacts["shell_gzip_bytes"])
+
+        self.assertLess(len(bundle_bytes), disk_ceil, f"bundle exceeded {disk_ceil} B: {len(bundle_bytes)} B")
+        self.assertLess(len(bundle_gz), gz_ceil, f"gzip wire exceeded {gz_ceil} B: {len(bundle_gz)} B")
+        self.assertLess(len(asset.gzip), shell_gz_ceil, f"shell gzip exceeded {shell_gz_ceil} B: {len(asset.gzip)} B")
 
         stats_proc = subprocess.run(
-            [sys.executable, "-B", str(REPO_ROOT / "scripts" / "build.py"), "--stats"],
+            [sys.executable, "-BP", str(REPO_ROOT / "scripts" / "build.py"), "--stats"],
             capture_output=True,
             text=True,
             check=False,
@@ -227,19 +237,23 @@ class HttpNegotiationCachingAndBootTests(ServerCase):
         for idx in range(60):
             (self.root / f"sample_file_{idx:03d}.txt").write_text("data", encoding="utf-8")
 
-        s_plain, h_plain, b_plain = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip;q=0"})
-        self.assertEqual(s_plain, 200)
-        self.assertNotIn("content-encoding", h_plain)
-        self.assertGreaterEqual(len(b_plain), 1024)
-        plain_obj = json.loads(b_plain.decode("utf-8"))
-        self.assertNotIn("info", plain_obj)
+        # Freeze a real disk usage snapshot across the plain vs. gzip pair so
+        # background host disk I/O cannot drift disk.used/disk.free between requests.
+        disk_snapshot = BUNDLE.disk_usage_info(self.root)
+        with mock.patch.object(BUNDLE, "disk_usage_info", return_value=disk_snapshot):
+            s_plain, h_plain, b_plain = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip;q=0"})
+            self.assertEqual(s_plain, 200)
+            self.assertNotIn("content-encoding", h_plain)
+            self.assertGreaterEqual(len(b_plain), 1024)
+            plain_obj = json.loads(b_plain.decode("utf-8"))
+            self.assertNotIn("info", plain_obj)
 
-        s_gz, h_gz, b_gz = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip"})
-        self.assertEqual(s_gz, 200)
-        self.assertEqual(h_gz.get("content-encoding"), "gzip")
-        self.assertEqual(h_gz.get("vary"), "Accept-Encoding")
-        self.assertLess(len(b_gz), len(b_plain))
-        self.assertEqual(json.loads(gzip.decompress(b_gz).decode("utf-8")), plain_obj)
+            s_gz, h_gz, b_gz = self.request("GET", "/_tfb/api/list?path=/", headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(s_gz, 200)
+            self.assertEqual(h_gz.get("content-encoding"), "gzip")
+            self.assertEqual(h_gz.get("vary"), "Accept-Encoding")
+            self.assertLess(len(b_gz), len(b_plain))
+            self.assertEqual(json.loads(gzip.decompress(b_gz).decode("utf-8")), plain_obj)
 
         # ?include_info=1 embeds info and calls disk_usage_info exactly once
         with mock.patch.object(BUNDLE, "disk_usage_info", wraps=BUNDLE.disk_usage_info) as disk_spy:

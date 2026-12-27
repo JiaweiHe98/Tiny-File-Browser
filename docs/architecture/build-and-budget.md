@@ -1,0 +1,67 @@
+# Build Pipeline, Artifact Budgets & Waiver Policy
+
+> **Baseline:** `v2.2.2`  
+> **Single Machine-Readable Source of Truth:** [budgets.json](budgets.json) and [../waivers.json](../waivers.json)
+
+---
+
+## 1. Deterministic Single-File Bundling Pipeline (`scripts/build.py`)
+
+`scripts/build.py` compiles `src/tfb/` into the standalone zero-runtime-dependency executable `file_browser.py`:
+
+1. **Parity & tool-pin checks:** Verifies `VERSION` matches `src/tfb/config.py:__version__`, and verifies the installed `esbuild --version` matches the exact pin in `package.json` (`0.28.2`, `devDependencies` only).
+2. **AST Python extraction:** Parses each of the 11 modules in `MODULE_ORDER` (`config.py`, `fs.py`, `exif.py`, `diff.py`, `multipart.py`, `archive.py`, `ws.py`, `watcher.py`, `http_handler.py`, `server.py`, `cli.py`), strips module docstrings, relative imports, multi-statement function/class docstrings, and full-line comments (via `tokenize`, safe against `#` inside multiline strings), keeps identifiers unmangled, and hoists deduplicated stdlib imports to the top.
+3. **Static asset compilation:** Calls shared `load_static_assets()` to concatenate `sorted(src/tfb/static/css/*.css)` and wrap `sorted(src/tfb/static/js/*.js)` inside a single `"use strict"` IIFE, compiles CSS (`--loader=css --minify`) and JS (`--loader=js --minify --target=es2020`) via pinned `esbuild` over stdin/stdout (zero temp files), and minifies `index.html` via stdlib `minify_html()`.
+4. **Pre-gzipped embedded shell:** Compresses the compiled shell with `gzip.compress(..., compresslevel=9, mtime=0)`, wraps `base85` bytes into 100-char ASCII literal lines (`_EMBEDDED_SHELL_GZIP_B85`), and emits the thread-safe `ShellAsset` cache (`get_shell_asset()` + `render_shell_html()`) after `ws.py` (replacing dev-only `src/tfb/assets.py`).
+5. **Validation & modes:** Syntax-checks the generated bundle via `ast.parse()` before writing `file_browser.py`. Supports `--check` (byte-exact determinism) and `--stats` (module and compression breakdown).
+
+Never edit `file_browser.py` directly. Always modify `src/tfb/` and regenerate via `python3 -BP scripts/build.py`, then verify with `python3 -BP scripts/build.py --check --stats`.
+
+In dev mode (`PYTHONPATH=src python3 -m tfb`), `src/tfb/assets.py` serves unminified assets with a multi-file `(rel_path, mtime_ns, size)` cache for instant reload.
+
+---
+
+## 2. Byte-Unit Convention & Budgets
+
+To prevent unit confusion across build stats, tests, and Antigravity context limits, this repository strictly separates **binary `KiB` (`1,024 B`)** from **decimal bytes**:
+
+- **Binary `KiB` (`1,024 B`):** Used for bundle/artifact metrics and test ceilings (note that legacy `scripts/build.py --stats` output labels `1,024 B` units as `"KB"`).
+- **Decimal bytes (`24,000 B`):** Antigravity's hard per-file truncation cap for standalone `AGENTS.md`, expanded `.agents/rules/*.md` (after `@[label](path)` inlining), and preloaded `SKILL.md` bodies. Antigravity also applies a separate `20,000`-token aggregate rules budget (`defaultRulesBudget`) and a `20,000`-token aggregate customization budget.
+
+All numeric limits below mirror the canonical values in [budgets.json](budgets.json):
+
+### 2.1 Artifact Size Ceilings & Measured `v2.2.2` Baseline
+
+| Metric | `budgets.json` Key | Enforced Ceiling | `v2.2.2` Measured | Headroom |
+| :--- | :--- | :---: | :---: | :---: |
+| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 276,480 B` (`270 KiB`) | `258,196 B` (`252.1 KiB`) | `18,284 B` |
+| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 98,304 B` (`96 KiB`) | `96,072 B` (`93.8 KiB`) | `2,232 B` |
+| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 53,248 B` (`52 KiB`) | `53,018 B` (`51.8 KiB`) | **`230 B`** |
+| Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `208,393 B` (`203.5 KiB`) | — |
+
+### 2.2 Agent Context Caps & Test-Count Floors
+
+| Category | `budgets.json` Key | Limit / Floor |
+| :--- | :--- | :---: |
+| Expanded `.agents/rules/*.md` | `agent_context.max_rule_bytes` | `<= 24,000 B` (decimal) |
+| Root `AGENTS.md` | `agent_context.max_root_agents_bytes` / `max_root_agents_lines` | `<= 10,000 B` / `<= 160` lines |
+| Scoped `<dir>/AGENTS.md` | `agent_context.max_scoped_agents_bytes` | `<= 6,000 B` (decimal) |
+| Skill `SKILL.md` body | `agent_context.max_skill_lines` / `max_skill_bytes` | `< 500` lines / `<= 24,000 B` |
+| Aggregate rules / customization token caps | `agent_context.default_rules_token_budget` / `default_customization_token_budget` | `20,000` tokens each |
+| E2E test-count floor (`tests/test_e2e_*.py`) | `tests.min_e2e_tests` | `>= 23` tests |
+| Agent framework self-test floor | `tests.min_agent_framework_tests` | `>= 12` tests *(enforced once `tests/test_agent_framework.py` exists)* |
+
+---
+
+## 3. Waiver Policy (`docs/waivers.json`)
+
+Any numeric ceiling increase, test-count floor decrease, intentional test deletion/rename, or security-assertion relaxation MUST be registered in [../waivers.json](../waivers.json) (Governance-Protected, Human-approved) with the exact schema:
+
+- `id` — unique waiver identifier (for example, `"WAIVER-v2.2.3-01"`)
+- `category` — `"test-deletion"` | `"test-rename"` | `"security-assertion-change"` | `"budget-ceiling"`
+- `targets` — non-empty array of exact `file::symbol` or `budgets.json` metric keys
+- `rationale` — concrete engineering justification
+- `replacement_coverage` — specific tests or controls replacing or bounding the change
+- `approved_in_pr` — PR number or explicit Human Maintainer approval reference
+
+Ad-hoc inline waivers inside code comments or PR descriptions are not recognized by automated guardrails.

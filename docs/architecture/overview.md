@@ -1,0 +1,104 @@
+# Architecture Overview
+
+> **Baseline:** `v2.2.2` (`VERSION` is the single source of truth)  
+> **Scope:** Product identity, design principles, non-goals, repository layout, and runtime topology for Tiny File Browser.
+
+---
+
+## 1. Product Identity & Design Principles
+
+**Tiny File Browser** is a zero-runtime-dependency, single-file Python 3 web file manager engineered as a fast, ergonomic **SFTP replacement** for remote hosts accessed over trusted VPN tunnels (for example, WireGuard or Tailscale) or SSH port forwarding.
+
+### Core Principles
+1. **Zero runtime dependencies:** Both bundled `file_browser.py` and dev execution (`PYTHONPATH=src python3 -m tfb`) run strictly on the Python 3 standard library. Build-time tooling is limited to pinned `esbuild@0.28.2` in `package.json` (`devDependencies` only).
+2. **One-command remote launch:** Preserves `curl --compressed -fsSL <url> | python3 - ...` execution with zero installation on remote hosts.
+3. **Plain HTTP over VPN:** Transport encryption is delegated to WireGuard/VPN or SSH; the server focuses on HTTP/1.1 transfer speed, resumability, and browser-side safety.
+4. **Maintainable source, deterministic single-file artifact:** Source lives cleanly under `src/tfb/` (with real, unminified `.html`, `.css`, and `.js` assets) and bundles deterministically into `file_browser.py` via `scripts/build.py`.
+
+### Explicit Non-Goals
+- Native TLS/HTTPS termination or ACME certificate management.
+- Direct exposure to untrusted public networks without a VPN or reverse proxy.
+- Multi-user accounts, RBAC, or persistent server-side databases.
+
+---
+
+## 2. Repository Layout
+
+```text
+Tiny-File-Browser/
+├── VERSION                      # Single source of truth for SemVer
+├── CHANGELOG.md                 # Keep a Changelog release history
+├── README.md                    # Public overview, CLI usage & screenshots
+├── AGENTS.md                    # Root constitutional rules for AI agents
+├── package.json                 # Build manifest pinning esbuild@0.28.2 (devDependencies only)
+├── package-lock.json            # Deterministic npm lockfile
+├── file_browser.py              # Auto-generated standalone bundle (never edit directly)
+├── test_file_browser.py         # Unittest discovery entrypoint for tests/
+├── docs/
+│   ├── README.md                # Documentation index & task-routing guide
+│   ├── design.md                # Stable entry point linking to architecture specs
+│   ├── upgrade-v2.2.2.md        # Active upgrade plan (archived when superseded)
+│   ├── waivers.json             # Canonical approved-exception registry
+│   ├── architecture/            # Living subsystem specs & budgets.json
+│   ├── archive/                 # Immutable historical plans & upgrade notes
+│   └── screenshots/             # 4 README screenshots (1280x800 PNGs)
+├── src/tfb/
+│   ├── __init__.py              # Package metadata export
+│   ├── __main__.py              # `python3 -m tfb` entrypoint
+│   ├── assets.py                # Dev-mode static loader (replaced in bundle)
+│   ├── config.py                # APP_NAME, __version__, ServerConfig
+│   ├── fs.py                    # Path confinement, lstat, 2-pass planners, search, Range, SHA-256
+│   ├── exif.py                  # Pure-stdlib EXIF/IFD1 thumbnail & dimension parser
+│   ├── diff.py                  # Pure-stdlib text/binary/image diff engine
+│   ├── multipart.py             # Streaming multipart parser & RFC 5987 Content-Disposition
+│   ├── archive.py               # Chunked streaming ZIP/TAR + smart archive naming
+│   ├── ws.py                    # Thread-safe RFC 6455 WebSocketHub
+│   ├── watcher.py               # Ref-counted inotify + polling DirectoryWatcher
+│   ├── http_handler.py          # HTTP/1.1 handler, routing, APIs, transfers, WS upgrade
+│   ├── server.py                # Dual-stack TCP server, NIC resolution, idle watchdog
+│   ├── cli.py                   # CLI parser, auto-port fallback, startup banner
+│   └── static/
+│       ├── index.html           # Unminified SPA HTML shell
+│       ├── css/                 # Ordered stylesheets (01..03)
+│       └── js/                  # Ordered IIFE scripts (01..09)
+├── scripts/
+│   └── build.py                 # Deterministic AST + esbuild single-file bundler
+└── tests/                       # Modular unit, HTTP/API, CLI & Playwright E2E suites
+```
+
+---
+
+## 3. Runtime Component Topology
+
+```mermaid
+flowchart TD
+    CLI["cli.py (parse_args, NIC resolve, auto-port)"] --> Server["ReusableTCPServer (IPv4/IPv6 + ServerConfig)"]
+    Server --> Watchdog["Idle Timeout Watchdog (paused during transfers)"]
+    Server --> Hub["WebSocketHub (async broadcast queue + ping heartbeat)"]
+    Server --> Watcher["DirectoryWatcher (0 idle watches; inotify / polling)"]
+    Server -->|"1 thread / conn (HTTP/1.1, TCP_NODELAY)"| Handler["FileBrowserHandler"]
+
+    Handler --> Guards["Auth Token + CSRF + Read-Only Guards"]
+    Guards --> Shell["GET /dir -> ShellAsset (pre-gzipped, ETag/304, Vary)"]
+    Guards --> API["/_tfb/api/* (JSON gzip >= 1 KB, ?include_info=1, /exif, /thumb, /diff)"]
+    Guards --> Download["/_tfb/download/* & /_tfb/raw/* (HEAD, Range/206, sendfile)"]
+    Guards --> Archive["/_tfb/archive/* & POST /_tfb/api/archive (Smart naming, ZIP/TAR)"]
+    Guards --> Upload["POST /_tfb/api/upload (Raw stream & Multipart -> atomic os.replace)"]
+    Guards --> WS["GET /_tfb/ws (RFC 6455 + watch frames)"]
+    WS <--> Hub
+    WS -->|"set_client_watch / remove_client"| Watcher
+    Watcher -->|"external / external_removed"| Hub
+    Upload -->|"mark_internal_change + broadcast"| Hub
+    API -->|"mark_internal_change + broadcast"| Hub
+```
+
+---
+
+## 4. Related Living Documents
+
+- [Documentation Index](../README.md) — master guide to all living docs, screenshots, and archives
+- [Backend Modules & HTTP/WS API](backend-and-api.md) — module catalog, flat namespace rules, and `/_tfb/*` contract
+- [Frontend UI & Responsive Architecture](frontend-ui.md) — SPA subsystems, state/interaction model, and z-index contract
+- [Security Model](security-model.md) — VPN trust boundary, confinement, CSRF, token auth, CSP, and atomic writes
+- [Build Pipeline & Budgets](build-and-budget.md) — `scripts/build.py` pipeline and [budgets.json](budgets.json)
+- [Dev/Test Workflow & Governance](dev-test-workflow.md) — 4-role ownership, 3-branch Git topology, and anti-tampering defense

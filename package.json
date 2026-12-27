@@ -2,9 +2,14 @@
   "name": "tiny-file-browser-build",
   "private": true,
   "scripts": {
-    "build": "python3 scripts/build.py",
-    "check": "python3 scripts/build.py --check",
-    "stats": "python3 scripts/build.py --stats"
+    "build": "python3 -BP scripts/build.py",
+    "check": "python3 -BP scripts/build.py --check",
+    "stats": "python3 -BP scripts/build.py --stats",
+    "verify": "python3 -BP scripts/verify.py --full",
+    "verify:fast": "python3 -BP scripts/verify.py --fast",
+    "guardrails": "python3 -BP scripts/check_guardrails.py",
+    "test:integrity": "python3 -BP scripts/check_test_integrity.py --mode static",
+    "screenshots": "python3 -BP scripts/generate_screenshots.py"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

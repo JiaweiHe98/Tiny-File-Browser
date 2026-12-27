@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev, test]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-full:
+    name: verify-full
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install pinned build-time esbuild
+        run: npm ci
+
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -BP -m pip install playwright
+          python3 -BP -m playwright install --with-deps chromium
+
+      - name: Run full verification gate
+        env:
+          TFB_REQUIRE_E2E: "1"
+          TFB_REQUIRE_NODE: "1"
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" = "test" ]; then
+            EXTRA_ARGS="--allow-unregistered-tests"
+          elif [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.ref }}" = "test" ]; then
+            EXTRA_ARGS="--allow-unregistered-tests"
+          fi
+          python3 -BP scripts/verify.py --full --mode static ${EXTRA_ARGS} --receipt /tmp/tfb-verify-receipt.json
+
+      - name: Upload verification receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-receipt-${{ github.run_id }}
+          path: /tmp/tfb-verify-receipt.json
+          if-no-files-found: ignore
+
+  integrity-audit:
+    name: integrity-audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Enforce PR source-branch & same-repository gate
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE_REF="${{ github.base_ref }}"
+          HEAD_REF="${{ github.head_ref }}"
+          HEAD_REPO="${{ github.event.pull_request.head.repo.full_name }}"
+          BASE_REPO="${{ github.repository }}"
+          if [ "${HEAD_REPO}" != "${BASE_REPO}" ]; then
+            echo "::error::Cross-repository fork PR rejected: ${HEAD_REPO} != ${BASE_REPO}"
+            exit 1
+          fi
+          if [ "${BASE_REF}" = "main" ] && [ "${HEAD_REF}" != "dev" ]; then
+            echo "::error::PRs targeting main must come from dev (got ${HEAD_REF})"
+            exit 1
+          fi
+          if [ "${BASE_REF}" = "dev" ] && [ "${HEAD_REF}" != "test" ]; then
+            echo "::error::PRs targeting dev must come from test (got ${HEAD_REF})"
+            exit 1
+          fi
+
+      - name: Run check_test_integrity.py
+        run: |
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*'
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+            if [ "${{ github.base_ref }}" = "dev" ]; then
+              python3 -BP scripts/check_test_integrity.py --mode test-diff --base origin/dev --head "${HEAD_SHA}"
+            else
+              python3 -BP scripts/check_test_integrity.py --mode dev-provenance --base origin/main --head "${HEAD_SHA}"
+            fi
+          elif [ "${{ github.ref_name }}" = "test" ]; then
+            python3 -BP scripts/check_test_integrity.py --mode test-diff --base origin/dev
+          elif [ "${{ github.ref_name }}" = "dev" ]; then
+            python3 -BP scripts/check_test_integrity.py --mode dev-provenance --base origin/main
+          else
+            python3 -BP scripts/check_test_integrity.py --mode static
+          fi
+
+  governance-audit:
+    name: governance-audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run governance-audit and check_guardrails.py --base
+        run: |
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*'
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+            if [ "${{ github.base_ref }}" = "dev" ]; then
+              python3 -BP scripts/check_test_integrity.py --mode governance-audit --base origin/dev --head "${HEAD_SHA}"
+              python3 -BP scripts/check_guardrails.py --base origin/dev --allow-unregistered-tests
+            else
+              python3 -BP scripts/check_test_integrity.py --mode governance-audit --base origin/main --head "${HEAD_SHA}"
+              python3 -BP scripts/check_guardrails.py --base origin/main
+            fi
+          elif [ "${{ github.ref_name }}" = "test" ]; then
+            python3 -BP scripts/check_test_integrity.py --mode governance-audit --base origin/dev
+            python3 -BP scripts/check_guardrails.py --base origin/dev --allow-unregistered-tests
+          elif [ "${{ github.ref_name }}" = "dev" ]; then
+            python3 -BP scripts/check_test_integrity.py --mode governance-audit --base origin/main
+            python3 -BP scripts/check_guardrails.py --base origin/main
+          else
+            # main push: run static guardrails + audit merged second-parent spine when HEAD is a merge commit
+            python3 -BP scripts/check_guardrails.py
+            PARENT_COUNT=$(git rev-list --parents -n 1 HEAD | wc -w)
+            if [ "${PARENT_COUNT}" -ge 3 ]; then
+              python3 -BP scripts/check_test_integrity.py --mode governance-audit --base HEAD^1 --head HEAD^2
+            fi
+          fi
