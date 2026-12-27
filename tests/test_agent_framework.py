@@ -1094,11 +1094,28 @@ class VerifyRunnerTests(unittest.TestCase):
             self.assertIn("AST-discovered tests did not execute", rmiss.stderr)
 
     def test_verify_allow_unregistered_tests_forwarding_and_strict_dev_main_rejection(self) -> None:
-        self.assertTrue(VERIFY._should_allow_unregistered(True, "static", "main"))
-        self.assertTrue(VERIFY._should_allow_unregistered(False, "static", "test"))
-        self.assertTrue(VERIFY._should_allow_unregistered(False, "test-diff", "dev"))
-        self.assertFalse(VERIFY._should_allow_unregistered(False, "static", "dev"))
-        self.assertFalse(VERIFY._should_allow_unregistered(False, "static", "main"))
+        saved_env = {k: os.environ.get(k) for k in ("GITHUB_REF_NAME", "GITHUB_HEAD_REF")}
+        try:
+            for k in saved_env:
+                os.environ.pop(k, None)
+            self.assertTrue(VERIFY._should_allow_unregistered(True, "static", "main"))
+            self.assertTrue(VERIFY._should_allow_unregistered(False, "static", "test"))
+            self.assertTrue(VERIFY._should_allow_unregistered(False, "test-diff", "dev"))
+            self.assertFalse(VERIFY._should_allow_unregistered(False, "static", "dev"))
+            self.assertFalse(VERIFY._should_allow_unregistered(False, "static", "main"))
+
+            os.environ["GITHUB_HEAD_REF"] = "test"
+            self.assertTrue(VERIFY._should_allow_unregistered(False, "static", "HEAD"))
+            os.environ.pop("GITHUB_HEAD_REF", None)
+
+            os.environ["GITHUB_REF_NAME"] = "test"
+            self.assertTrue(VERIFY._should_allow_unregistered(False, "static", "HEAD"))
+        finally:
+            for k, val in saved_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
