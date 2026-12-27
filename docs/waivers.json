@@ -1,4 +1,38 @@
 {
   "schema_version": 1,
-  "waivers": []
+  "waivers": [
+    {
+      "id": "WAIVER-v2.2.3-01",
+      "category": "test-rename",
+      "targets": [
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_boot_version_dev_parity_and_stdin_cli",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_theme_toggle_persistence_and_os_override",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_responsive_toolbar_no_bounce_and_fixed_columns",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_scroll_overflow_cues_scrollbar_and_footer_range",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_navigation_breadcrumbs_and_path_jump",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_file_crud_upload_preview_edit_bulk_and_shortcuts",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_two_tab_websocket_live_sync",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_readonly_and_token_auth_e2e",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_preview_modal_long_filename_keeps_actions_aligned",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_zero_layout_shift_multi_viewport_collision_scroll_dark_and_reduced_motion",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_select_all_indeterminate_shift_clamp_escape_and_honest_sizing",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_upload_dock_lifecycle_fifo_queue_empty_dirs_and_error_state",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_confirm_delete_modal_variants_and_plain_http_copy_fallback",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v220_cold_start_2rtt_smart_zip_toggle_and_context_menus",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v220_interactive_picker_dialog_and_validation",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v220_modal_toast_layer_sha_bar_tooltip_fullscreen_and_image_exif",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v220_external_fs_live_sync_and_deleted_folder_recovery",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v221_picker_zero_jump_and_sha_bar_zero_shift",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v221_drag_drop_upload_move_copy_self_nest_and_readonly",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v221_card_mode_unified_interaction_marquee_canvas_menu_touch_and_mobile",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v221_smooth_zoom_image_gallery_and_opt_in_hex_viewer",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v221_online_diff_all_modes_controls_stale_and_mobile",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_v221_edit_mode_cancel_ctrl_s_and_dirty_guards",
+        "tests/test_e2e_browser.py::BrowserE2EAndIntegrationTests.test_e2e_harness_keyword_only_open_page_and_zero_outbound_guard"
+      ],
+      "rationale": "v2.2.3 modularization splits the 3,126-line tests/test_e2e_browser.py monolith into a shared harness plus 4 domain-focused Playwright suites, changing module/class test IDs without deleting or weakening any assertion.",
+      "replacement_coverage": "All 24 E2E tests relocate verbatim into tests/e2e_harness.py (E2EBaseCase) and tests/test_e2e_{core_layout,crud_upload,views_dnd,preview_diff}.py preserving >= 24 E2E tests, >= 113 total tests, and 0 skipped under verify.py --full.",
+      "approved_in_pr": "Human Maintainer approval in v2.2.3 Phase 1 Governance plan"
+    }
+  ]
 }

@@ -651,6 +651,8 @@ def _check_module_catalogs(repo_root: Path, allow_unregistered_tests: bool, erro
     if static_dir.is_dir():
         if (static_dir / "index.html").is_file() and "index.html" not in static_agents:
             errors.append("src/tfb/static/AGENTS.md missing catalog entry for index.html")
+        if (static_dir / "manifest.json").is_file() and "manifest.json" not in static_agents:
+            errors.append("src/tfb/static/AGENTS.md missing catalog entry for manifest.json")
         for css in sorted((static_dir / "css").glob("*.css")):
             if f"css/{css.name}" not in static_agents:
                 errors.append(f"src/tfb/static/AGENTS.md missing catalog entry for css/{css.name}")
@@ -835,7 +837,53 @@ def _check_version_budgets_and_waivers(repo_root: Path, base_ref: str | None, er
     return budgets
 
 
+def _check_static_manifest(repo_root: Path, errors: list[str]) -> None:
+    static_dir = repo_root / "src" / "tfb" / "static"
+    manifest_path = static_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    rel_manifest = "src/tfb/static/manifest.json"
+    try:
+        data = json.loads(manifest_path.read_text("utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"{rel_manifest}: invalid JSON: {exc}")
+        return
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        errors.append(f"{rel_manifest}: root must be an object with schema_version == 1")
+        return
+
+    for kind in ("css", "js"):
+        entries = data.get(kind)
+        if not isinstance(entries, list) or not entries:
+            errors.append(f"{rel_manifest}: '{kind}' must be a non-empty list")
+            continue
+        pat = re.compile(rf"{kind}/[A-Za-z0-9._-]+\.{kind}")
+        seen: set[str] = set()
+        for item in entries:
+            if not isinstance(item, str) or ".." in item or not pat.fullmatch(item):
+                errors.append(f"{rel_manifest}: invalid {kind} entry {item!r}")
+                continue
+            if item in seen:
+                errors.append(f"{rel_manifest}: duplicate {kind} entry {item!r}")
+                continue
+            seen.add(item)
+            if not (static_dir / item).is_file():
+                errors.append(f"{rel_manifest}: missing {kind} file {item!r}")
+        kind_dir = static_dir / kind
+        if kind_dir.is_dir():
+            for fp in sorted(kind_dir.glob(f"*.{kind}")):
+                rel_asset = f"{kind}/{fp.name}"
+                if rel_asset not in seen:
+                    errors.append(f"{rel_manifest}: orphan {kind} file not listed in manifest: {rel_asset}")
+
+    for loader_rel in ("scripts/build.py", "src/tfb/assets.py"):
+        loader_path = repo_root / loader_rel
+        if loader_path.is_file() and "manifest.json" not in loader_path.read_text("utf-8"):
+            errors.append(f"{loader_rel}: must load static asset order from manifest.json")
+
+
 def _check_source_and_package_invariants(repo_root: Path, errors: list[str]) -> None:
+    _check_static_manifest(repo_root, errors)
     # 1. Frontend static invariants
     static_dir = repo_root / "src" / "tfb" / "static"
     if static_dir.is_dir():

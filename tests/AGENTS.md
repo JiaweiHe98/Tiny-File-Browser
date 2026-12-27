@@ -13,11 +13,16 @@
 - `test_fs_multipart.py` — path confinement, symlink semantics, Range parsing, multipart parsing, version parity
 - `test_http_api.py` — directory listing, search, save/mkdir/rename/move/copy/delete, thumbs, snippets, diff, auth & read-only APIs
 - `test_transfers_archive.py` — Range/206/416, `sendfile`, atomic uploads, streaming ZIP/TAR archives
-- `test_ws_security_cli.py` — WebSocket framing, CSRF, `--read-only`, `--token`, CLI/NIC binding, watcher, EXIF guards
+- `test_ws_security_cli.py` — WebSocket framing, CSRF, `--read-only`, `--token`, CLI/NIC binding, watcher, EXIF guards, canonical `/_tfb/*` security matrix
 - `test_frontend_build_and_http.py` — HTML minifier, esbuild compile + `node --check`, determinism/ceilings, shell gzip/ETag/304, `TCP_NODELAY`
 - `test_edge_cases_and_cli.py` — dev/bundle parity, API edge cases, static dialog/`<select>` checks, WS Ping heartbeat, CLI errors
-- `test_e2e_browser.py` — real-browser Playwright E2E (desktop, `360px` mobile, Light/Dark, `--read-only`, drag/drop, Card/List, Gallery, Hex, Diff, Edit)
-- `test_agent_framework.py` *(planned Phase 5 on `test`)* — positive/negative self-tests for guardrails, integrity modes, hooks, `verify.py`, and screenshots
+- `test_e2e_browser.py` — monolithic Playwright E2E suite (splits into harness + 4 suites below in `v2.2.3` Phase 4)
+- `e2e_harness.py` *(Phase 4, `test`)* — `_SubprocessServer`, `E2EBaseCase` (single Playwright skip & `_open_page` listeners)
+- `test_e2e_core_layout.py` *(Phase 4, `test`)* — `E2ECoreLayoutTests`: boot, theme, toolbar, scroll cues, breadcrumbs, layout shift
+- `test_e2e_crud_upload.py` *(Phase 4, `test`)* — `E2ECrudUploadTests`: CRUD, WS sync, readonly/token, upload dock/FIFO, confirm/copy
+- `test_e2e_views_dnd.py` *(Phase 4, `test`)* — `E2EViewsDndTests`: selection, 2-RTT/ZIP/menus, picker, DnD, Card/marquee/mobile
+- `test_e2e_preview_diff.py` *(Phase 4, `test`)* — `E2EPreviewDiffTests`: preview, toast/SHA/EXIF, FS sync, zoom/Gallery/Hex, Diff, Edit
+- `test_agent_framework.py` — positive/negative self-tests for guardrails, integrity, hooks, `verify.py`, screenshots
 
 ---
 
@@ -44,4 +49,4 @@
 
 - Targeted run: `python3 -BP -m unittest tests.<module>`
 - Full discovery: `python3 -BP -m unittest -v test_file_browser.py`
-- Full gated run *(available after Phase 4)*: `python3 -BP scripts/verify.py --full`
+- Full gated run: `python3 -BP scripts/verify.py --full`

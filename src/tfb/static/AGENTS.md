@@ -1,40 +1,36 @@
 # Frontend Static Guidelines (`src/tfb/static/`)
 
-> **Scope:** Applies to `index.html`, `css/*.css`, and `js/*.js` under `src/tfb/static/`.  
-> **Canonical Docs:** [Root AGENTS.md](../../../AGENTS.md) · [Frontend UI Spec](../../../docs/architecture/frontend-ui.md) · [Budgets SSOT](../../../docs/architecture/budgets.json)  
-> **Governance:** This file (`src/tfb/static/AGENTS.md`) is Governance-Protected. Dev edits static sources on `dev` only and rebuilds `file_browser.py`.
+> **Scope:** `index.html`, `manifest.json`, `css/*.css`, `js/*.js` under `src/tfb/static/`.  
+> **Docs:** [Root AGENTS.md](../../../AGENTS.md) · [Frontend Spec](../../../docs/architecture/frontend-ui.md) · [Budgets](../../../docs/architecture/budgets.json)  
+> **Governance:** Governance-Protected. Dev edits static sources on `dev` only and rebuilds `file_browser.py`.
 
 ---
 
-## Asset Catalog (1 HTML, 3 CSS, 9 JS)
+## Asset Catalog
 
-- `index.html` — unminified SPA shell (pre-paint theme bootstrap, address bar, List/Card views, `#floating-dock`, 6 `<dialog>` modals)
+- `index.html` — SPA shell (pre-paint theme, address bar, List/Card views, `#floating-dock`, 6 `<dialog>` modals)
+- `manifest.json` — *(Phase 2)* single source of truth for ordered `css`/`js` arrays shared by `assets.py` & `scripts/build.py`
 
-### Stylesheets (`css/`, concatenated in sorted order)
-- `css/01-tokens-base.css` — Light/Dark theme tokens, base resets, focus styles
-- `css/02-layout-table.css` — header, address bar, toolbar, List table, Card Mode, Marquee, Drag & Drop, bulk bar, footer, dock, breakpoints
-- `css/03-modals-preview.css` — shared modals, `#picker-dialog`, preview modal, Image Viewer Pro, EXIF drawer, Hex viewer, Diff modal
+### Active (`v2.2.2`, pruned in Phase 3b)
+- **CSS:** `css/01-tokens-base.css` (tokens/resets), `css/02-layout-table.css` (layout/List/Card/DnD/dock/breakpoints), `css/03-modals-preview.css` (modals/picker/preview/EXIF/Hex/Diff)
+- **JS (single `"use strict"` IIFE):** `js/01-core.js`, `js/02-tooltip.js`, `js/03-table.js`, `js/04-menus.js`, `js/05-picker.js`, `js/06-preview.js`, `js/07-uploads.js`, `js/08-diff.js`, `js/09-boot.js`
 
-### Scripts (`js/`, wrapped in one `"use strict"` IIFE in sorted order)
-- `js/01-core.js` — storage keys, shared `state`/`el`, `MODAL_DIALOGS`, `syncToastHost()`, API helpers, themed `<dialog>` helpers, clipboard copy
-- `js/02-tooltip.js` — singleton `#name-tooltip` popover (`.in-modal` reparenting)
-- `js/03-table.js` — directory fetch, search, breadcrumbs, selection, List/Card rendering, lazy thumb/snippet queue, Marquee, scroll cues, column resize
-- `js/04-menus.js` — toggleable `···` `#row-menu`, single/bulk/canvas context menus, `.tfb-dropdown` controller
-- `js/05-picker.js` — fixed-height `#picker-dialog` (`mode: "folder" | "file"`), live validation, `+ New folder`
-- `js/06-preview.js` — preview modal, fullscreen, floating `#preview-sha-bar`, Image Viewer Pro/Gallery, EXIF drawer + `Pin`, binary card, opt-in Hex viewer, dirty-guarded Edit Mode
-- `js/07-uploads.js` — `mkdir`/`rename`/`delete`, smart `Content-Disposition` archive download, `copyCurlCommand()`, FIFO upload queue, empty dirs, drop traversal
-- `js/08-diff.js` — `#diff-dialog`, Split/Unified, 3-tier large-file defense, expandable gaps, minimap, `.patch` export, binary/image `.diff-meta-table`, live WS stale banner
-- `js/09-boot.js` — WebSocket sync, global event/shortcut wiring, capture-phase menu dismissal, Drag & Drop coordinator, theme toggle, 2-RTT boot
-
-**Single-IIFE coupling caveat:** All 9 JS files share one closure and currently contain **18 cross-file forward references** (earlier files calling later files). Avoid adding new forward references; modularization is deferred to `v2.2.3`.
+### Planned Semantic Modules (`v2.2.3` Phase 3, ordered via `manifest.json`)
+- **CSS (cascade order):** `css/tokens-base.css`, `css/layout-header.css`, `css/view-table.css`, `css/view-card.css`, `css/dnd-marquee-dock.css`, `css/modals-base.css`, `css/preview-image-exif.css`, `css/preview-hex.css`, `css/diff-modal.css`
+- **JS (0 cross-file forward refs):**
+  - Core/transport: `js/core.js` (state, API, dialogs, `hooks`), `js/tooltip.js`, `js/ws.js`, `js/theme.js`
+  - Actions/picker: `js/uploads-core.js`, `js/uploads-queue.js`, `js/picker.js`
+  - Preview/diff: `js/preview-image.js`, `js/preview-hex.js`, `js/preview-modal.js`, `js/diff-render.js`, `js/diff-modal.js`
+  - UI/views/boot: `js/dnd.js`, `js/menus.js`, `js/state-selection.js`, `js/breadcrumbs.js`, `js/table-render.js`, `js/card-render.js`, `js/marquee-scroll.js`, `js/events-boot.js`
 
 ---
 
 ## Frontend Invariants
 
-- **Zero native dialogs & zero `<select>`:** Never call `window.alert()`, `window.confirm()`, or `window.prompt()`; never render `<select>`. Use themed `<dialog>` modals (registered in `MODAL_DIALOGS`) and `.tfb-dropdown`.
-- **Zero external CDN / outbound calls:** Never load external scripts, fonts, styles, or APIs. Only W3C XML/SVG namespace URIs (`http://www.w3.org/2000/svg`, `http://www.w3.org/1999/xlink`, `http://www.w3.org/1999/xhtml`) are allowed.
-- **Top-layer `.in-modal` invariant:** Floating UI triggered while a `<dialog>` is open (`#toast-container`, `#name-tooltip`) MUST reparent into the topmost open `<dialog>` (`.in-modal`) so it paints above `::backdrop`. Follow the z-index contract in [frontend-ui.md](../../../docs/architecture/frontend-ui.md).
-- **2-RTT cold boot & shell budget:** Never add startup HTTP round trips before the table renders; keep `/checksum`, `/exif`, `/thumb`, `/diff`, and `?snippet=1` lazy on-demand. Respect `artifacts.shell_gzip_bytes` in [budgets.json](../../../docs/architecture/budgets.json) (`< 52 KiB`; `v2.2.1` has only `230 B` headroom).
-- **Cross-environment parity:** Preserve Light/Dark themes, `360px` mobile zero horizontal overflow, `prefers-reduced-motion: reduce`, and `--read-only` compatibility.
-- **Syntax & rebuild:** Validate every edited JS file with `node --check`, rebuild via `python3 -BP scripts/build.py`, and check `python3 -BP scripts/build.py --check --stats`.
+- **Zero native dialogs & zero `<select>`:** Never call `window.alert()`, `window.confirm()`, or `window.prompt()`; never render `<select>`. Use themed `<dialog>` modals (`MODAL_DIALOGS`) and `.tfb-dropdown`.
+- **Zero external CDN / outbound calls:** Only W3C XML/SVG namespace URIs (`http://www.w3.org/2000/svg`, `http://www.w3.org/1999/xlink`, `http://www.w3.org/1999/xhtml`) are allowed.
+- **Top-layer `.in-modal` invariant:** Floating UI while a `<dialog>` is open (`#toast-container`, `#name-tooltip`) MUST reparent into the topmost open `<dialog>` (`.in-modal`). Follow [frontend-ui.md](../../../docs/architecture/frontend-ui.md).
+- **Manifest & zero forward refs:** Register every `css/*.css` and `js/*.js` in `manifest.json` (no orphans). Never add cross-file JS forward references (enforced in Phase 3b).
+- **2-RTT boot & shell budget:** Keep `/checksum`, `/exif`, `/thumb`, `/diff`, `?snippet=1` lazy. Stay within `artifacts.shell_gzip_bytes` in [budgets.json](../../../docs/architecture/budgets.json) (`< 52 KiB`).
+- **Cross-env parity:** Preserve Light/Dark themes, `360px` mobile zero horizontal overflow, `prefers-reduced-motion: reduce`, and `--read-only`.
+- **Syntax & rebuild:** Run `node --check` on edited JS, rebuild via `python3 -BP scripts/build.py`, and verify with `--check --stats`.
