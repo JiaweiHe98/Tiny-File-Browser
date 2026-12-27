@@ -3794,10 +3794,9 @@ class DirectoryWatcher:
                     pass
 
 # ==========================================================================
-# Module: tfb/http_handler.py
+# Module: tfb/http_base.py
 # ==========================================================================
 
-SANDBOXED_INLINE_EXTENSIONS = frozenset({".html", ".htm", ".xhtml", ".svg", ".xml"})
 JSON_GZIP_MIN_BYTES = 1024
 
 
@@ -3852,11 +3851,7 @@ def _etag_matches(if_none_match: str, etag: str) -> bool:
     return any(_norm(candidate) == target for candidate in raw.split(",") if candidate.strip())
 
 
-class FileBrowserHandler(BaseHTTPRequestHandler):
-
-    protocol_version = "HTTP/1.1"
-    disable_nagle_algorithm = True
-    server_version = f"TinyFileBrowser/{__version__}"
+class _HttpBaseMixin:
 
     @property
     def cfg(self) -> ServerConfig:
@@ -3961,203 +3956,145 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
         return True
 
 
-    def do_HEAD(self) -> None:
-        self._touch()
+    def _parse_content_length(self) -> int | None:
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            self.send_json({"ok": False, "error": "Content-Length header is required"}, HTTPStatus.LENGTH_REQUIRED)
+            return None
         try:
-            self._route_get(head_only=True)
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-        except Exception as exc:
-            self.send_error_page(HTTPStatus.INTERNAL_SERVER_ERROR, "Server error", str(exc), head_only=True)
+            length = int(raw.strip())
+        except ValueError:
+            self.send_json({"ok": False, "error": "invalid Content-Length header"}, HTTPStatus.BAD_REQUEST)
+            return None
+        if length < 0:
+            self.send_json({"ok": False, "error": "invalid Content-Length header"}, HTTPStatus.BAD_REQUEST)
+            return None
+        return length
 
-    def do_GET(self) -> None:
-        self._touch()
+    def read_urlencoded_form(self) -> dict[str, list[str]] | None:
+        length = self._parse_content_length()
+        if length is None:
+            return None
+        if length > self.cfg.max_json_body_bytes:
+            self.send_json({"ok": False, "error": "request body too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return None
+        data = self.rfile.read(length).decode("utf-8", "replace")
+        return parse_qs(data)
+
+    def read_json_body(self) -> dict[str, object] | None:
+        length = self._parse_content_length()
+        if length is None:
+            return None
+        if length > self.cfg.max_json_body_bytes:
+            self.send_json({"ok": False, "error": "request body too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
         try:
-            self._route_get(head_only=False)
-        except (BrokenPipeError, ConnectionResetError):
+            parsed = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            self.send_json({"ok": False, "error": "invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+            return None
+        if not isinstance(parsed, dict):
+            self.send_json({"ok": False, "error": "JSON body must be an object"}, HTTPStatus.BAD_REQUEST)
+            return None
+        return parsed
+
+    def send_json(
+        self,
+        data: dict[str, object],
+        status: HTTPStatus = HTTPStatus.OK,
+        head_only: bool = False,
+    ) -> None:
+        if int(status) >= 400 and self.command == "POST":
             self.close_connection = True
-        except Exception as exc:
-            self.send_error_page(HTTPStatus.INTERNAL_SERVER_ERROR, "Server error", str(exc))
+        encoded = json.dumps(data).encode("utf-8")
+        body = encoded
+        eligible = len(encoded) >= JSON_GZIP_MIN_BYTES
+        use_gzip = False
+        if eligible and _client_accepts_gzip(self.headers.get("Accept-Encoding", "")):
+            compressed = gzip.compress(encoded, compresslevel=6, mtime=0)
+            if len(compressed) < len(encoded):
+                body = compressed
+                use_gzip = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if eligible:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
 
-    def do_POST(self) -> None:
-        self._touch()
-        try:
-            self._route_post()
-        except (BrokenPipeError, ConnectionResetError):
+    def send_shell_response(self, head_only: bool = False) -> None:
+        asset = get_shell_asset(APP_NAME, __version__)
+        use_gzip = _client_accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        body = asset.gzip if use_gzip else asset.plain
+        etag = asset.etag_gzip if use_gzip else asset.etag_plain
+
+        if _etag_matches(self.headers.get("If-None-Match", ""), etag):
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache, private")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, private")
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def send_html(self, body: str, status: HTTPStatus = HTTPStatus.OK, head_only: bool = False) -> None:
+        if int(status) >= 400 and self.command == "POST":
             self.close_connection = True
-        except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        encoded = body.encode("utf-8", "replace")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(encoded)
 
+    def send_error_page(
+        self,
+        status: HTTPStatus,
+        title: str,
+        message: str,
+        head_only: bool = False,
+    ) -> None:
+        body = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{html.escape(title)} - {html.escape(APP_NAME)}</title>"
+            "<style>body{font:15px/1.5 system-ui,sans-serif;margin:48px auto;max-width:560px;padding:0 20px;"
+            "color:#17212b;background:#f4f6f8}@media(prefers-color-scheme:dark){body{color:#edf2f7;background:#101418}}"
+            "a{color:#1267a8}@media(prefers-color-scheme:dark){a{color:#6fb7f1}}</style>"
+            f"</head><body><h1>{html.escape(title)}</h1><p>{html.escape(message)}</p>"
+            "<p><a href='/'>Back to root</a></p></body></html>"
+        )
+        self.send_html(body, status=status, head_only=head_only)
 
-    def _route_get(self, head_only: bool) -> None:
-        parsed = urlsplit(self.path)
-        query = parse_qs(parsed.query)
-        is_api = parsed.path.startswith(f"{INTERNAL_PREFIX}/api/")
+# ==========================================================================
+# Module: tfb/http_api_read.py
+# ==========================================================================
 
-        auth_state = self._check_auth(parsed.path, query, is_api=is_api)
-        if auth_state != "ok":
-            return
-
-        if parsed.path in (f"{INTERNAL_PREFIX}/ws", "/__ws"):
-            if head_only:
-                self.send_error_page(HTTPStatus.BAD_REQUEST, "Bad request", "HEAD not supported for WebSocket", head_only=True)
-                return
-            self.handle_websocket()
-            return
-
-        if parsed.path == f"{INTERNAL_PREFIX}/api/info":
-            self.api_info(head_only=head_only)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/list":
-            self.api_list(query, head_only=head_only)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/search":
-            self.api_search(query, head_only=head_only)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/checksum":
-            self.api_checksum(query, head_only=head_only)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/text":
-            self.api_text(query, head_only=head_only)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/exif":
-            self.api_exif(query, head_only=head_only)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/thumb":
-            self.api_thumb(query, head_only=head_only)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/diff":
-            self.api_diff(query, head_only=head_only)
-            return
-
-        if parsed.path.startswith(f"{INTERNAL_PREFIX}/download"):
-            rel = parsed.path[len(f"{INTERNAL_PREFIX}/download"):] or "/"
-            self._serve_file_path(rel, disposition="attachment", head_only=head_only)
-            return
-
-        if parsed.path.startswith(f"{INTERNAL_PREFIX}/raw"):
-            rel = parsed.path[len(f"{INTERNAL_PREFIX}/raw"):] or "/"
-            self._serve_file_path(rel, disposition="inline", head_only=head_only)
-            return
-
-        if parsed.path.startswith(f"{INTERNAL_PREFIX}/archive"):
-            rel = parsed.path[len(f"{INTERNAL_PREFIX}/archive"):] or "/"
-            self.handle_archive_get(rel, query, head_only=head_only)
-            return
-
-        target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
-        if target is None:
-            self.send_error_page(HTTPStatus.FORBIDDEN, "Forbidden", "That path is outside the browse root.", head_only=head_only)
-            return
-        if not target.exists():
-            self.send_error_page(HTTPStatus.NOT_FOUND, "Not found", "That file or folder does not exist.", head_only=head_only)
-            return
-
-        action = query.get("action", ["browse"])[0]
-        if action == "download":
-            self.send_file_response(target, disposition="attachment", head_only=head_only)
-            return
-        if action == "raw":
-            self.send_file_response(target, disposition="inline", head_only=head_only)
-            return
-        if action != "browse":
-            self.send_error_page(HTTPStatus.BAD_REQUEST, "Bad request", f"Unknown action: {action}", head_only=head_only)
-            return
-
-        if target.is_file():
-            self.send_file_response(target, disposition="attachment", head_only=head_only)
-            return
-        if not target.is_dir():
-            self.send_error_page(HTTPStatus.BAD_REQUEST, "Unsupported", "This path is not a regular file or folder.", head_only=head_only)
-            return
-
-        self.send_shell_response(head_only=head_only)
-
-    def _route_post(self) -> None:
-        parsed = urlsplit(self.path)
-        query = parse_qs(parsed.query)
-        is_api = parsed.path.startswith(f"{INTERNAL_PREFIX}/")
-
-        if self._check_auth(parsed.path, query, is_api=True) != "ok":
-            return
-        if not self._check_csrf():
-            return
-
-        if parsed.path == f"{INTERNAL_PREFIX}/api/archive":
-            self.api_archive_post()
-            return
-
-        if not self._check_writable():
-            return
-
-        if parsed.path == f"{INTERNAL_PREFIX}/api/upload":
-            raw_dir = query.get("path", ["/"])[0]
-            conflict = query.get("conflict", ["rename"])[0]
-            target = resolve_browse_path(self.root, raw_dir, follow_symlinks=self.cfg.follow_symlinks)
-            if target is None:
-                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
-                return
-            if not target.exists():
-                self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
-                return
-            self.upload_files(target, conflict=conflict)
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/mkdir":
-            self.api_mkdir()
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/rename":
-            self.api_rename()
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/move":
-            self.api_move()
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/copy":
-            self.api_copy()
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/delete":
-            self.api_delete()
-            return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/save":
-            self.api_save_text()
-            return
-
-        if is_api:
-            self.send_json({"ok": False, "error": f"unknown endpoint: {parsed.path}"}, HTTPStatus.NOT_FOUND)
-            return
-
-        action = query.get("action", [""])[0]
-        if action == "upload":
-            target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
-            if target is None:
-                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
-                return
-            if not target.exists():
-                self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
-                return
-            conflict = query.get("conflict", ["rename"])[0]
-            self.upload_files(target, conflict=conflict)
-            return
-
-        entry = resolve_entry_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
-        if entry is None:
-            self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
-            return
-        if not entry.exists() and not entry.is_symlink():
-            self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
-            return
-
-        if action == "rename":
-            form = self.read_urlencoded_form()
-            if form is None:
-                return
-            self._perform_rename(entry, form.get("name", [""])[0])
-            return
-        if action == "delete":
-            self._perform_delete([entry])
-            return
-
-        self.send_json({"ok": False, "error": f"unknown action: {action}"}, HTTPStatus.BAD_REQUEST)
-
+class _HttpReadApiMixin:
 
     def _build_info_payload(self, disk: dict[str, object] | None = None) -> dict[str, object]:
         return {
@@ -4449,6 +4386,12 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             self._end_transfer()
         self.send_json(result, head_only=head_only)
 
+# ==========================================================================
+# Module: tfb/http_api_write.py
+# ==========================================================================
+
+class _HttpWriteApiMixin:
+
     def api_save_text(self) -> None:
         payload = self.read_json_body()
         if payload is None:
@@ -4695,6 +4638,14 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
         for parent in touched_parents:
             self.broadcast_change("delete", parent)
 
+# ==========================================================================
+# Module: tfb/http_transfer.py
+# ==========================================================================
+
+SANDBOXED_INLINE_EXTENSIONS = frozenset({".html", ".htm", ".xhtml", ".svg", ".xml"})
+
+
+class _HttpTransferMixin:
 
     def _serve_file_path(self, raw_path: str, disposition: str, head_only: bool) -> None:
         target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
@@ -4921,21 +4872,11 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
         finally:
             self._end_transfer()
 
+# ==========================================================================
+# Module: tfb/http_upload.py
+# ==========================================================================
 
-    def _parse_content_length(self) -> int | None:
-        raw = self.headers.get("Content-Length")
-        if raw is None:
-            self.send_json({"ok": False, "error": "Content-Length header is required"}, HTTPStatus.LENGTH_REQUIRED)
-            return None
-        try:
-            length = int(raw.strip())
-        except ValueError:
-            self.send_json({"ok": False, "error": "invalid Content-Length header"}, HTTPStatus.BAD_REQUEST)
-            return None
-        if length < 0:
-            self.send_json({"ok": False, "error": "invalid Content-Length header"}, HTTPStatus.BAD_REQUEST)
-            return None
-        return length
+class _HttpUploadMixin:
 
     def _commit_atomic_upload(self, tmp_path: Path, destination: Path, conflict: str) -> Path | None:
         if conflict == "skip":
@@ -5128,6 +5069,221 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
         if saved:
             self.broadcast_change("upload", target)
 
+# ==========================================================================
+# Module: tfb/http_handler.py
+# ==========================================================================
+
+class FileBrowserHandler(
+    _HttpReadApiMixin,
+    _HttpWriteApiMixin,
+    _HttpTransferMixin,
+    _HttpUploadMixin,
+    _HttpBaseMixin,
+    BaseHTTPRequestHandler,
+):
+
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    server_version = f"TinyFileBrowser/{__version__}"
+
+
+    def do_HEAD(self) -> None:
+        self._touch()
+        try:
+            self._route_get(head_only=True)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as exc:
+            self.send_error_page(HTTPStatus.INTERNAL_SERVER_ERROR, "Server error", str(exc), head_only=True)
+
+    def do_GET(self) -> None:
+        self._touch()
+        try:
+            self._route_get(head_only=False)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as exc:
+            self.send_error_page(HTTPStatus.INTERNAL_SERVER_ERROR, "Server error", str(exc))
+
+    def do_POST(self) -> None:
+        self._touch()
+        try:
+            self._route_post()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as exc:
+            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
+    def _route_get(self, head_only: bool) -> None:
+        parsed = urlsplit(self.path)
+        query = parse_qs(parsed.query)
+        is_api = parsed.path.startswith(f"{INTERNAL_PREFIX}/api/")
+
+        auth_state = self._check_auth(parsed.path, query, is_api=is_api)
+        if auth_state != "ok":
+            return
+
+        if parsed.path in (f"{INTERNAL_PREFIX}/ws", "/__ws"):
+            if head_only:
+                self.send_error_page(HTTPStatus.BAD_REQUEST, "Bad request", "HEAD not supported for WebSocket", head_only=True)
+                return
+            self.handle_websocket()
+            return
+
+        if parsed.path == f"{INTERNAL_PREFIX}/api/info":
+            self.api_info(head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/list":
+            self.api_list(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/search":
+            self.api_search(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/checksum":
+            self.api_checksum(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/text":
+            self.api_text(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/exif":
+            self.api_exif(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/thumb":
+            self.api_thumb(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/diff":
+            self.api_diff(query, head_only=head_only)
+            return
+
+        if parsed.path.startswith(f"{INTERNAL_PREFIX}/download"):
+            rel = parsed.path[len(f"{INTERNAL_PREFIX}/download"):] or "/"
+            self._serve_file_path(rel, disposition="attachment", head_only=head_only)
+            return
+
+        if parsed.path.startswith(f"{INTERNAL_PREFIX}/raw"):
+            rel = parsed.path[len(f"{INTERNAL_PREFIX}/raw"):] or "/"
+            self._serve_file_path(rel, disposition="inline", head_only=head_only)
+            return
+
+        if parsed.path.startswith(f"{INTERNAL_PREFIX}/archive"):
+            rel = parsed.path[len(f"{INTERNAL_PREFIX}/archive"):] or "/"
+            self.handle_archive_get(rel, query, head_only=head_only)
+            return
+
+        target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+        if target is None:
+            self.send_error_page(HTTPStatus.FORBIDDEN, "Forbidden", "That path is outside the browse root.", head_only=head_only)
+            return
+        if not target.exists():
+            self.send_error_page(HTTPStatus.NOT_FOUND, "Not found", "That file or folder does not exist.", head_only=head_only)
+            return
+
+        action = query.get("action", ["browse"])[0]
+        if action == "download":
+            self.send_file_response(target, disposition="attachment", head_only=head_only)
+            return
+        if action == "raw":
+            self.send_file_response(target, disposition="inline", head_only=head_only)
+            return
+        if action != "browse":
+            self.send_error_page(HTTPStatus.BAD_REQUEST, "Bad request", f"Unknown action: {action}", head_only=head_only)
+            return
+
+        if target.is_file():
+            self.send_file_response(target, disposition="attachment", head_only=head_only)
+            return
+        if not target.is_dir():
+            self.send_error_page(HTTPStatus.BAD_REQUEST, "Unsupported", "This path is not a regular file or folder.", head_only=head_only)
+            return
+
+        self.send_shell_response(head_only=head_only)
+
+    def _route_post(self) -> None:
+        parsed = urlsplit(self.path)
+        query = parse_qs(parsed.query)
+        is_api = parsed.path.startswith(f"{INTERNAL_PREFIX}/")
+
+        if self._check_auth(parsed.path, query, is_api=True) != "ok":
+            return
+        if not self._check_csrf():
+            return
+
+        if parsed.path == f"{INTERNAL_PREFIX}/api/archive":
+            self.api_archive_post()
+            return
+
+        if not self._check_writable():
+            return
+
+        if parsed.path == f"{INTERNAL_PREFIX}/api/upload":
+            raw_dir = query.get("path", ["/"])[0]
+            conflict = query.get("conflict", ["rename"])[0]
+            target = resolve_browse_path(self.root, raw_dir, follow_symlinks=self.cfg.follow_symlinks)
+            if target is None:
+                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
+                return
+            if not target.exists():
+                self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
+                return
+            self.upload_files(target, conflict=conflict)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/mkdir":
+            self.api_mkdir()
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/rename":
+            self.api_rename()
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/move":
+            self.api_move()
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/copy":
+            self.api_copy()
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/delete":
+            self.api_delete()
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/save":
+            self.api_save_text()
+            return
+
+        if is_api:
+            self.send_json({"ok": False, "error": f"unknown endpoint: {parsed.path}"}, HTTPStatus.NOT_FOUND)
+            return
+
+        action = query.get("action", [""])[0]
+        if action == "upload":
+            target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+            if target is None:
+                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
+                return
+            if not target.exists():
+                self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
+                return
+            conflict = query.get("conflict", ["rename"])[0]
+            self.upload_files(target, conflict=conflict)
+            return
+
+        entry = resolve_entry_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+        if entry is None:
+            self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
+            return
+        if not entry.exists() and not entry.is_symlink():
+            self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
+            return
+
+        if action == "rename":
+            form = self.read_urlencoded_form()
+            if form is None:
+                return
+            self._perform_rename(entry, form.get("name", [""])[0])
+            return
+        if action == "delete":
+            self._perform_delete([entry])
+            return
+
+        self.send_json({"ok": False, "error": f"unknown action: {action}"}, HTTPStatus.BAD_REQUEST)
+
 
     def broadcast_change(self, action: str, path: Path) -> None:
         watcher = getattr(self.server, "fs_watcher", None)
@@ -5189,126 +5345,6 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             if hub is not None:
                 hub.remove(client)
             client.close()
-
-
-    def read_urlencoded_form(self) -> dict[str, list[str]] | None:
-        length = self._parse_content_length()
-        if length is None:
-            return None
-        if length > self.cfg.max_json_body_bytes:
-            self.send_json({"ok": False, "error": "request body too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-            return None
-        data = self.rfile.read(length).decode("utf-8", "replace")
-        return parse_qs(data)
-
-    def read_json_body(self) -> dict[str, object] | None:
-        length = self._parse_content_length()
-        if length is None:
-            return None
-        if length > self.cfg.max_json_body_bytes:
-            self.send_json({"ok": False, "error": "request body too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-            return None
-        raw = self.rfile.read(length) if length else b"{}"
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except ValueError:
-            self.send_json({"ok": False, "error": "invalid JSON body"}, HTTPStatus.BAD_REQUEST)
-            return None
-        if not isinstance(parsed, dict):
-            self.send_json({"ok": False, "error": "JSON body must be an object"}, HTTPStatus.BAD_REQUEST)
-            return None
-        return parsed
-
-    def send_json(
-        self,
-        data: dict[str, object],
-        status: HTTPStatus = HTTPStatus.OK,
-        head_only: bool = False,
-    ) -> None:
-        if int(status) >= 400 and self.command == "POST":
-            self.close_connection = True
-        encoded = json.dumps(data).encode("utf-8")
-        body = encoded
-        eligible = len(encoded) >= JSON_GZIP_MIN_BYTES
-        use_gzip = False
-        if eligible and _client_accepts_gzip(self.headers.get("Accept-Encoding", "")):
-            compressed = gzip.compress(encoded, compresslevel=6, mtime=0)
-            if len(compressed) < len(encoded):
-                body = compressed
-                use_gzip = True
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if eligible:
-            self.send_header("Vary", "Accept-Encoding")
-        if use_gzip:
-            self.send_header("Content-Encoding", "gzip")
-        if self.close_connection:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        if not head_only:
-            self.wfile.write(body)
-
-    def send_shell_response(self, head_only: bool = False) -> None:
-        asset = get_shell_asset(APP_NAME, __version__)
-        use_gzip = _client_accepts_gzip(self.headers.get("Accept-Encoding", ""))
-        body = asset.gzip if use_gzip else asset.plain
-        etag = asset.etag_gzip if use_gzip else asset.etag_plain
-
-        if _etag_matches(self.headers.get("If-None-Match", ""), etag):
-            self.send_response(HTTPStatus.NOT_MODIFIED)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "no-cache, private")
-            self.send_header("Vary", "Accept-Encoding")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache, private")
-        self.send_header("ETag", etag)
-        self.send_header("Vary", "Accept-Encoding")
-        if use_gzip:
-            self.send_header("Content-Encoding", "gzip")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if not head_only:
-            self.wfile.write(body)
-
-    def send_html(self, body: str, status: HTTPStatus = HTTPStatus.OK, head_only: bool = False) -> None:
-        if int(status) >= 400 and self.command == "POST":
-            self.close_connection = True
-        encoded = body.encode("utf-8", "replace")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("Cache-Control", "no-store")
-        if self.close_connection:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        if not head_only:
-            self.wfile.write(encoded)
-
-    def send_error_page(
-        self,
-        status: HTTPStatus,
-        title: str,
-        message: str,
-        head_only: bool = False,
-    ) -> None:
-        body = (
-            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            f"<title>{html.escape(title)} - {html.escape(APP_NAME)}</title>"
-            "<style>body{font:15px/1.5 system-ui,sans-serif;margin:48px auto;max-width:560px;padding:0 20px;"
-            "color:#17212b;background:#f4f6f8}@media(prefers-color-scheme:dark){body{color:#edf2f7;background:#101418}}"
-            "a{color:#1267a8}@media(prefers-color-scheme:dark){a{color:#6fb7f1}}</style>"
-            f"</head><body><h1>{html.escape(title)}</h1><p>{html.escape(message)}</p>"
-            "<p><a href='/'>Back to root</a></p></body></html>"
-        )
-        self.send_html(body, status=status, head_only=head_only)
 
 # ==========================================================================
 # Module: tfb/server.py

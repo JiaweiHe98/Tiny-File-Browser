@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "css": [
+    "css/01-tokens-base.css",
+    "css/02-layout-table.css",
+    "css/03-modals-preview.css"
+  ],
+  "js": [
+    "js/01-core.js",
+    "js/02-tooltip.js",
+    "js/03-table.js",
+    "js/04-menus.js",
+    "js/05-picker.js",
+    "js/06-preview.js",
+    "js/07-uploads.js",
+    "js/08-diff.js",
+    "js/09-boot.js"
+  ]
+}
