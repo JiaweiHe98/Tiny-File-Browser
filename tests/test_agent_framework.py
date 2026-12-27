@@ -140,10 +140,15 @@ class GuardrailsAuditorTests(unittest.TestCase):
     def test_frontend_svg_allowlist_comment_regex_and_dialog_bypass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            core_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "01-core.js").read_text(encoding="utf-8")
-            stripped_core = GUARDRAILS._strip_js_comments(core_js)
-            self.assertIsNone(GUARDRAILS.NATIVE_DIALOG_RE.search(stripped_core))
-            self.assertIsNone(GUARDRAILS.SELECT_TAG_RE.search(stripped_core))
+            static_dir = REPO_ROOT / "src" / "tfb" / "static"
+            manifest = json.loads((static_dir / "manifest.json").read_text(encoding="utf-8"))
+            js_entries = manifest.get("js", [])
+            self.assertTrue(js_entries, "manifest.json must list at least one JS module")
+            for rel_js in js_entries:
+                js_text = (static_dir / rel_js).read_text(encoding="utf-8")
+                stripped_js = GUARDRAILS._strip_js_comments(js_text)
+                self.assertIsNone(GUARDRAILS.NATIVE_DIALOG_RE.search(stripped_js), rel_js)
+                self.assertIsNone(GUARDRAILS.SELECT_TAG_RE.search(stripped_js), rel_js)
 
             # Allowed W3C SVG namespace + comment/regex literal mentioning alert must pass
             _write(root / "src" / "tfb" / "static" / "index.html", '<svg xmlns="http://www.w3.org/2000/svg"></svg>')
@@ -437,6 +442,52 @@ class GuardrailsAuditorTests(unittest.TestCase):
             self.assertIn("must start with 'python3 -BP'", h2j)
             self.assertIn("missing explicit '--event pre-tool-use'", h2j)
             self.assertIn("PreToolUse matcher missing tools", h2j)
+
+    def test_static_manifest_guardrail_checks_schema_orphans_and_loaders(self) -> None:
+        errs_ok: list[str] = []
+        GUARDRAILS._check_static_manifest(REPO_ROOT, errs_ok)
+        self.assertEqual(errs_ok, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = root / "src" / "tfb" / "static" / "manifest.json"
+            _write(manifest_path, "{not-json")
+            errs_json: list[str] = []
+            GUARDRAILS._check_static_manifest(root, errs_json)
+            self.assertTrue(any("invalid JSON" in e for e in errs_json))
+
+            _write(manifest_path, json.dumps({"schema_version": 2, "css": [], "js": []}))
+            errs_ver: list[str] = []
+            GUARDRAILS._check_static_manifest(root, errs_ver)
+            self.assertTrue(any("schema_version == 1" in e for e in errs_ver))
+
+            _write(root / "src" / "tfb" / "static" / "js" / "a.js", "const a = 1;\n")
+            _write(root / "src" / "tfb" / "static" / "js" / "orphan.js", "const o = 1;\n")
+            _write(root / "scripts" / "build.py", "# loader without manifest reference\n")
+            _write(root / "src" / "tfb" / "assets.py", "# loader without manifest reference\n")
+            _write(
+                manifest_path,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "css": [],
+                        "js": ["js/../evil.js", "js/a.js", "js/a.js", "js/missing.js"],
+                    }
+                ),
+            )
+            errs_bad: list[str] = []
+            GUARDRAILS._check_static_manifest(root, errs_bad)
+            joined = "\n".join(errs_bad)
+            for needle in (
+                "'css' must be a non-empty list",
+                "invalid js entry 'js/../evil.js'",
+                "duplicate js entry 'js/a.js'",
+                "missing js file 'js/missing.js'",
+                "orphan js file not listed in manifest: js/orphan.js",
+                "scripts/build.py: must load static asset order from manifest.json",
+                "src/tfb/assets.py: must load static asset order from manifest.json",
+            ):
+                self.assertIn(needle, joined)
 
 
 class TestIntegrityAuditorTests(unittest.TestCase):
@@ -813,6 +864,46 @@ class GoodE2ETests(unittest.TestCase):
             _write(repo / "scripts" / "tool.py", "T = 42\n")
             t_errs = "\n".join(INTEGRITY.run_mode(repo, "governance-audit", "origin/dev", None))
             self.assertIn("test branch forbids Governance-Protected edits", t_errs)
+
+    def test_manifest_runtime_classification_and_e2e_base_hooks(self) -> None:
+        self.assertTrue(INTEGRITY.is_runtime_source_path("src/tfb/static/manifest.json"))
+        self.assertTrue(INTEGRITY.is_dev_path("src/tfb/static/manifest.json"))
+        self.assertFalse(INTEGRITY.is_governance_path("src/tfb/static/manifest.json"))
+        self.assertFalse(INTEGRITY.is_test_code_path("src/tfb/static/manifest.json"))
+
+        self.assertIn(
+            ("tests/e2e_harness.py", "E2EBaseCase", "playwright is not installed"),
+            INTEGRITY.LEGACY_SKIP_ALLOWLIST,
+        )
+
+        bad_harness = (
+            "import unittest\n"
+            "class E2EBaseCase(unittest.TestCase):\n"
+            "    def _open_page(self):\n"
+            "        page.on('pageerror', lambda e: None)\n"
+            "        page.on('console', lambda m: None)\n"
+        )
+        errs_bad: list[str] = []
+        INTEGRITY._check_static_test_file("tests/e2e_harness.py", bad_harness, errs_bad)
+        self.assertTrue(
+            any("E2EBaseCase._open_page must keep pageerror, console, and dialog listeners" in e for e in errs_bad),
+            errs_bad,
+        )
+
+        good_harness = (
+            "import unittest\n"
+            "class E2EBaseCase(unittest.TestCase):\n"
+            "    def _open_page(self):\n"
+            "        page.on('pageerror', lambda e: None)\n"
+            "        page.on('console', lambda m: None)\n"
+            "        page.on('dialog', lambda d: None)\n"
+        )
+        errs_good: list[str] = []
+        INTEGRITY._check_static_test_file("tests/e2e_harness.py", good_harness, errs_good)
+        self.assertFalse(
+            any("E2EBaseCase._open_page" in e for e in errs_good),
+            errs_good,
+        )
 
 
 class GuardHookLiveTests(unittest.TestCase):
