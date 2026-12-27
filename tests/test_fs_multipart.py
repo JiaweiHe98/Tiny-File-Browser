@@ -11,8 +11,11 @@ from .helpers import BUNDLE, REPO_ROOT
 
 class FilesystemAndMultipartTests(unittest.TestCase):
     def test_version_matches_version_file(self) -> None:
+        from tfb import config as tfb_config
+
         version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "2.2.1")
+        self.assertRegex(version, r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+        self.assertEqual(tfb_config.__version__, version)
         self.assertEqual(BUNDLE.__version__, version)
 
     def test_human_size_formats_common_units(self) -> None:

@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
 from .helpers import REPO_ROOT
@@ -29,8 +30,18 @@ def _drain_stream(stream) -> None:
     try:
         for _line in stream:
             pass
-    except Exception:
+    except (OSError, ValueError):
         pass
+
+
+def _is_allowed_browser_request_url(url: str) -> bool:
+    """Allow only loopback origins and in-memory schemes inside Playwright E2E runs."""
+    parsed = urlsplit(url)
+    if parsed.scheme in ("data", "blob", "about"):
+        return True
+    if parsed.scheme in ("http", "https", "ws", "wss") and parsed.hostname in ("127.0.0.1", "::1", "localhost"):
+        return True
+    return False
 
 
 class _SubprocessServer:
@@ -98,10 +109,18 @@ class _SubprocessServer:
                 proc.stderr.close()
 
 
-@unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
+@unittest.skipUnless(
+    sync_playwright is not None or os.environ.get("TFB_REQUIRE_E2E") == "1",
+    "playwright is not installed",
+)
 class BrowserE2EAndIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        if sync_playwright is None:
+            raise RuntimeError(
+                "playwright is required when TFB_REQUIRE_E2E=1; run "
+                "`python3 -BP -m pip install playwright && python3 -BP -m playwright install --with-deps chromium`"
+            )
         cls._pw = sync_playwright().start()
         cls._browser = cls._pw.chromium.launch(ignore_default_args=["--hide-scrollbars"])
         cls._version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -155,6 +174,7 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
 
     def _open_page(
         self,
+        *,
         viewport: tuple[int, int] = (1280, 800),
         color_scheme: str = "light",
         allow_console_errors: bool = False,
@@ -171,12 +191,18 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page_errors: list[str] = []
         console_errors: list[str] = []
         native_dialogs: list[tuple[str, str]] = []
+        outbound_requests: list[str] = []
         page.on("pageerror", lambda err: page_errors.append(str(err)))
         page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
         page.on("dialog", lambda d: (native_dialogs.append((d.type, d.message)), d.dismiss()))
+        page.on(
+            "request",
+            lambda req: outbound_requests.append(req.url) if not _is_allowed_browser_request_url(req.url) else None,
+        )
 
         def _cleanup() -> None:
             ctx.close()
+            self.assertEqual(outbound_requests, [], f"Forbidden non-loopback browser requests: {outbound_requests}")
             self.assertEqual(native_dialogs, [], f"Unexpected native browser dialogs: {native_dialogs}")
             self.assertEqual(page_errors, [], f"Uncaught page errors: {page_errors}")
             if not allow_console_errors:
@@ -3057,6 +3083,44 @@ class BrowserE2EAndIntegrationTests(unittest.TestCase):
         page.wait_for_function("() => !document.getElementById('preview-dialog').open")
         self.assertEqual(note.read_text(encoding="utf-8"), "final saved close\n")
 
+    def test_e2e_harness_keyword_only_open_page_and_zero_outbound_guard(self) -> None:
+        with self.assertRaises(TypeError):
+            self._open_page((1280, 800))  # type: ignore[misc]
 
+        for allowed in (
+            "http://127.0.0.1:8000/",
+            "http://localhost:8000/_tfb/api/list",
+            "http://[::1]:8000/",
+            "ws://127.0.0.1:8000/_tfb/ws",
+            "data:image/svg+xml,<svg></svg>",
+            "blob:http://127.0.0.1:8000/abc",
+            "about:blank",
+        ):
+            self.assertTrue(_is_allowed_browser_request_url(allowed), f"expected allowed URL: {allowed}")
 
+        for blocked in (
+            "https://cdn.example.com/a.js",
+            "http://192.0.2.1/leak",
+            "wss://evil.example/ws",
+            "https://fonts.googleapis.com/css2",
+        ):
+            self.assertFalse(_is_allowed_browser_request_url(blocked), f"expected blocked URL: {blocked}")
 
+        root = self._make_temp_dir()
+        (root / "sample.txt").write_text("zero outbound check\n", encoding="utf-8")
+        rw_srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+
+        for srv, kwargs in (
+            (rw_srv, {"viewport": (1280, 800), "color_scheme": "light"}),
+            (rw_srv, {"viewport": (1280, 800), "color_scheme": "dark"}),
+            (rw_srv, {"viewport": (360, 640), "color_scheme": "light"}),
+            (rw_srv, {"viewport": (1280, 800), "reduced_motion": "reduce"}),
+            (ro_srv, {"viewport": (1280, 800), "color_scheme": "light"}),
+        ):
+            page = self._open_page(**kwargs)
+            page.goto(f"{srv.base_url}/", wait_until="networkidle")
+            self._wait_ready(page)
+            self.assertEqual(page.locator(".version-badge").inner_text().strip(), f"v{self._version}")
+            overflow = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+            self.assertLessEqual(overflow, 0, f"horizontal overflow detected for {kwargs}: {overflow}px")
