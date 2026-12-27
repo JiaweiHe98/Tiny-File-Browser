@@ -55,16 +55,6 @@ MODULE_ORDER = [
     "cli.py",
 ]
 
-# Temporary bridge between Phase 1 (Governance) and Phase 2 (Dev backend split);
-# removed unconditionally in Phase 3b once all 5 http_*.py mixins exist.
-_OPTIONAL_UNTIL_PHASE2 = frozenset({
-    "http_base.py",
-    "http_api_read.py",
-    "http_api_write.py",
-    "http_transfer.py",
-    "http_upload.py",
-})
-
 _RAW_BLOCK_RE = re.compile(
     r"(<(?:pre|textarea|script|style)\b[^>]*>.*?</(?:pre|textarea|script|style)>)",
     flags=re.IGNORECASE | re.DOTALL,
@@ -174,12 +164,10 @@ def minify_html(src: str) -> str:
 
 
 def load_static_manifest(static_dir: Path = STATIC_DIR) -> tuple[list[Path], list[Path]]:
-    """Return ordered (css_paths, js_paths) from manifest.json, or sorted glob before Phase 2."""
+    """Return ordered (css_paths, js_paths) from required manifest.json."""
     manifest_path = static_dir / "manifest.json"
     if not manifest_path.is_file():
-        css_files = sorted((static_dir / "css").glob("*.css"), key=lambda p: p.name)
-        js_files = sorted((static_dir / "js").glob("*.js"), key=lambda p: p.name)
-        return css_files, js_files
+        raise RuntimeError(f"missing static manifest: {manifest_path}")
 
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("schema_version") != 1:
@@ -386,8 +374,6 @@ def build_bundle_with_stats() -> tuple[str, dict[str, object]]:
 
     for filename in MODULE_ORDER:
         mod_path = SRC_DIR / filename
-        if not mod_path.is_file() and filename in _OPTIONAL_UNTIL_PHASE2:
-            continue
         imports, body = _extract_module(mod_path)
         all_imports.extend(imports)
         sections.append((filename, body))

@@ -62,6 +62,7 @@ REQUIRED_FILES = [
     "scripts/check_test_integrity.py",
     "scripts/generate_screenshots.py",
     "scripts/guard_hook.py",
+    "src/tfb/static/manifest.json",
 ]
 
 NON_BUNDLED_TFB_FILES = {"__init__.py", "__main__.py", "assets.py"}
@@ -882,8 +883,89 @@ def _check_static_manifest(repo_root: Path, errors: list[str]) -> None:
             errors.append(f"{loader_rel}: must load static asset order from manifest.json")
 
 
+def _strip_js_comments_and_strings(src: str) -> str:
+    """Strip JS line/block comments and string/template literals for safe identifier scanning."""
+    out: list[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        elif ch in ('"', "'", "`"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == quote:
+                    i += 1
+                    break
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _check_js_forward_refs(repo_root: Path, errors: list[str]) -> None:
+    """Enforce zero duplicate top-level JS functions and zero cross-file forward references."""
+    static_dir = repo_root / "src" / "tfb" / "static"
+    manifest_path = static_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        data = json.loads(manifest_path.read_text("utf-8"))
+    except json.JSONDecodeError:
+        return
+    entries = data.get("js") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return
+
+    js_paths: list[tuple[str, Path]] = []
+    for item in entries:
+        if not isinstance(item, str) or ".." in item or not item.startswith("js/"):
+            continue
+        fp = static_dir / item
+        if fp.is_file():
+            js_paths.append((item, fp))
+
+    defs: dict[str, tuple[int, str]] = {}
+    fn_decl_re = re.compile(r"^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", re.M)
+    for idx, (rel, fp) in enumerate(js_paths):
+        src = fp.read_text("utf-8")
+        for m in fn_decl_re.finditer(src):
+            name = m.group(1)
+            if name in defs:
+                errors.append(f"duplicate top-level JS function {name}() in {defs[name][1]} and {rel}")
+            else:
+                defs[name] = (idx, rel)
+
+    for idx, (rel, fp) in enumerate(js_paths):
+        clean = _strip_js_comments_and_strings(fp.read_text("utf-8"))
+        for name, (def_idx, def_rel) in sorted(defs.items()):
+            if def_idx > idx and re.search(rf"(?<![.\w$]){re.escape(name)}\s*\(", clean):
+                errors.append(
+                    f"src/tfb/static/{rel}: cross-file JS forward reference to {name}() (defined later in src/tfb/static/{def_rel})"
+                )
+
+
 def _check_source_and_package_invariants(repo_root: Path, errors: list[str]) -> None:
     _check_static_manifest(repo_root, errors)
+    _check_js_forward_refs(repo_root, errors)
     # 1. Frontend static invariants
     static_dir = repo_root / "src" / "tfb" / "static"
     if static_dir.is_dir():

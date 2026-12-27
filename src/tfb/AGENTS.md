@@ -17,11 +17,11 @@
 6. `archive.py` (`_ARCHIVE_*`) — chunked zero-temp-disk ZIP/TAR/TAR.GZ streamer and `build_archive_basename()`
 7. `ws.py` — thread-safe RFC 6455 `WebSocketHub` (per-client write lock, async queue, Ping/Pong)
 8. `watcher.py` (`_WATCH_*`, `_IN_*`) — ref-counted `DirectoryWatcher` (Linux `inotify` via `ctypes` + `1.5s` `scandir` fallback; 0 idle watches/CPU)
-9. `http_base.py` (`_HTTP_*`) — *(Phase 2)* transport helpers, auth/CSRF/writable guards, JSON/shell/HTML/error writers (`_HttpBaseMixin`)
-10. `http_api_read.py` (`_HTTP_*`) — *(Phase 2)* read-only JSON API endpoints (`_HttpReadApiMixin`)
-11. `http_api_write.py` (`_HTTP_*`) — *(Phase 2)* mutating JSON API endpoints (`_HttpWriteApiMixin`)
-12. `http_transfer.py` (`_HTTP_*`) — *(Phase 2)* file serving, Range/`sendfile`, and streaming archives (`_HttpTransferMixin`)
-13. `http_upload.py` (`_HTTP_*`) — *(Phase 2)* atomic raw single-file and multipart uploads (`_HttpUploadMixin`)
+9. `http_base.py` (`_HTTP_*`) — transport helpers, auth/CSRF/writable guards, JSON/shell/HTML/error writers (`_HttpBaseMixin`)
+10. `http_api_read.py` (`_HTTP_*`) — read-only JSON API endpoints (`_HttpReadApiMixin`)
+11. `http_api_write.py` (`_HTTP_*`) — mutating JSON API endpoints (`_HttpWriteApiMixin`)
+12. `http_transfer.py` (`_HTTP_*`) — file serving, Range/`sendfile`, and streaming archives (`_HttpTransferMixin`)
+13. `http_upload.py` (`_HTTP_*`) — atomic raw single-file and multipart uploads (`_HttpUploadMixin`)
 14. `http_handler.py` — `FileBrowserHandler` (routing, WS upgrade, final mixin composition). **Hard AST invariant:** keep `class FileBrowserHandler`, `_route_get`, and `_route_post` directly in `http_handler.py` (`test_ws_security_cli.py` parses them for the `/_tfb/*` security matrix). Access `watcher.py` via `getattr(self.server, "fs_watcher", None)`.
 15. `server.py` — dual-stack IPv4/IPv6 `ReusableTCPServer`, NIC IP resolution, `fs_watcher` wiring, idle watchdog
 16. `cli.py` — CLI parser, auto-port fallback, startup banner
