@@ -1,6 +1,6 @@
 # Build Pipeline, Artifact Budgets & Waiver Policy
 
-> **Baseline:** `v2.2.2`  
+> **Baseline:** `v2.2.3`  
 > **Single Machine-Readable Source of Truth:** [budgets.json](budgets.json) and [../waivers.json](../waivers.json)
 
 ---
@@ -10,14 +10,14 @@
 `scripts/build.py` compiles `src/tfb/` into the standalone zero-runtime-dependency executable `file_browser.py`:
 
 1. **Parity & tool-pin checks:** Verifies `VERSION` matches `src/tfb/config.py:__version__`, and verifies the installed `esbuild --version` matches the exact pin in `package.json` (`0.28.2`, `devDependencies` only).
-2. **AST Python extraction:** Parses each of the 11 modules in `MODULE_ORDER` (`config.py`, `fs.py`, `exif.py`, `diff.py`, `multipart.py`, `archive.py`, `ws.py`, `watcher.py`, `http_handler.py`, `server.py`, `cli.py`), strips module docstrings, relative imports, multi-statement function/class docstrings, and full-line comments (via `tokenize`, safe against `#` inside multiline strings), keeps identifiers unmangled, and hoists deduplicated stdlib imports to the top.
-3. **Static asset compilation:** Calls shared `load_static_assets()` to concatenate `sorted(src/tfb/static/css/*.css)` and wrap `sorted(src/tfb/static/js/*.js)` inside a single `"use strict"` IIFE, compiles CSS (`--loader=css --minify`) and JS (`--loader=js --minify --target=es2020`) via pinned `esbuild` over stdin/stdout (zero temp files), and minifies `index.html` via stdlib `minify_html()`.
+2. **AST Python extraction:** Parses each of the 16 modules in `MODULE_ORDER` (`config.py`, `fs.py`, `exif.py`, `diff.py`, `multipart.py`, `archive.py`, `ws.py`, `watcher.py`, `http_base.py`, `http_api_read.py`, `http_api_write.py`, `http_transfer.py`, `http_upload.py`, `http_handler.py`, `server.py`, `cli.py`), strips module docstrings, relative imports, multi-statement function/class docstrings, and full-line comments (via `tokenize`, safe against `#` inside multiline strings), keeps identifiers unmangled, and hoists deduplicated stdlib imports to the top.
+3. **Static asset compilation:** Reads the mandatory `src/tfb/static/manifest.json` (`schema_version: 1`, shared identically with `src/tfb/assets.py`) to concatenate the 9 ordered CSS stylesheets and wrap the 20 ordered JS scripts inside a single `"use strict"` IIFE, compiles CSS (`--loader=css --minify`) and JS (`--loader=js --minify --target=es2020`) via pinned `esbuild` over stdin/stdout (zero temp files), and minifies `index.html` via stdlib `minify_html()`.
 4. **Pre-gzipped embedded shell:** Compresses the compiled shell with `gzip.compress(..., compresslevel=9, mtime=0)`, wraps `base85` bytes into 100-char ASCII literal lines (`_EMBEDDED_SHELL_GZIP_B85`), and emits the thread-safe `ShellAsset` cache (`get_shell_asset()` + `render_shell_html()`) after `ws.py` (replacing dev-only `src/tfb/assets.py`).
 5. **Validation & modes:** Syntax-checks the generated bundle via `ast.parse()` before writing `file_browser.py`. Supports `--check` (byte-exact determinism) and `--stats` (module and compression breakdown).
 
 Never edit `file_browser.py` directly. Always modify `src/tfb/` and regenerate via `python3 -BP scripts/build.py`, then verify with `python3 -BP scripts/build.py --check --stats`.
 
-In dev mode (`PYTHONPATH=src python3 -m tfb`), `src/tfb/assets.py` serves unminified assets with a multi-file `(rel_path, mtime_ns, size)` cache for instant reload.
+In dev mode (`PYTHONPATH=src python3 -m tfb`), `src/tfb/assets.py` reads the same `src/tfb/static/manifest.json` and serves unminified assets with a multi-file `(rel_path, mtime_ns, size)` cache for instant reload.
 
 ---
 
@@ -30,14 +30,14 @@ To prevent unit confusion across build stats, tests, and Antigravity context lim
 
 All numeric limits below mirror the canonical values in [budgets.json](budgets.json):
 
-### 2.1 Artifact Size Ceilings & Measured `v2.2.2` Baseline
+### 2.1 Artifact Size Ceilings & Measured `v2.2.3` Baseline
 
-| Metric | `budgets.json` Key | Enforced Ceiling | `v2.2.2` Measured | Headroom |
+| Metric | `budgets.json` Key | Enforced Ceiling | `v2.2.3` Measured | Headroom |
 | :--- | :--- | :---: | :---: | :---: |
-| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 276,480 B` (`270 KiB`) | `258,196 B` (`252.1 KiB`) | `18,284 B` |
-| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 98,304 B` (`96 KiB`) | `96,072 B` (`93.8 KiB`) | `2,232 B` |
-| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 53,248 B` (`52 KiB`) | `53,018 B` (`51.8 KiB`) | **`230 B`** |
-| Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `208,393 B` (`203.5 KiB`) | — |
+| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 276,480 B` (`270 KiB`) | `259,335 B` (`253.3 KiB`, `5,693 lines`) | `17,145 B` |
+| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 98,304 B` (`96 KiB`) | `96,035 B` (`93.8 KiB`) | `2,269 B` |
+| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 53,248 B` (`52 KiB`) | `52,992 B` (`51.8 KiB`) | `256 B` |
+| Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `207,658 B` (`202.8 KiB`) | — |
 
 ### 2.2 Agent Context Caps & Test-Count Floors
 

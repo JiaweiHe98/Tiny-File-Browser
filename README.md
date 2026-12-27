@@ -1,6 +1,6 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.2.2`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.2.3`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 [Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
@@ -30,7 +30,7 @@ Toggle between Light and Dark themes anytime with the header Sun/Moon button (`#
 
 ## Highlights
 
-- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~252.1 KB` on disk, `~93.8 KB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
+- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~253.3 KB` on disk, `~93.8 KB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
 - **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~51.8 KB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs, zero eager EXIF/thumb/snippet/diff fetches), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY`.
 - **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
 - **Fast resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, `If-Range`, and POSIX zero-copy `os.sendfile()` support (`curl -C -`, `wget -c`, `aria2c`, browser resume).
@@ -199,11 +199,11 @@ python3 -BP -m unittest test_file_browser.py
 
 - [Documentation Index](docs/README.md) — master index of living architecture docs, screenshots, budgets, waivers, and archives
 - [Design Document](docs/design.md) — stable architecture entry point linking to living specs under `docs/architecture/`
-- [v2.2.3 Upgrade Plan & Design Note](docs/upgrade-v2.2.3.md) — active functional code modularization plan (backend `http_*.py`, shared static manifest, JS/CSS split, zero forward refs, and Playwright E2E split)
+- [v2.2.3 Upgrade Plan & Design Note](docs/upgrade-v2.2.3.md) — functional code modularization plan (backend `http_*.py`, shared static manifest, JS/CSS split, zero forward refs, and Playwright E2E split)
 - [v2.2.2 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.2.md) — Agent-First framework, governance, and independent Dev/Test workflow plan
 - [v2.2.1 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.1.md) — Google Drive Drag & Drop, Card Mode, unified click/dblclick & Marquee, smooth zoom & Gallery, opt-in Hex Mode, online Diff, zero-jump picker/SHA bar & Edit Mode guards
 - [v2.2.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.0.md) — smart archive naming, interactive Move/Copy picker, live FS watcher, fullscreen preview, Image Viewer Pro & EXIF drawer
 - [v2.1.3 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
 - [v2.1.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan (Archived)](docs/archive/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`, `v2.2.3`)

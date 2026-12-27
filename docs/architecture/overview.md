@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Baseline:** `v2.2.2` (`VERSION` is the single source of truth)  
+> **Baseline:** `v2.2.3` (`VERSION` is the single source of truth)  
 > **Scope:** Product identity, design principles, non-goals, repository layout, and runtime topology for Tiny File Browser.
 
 ---
@@ -13,7 +13,7 @@
 1. **Zero runtime dependencies:** Both bundled `file_browser.py` and dev execution (`PYTHONPATH=src python3 -m tfb`) run strictly on the Python 3 standard library. Build-time tooling is limited to pinned `esbuild@0.28.2` in `package.json` (`devDependencies` only).
 2. **One-command remote launch:** Preserves `curl --compressed -fsSL <url> | python3 - ...` execution with zero installation on remote hosts.
 3. **Plain HTTP over VPN:** Transport encryption is delegated to WireGuard/VPN or SSH; the server focuses on HTTP/1.1 transfer speed, resumability, and browser-side safety.
-4. **Maintainable source, deterministic single-file artifact:** Source lives cleanly under `src/tfb/` (with real, unminified `.html`, `.css`, and `.js` assets) and bundles deterministically into `file_browser.py` via `scripts/build.py`.
+4. **Maintainable source, deterministic single-file artifact:** Source lives cleanly under `src/tfb/` (with real, unminified `.html`, `.css`, and `.js` assets ordered by `src/tfb/static/manifest.json`) and bundles deterministically into `file_browser.py` via `scripts/build.py`.
 
 ### Explicit Non-Goals
 - Native TLS/HTTPS termination or ACME certificate management.
@@ -42,10 +42,10 @@ Tiny-File-Browser/
 │   ├── architecture/            # Living subsystem specs & budgets.json
 │   ├── archive/                 # Immutable historical plans & upgrade notes
 │   └── screenshots/             # 4 README screenshots (1280x800 PNGs)
-├── src/tfb/
+├── src/tfb/                     # 19 Python modules (16 bundled + 3 package/dev-only)
 │   ├── __init__.py              # Package metadata export
 │   ├── __main__.py              # `python3 -m tfb` entrypoint
-│   ├── assets.py                # Dev-mode static loader (replaced in bundle)
+│   ├── assets.py                # Dev-mode static loader driven by manifest.json (replaced in bundle)
 │   ├── config.py                # APP_NAME, __version__, ServerConfig
 │   ├── fs.py                    # Path confinement, lstat, 2-pass planners, search, Range, SHA-256
 │   ├── exif.py                  # Pure-stdlib EXIF/IFD1 thumbnail & dimension parser
@@ -54,16 +54,32 @@ Tiny-File-Browser/
 │   ├── archive.py               # Chunked streaming ZIP/TAR + smart archive naming
 │   ├── ws.py                    # Thread-safe RFC 6455 WebSocketHub
 │   ├── watcher.py               # Ref-counted inotify + polling DirectoryWatcher
-│   ├── http_handler.py          # HTTP/1.1 handler, routing, APIs, transfers, WS upgrade
+│   ├── http_base.py             # Transport helpers, auth/CSRF/writable guards, response writers
+│   ├── http_api_read.py         # Read-only JSON API mixin (/info, /list, /search, /exif, /thumb, /diff)
+│   ├── http_api_write.py        # Mutating JSON API mixin (/save, /mkdir, /rename, /move, /copy, /delete)
+│   ├── http_transfer.py         # File serving, Range/sendfile, streaming archives
+│   ├── http_upload.py           # Atomic raw single-file and multipart uploads
+│   ├── http_handler.py          # FileBrowserHandler composition, routing, WS upgrade
 │   ├── server.py                # Dual-stack TCP server, NIC resolution, idle watchdog
 │   ├── cli.py                   # CLI parser, auto-port fallback, startup banner
 │   └── static/
 │       ├── index.html           # Unminified SPA HTML shell
-│       ├── css/                 # Ordered stylesheets (01..03)
-│       └── js/                  # Ordered IIFE scripts (01..09)
+│       ├── manifest.json        # Ordered css/js manifest shared by assets.py & build.py
+│       ├── css/                 # 9 semantic stylesheets (cascade order via manifest.json)
+│       └── js/                  # 20 semantic IIFE scripts (0 cross-file forward refs)
 ├── scripts/
-│   └── build.py                 # Deterministic AST + esbuild single-file bundler
-└── tests/                       # Modular unit, HTTP/API, CLI & Playwright E2E suites
+│   ├── build.py                 # Deterministic AST + esbuild single-file bundler
+│   ├── check_guardrails.py      # Pure-stdlib docs, manifest, forward-ref & context-cap checker
+│   ├── check_test_integrity.py  # 5-mode anti-tampering & governance-audit checker
+│   ├── verify.py                # Unified verification gate runner with JSON receipts
+│   ├── generate_screenshots.py  # Deterministic 1280x800 Playwright screenshot generator
+│   └── guard_hook.py            # Antigravity SessionStart/PreToolUse safety hook
+└── tests/                       # Unit, HTTP/API, CLI, framework & split E2E suites
+    ├── e2e_harness.py           # Shared _SubprocessServer & E2EBaseCase
+    ├── test_e2e_core_layout.py  # Boot, theme, responsive toolbar, scroll cues, breadcrumbs
+    ├── test_e2e_crud_upload.py  # CRUD, WS sync, auth/read-only, upload dock, modals
+    ├── test_e2e_views_dnd.py    # Selection, cold boot, menus, picker, Drag & Drop, Card Mode
+    └── test_e2e_preview_diff.py # Preview, EXIF, Gallery, Hex, online Diff, Edit Mode
 ```
 
 ---

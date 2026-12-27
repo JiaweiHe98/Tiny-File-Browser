@@ -10,7 +10,7 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | :--- | :--- |
 | [design.md](design.md) | Stable architecture entry point and release/branching summary |
 | [architecture/overview.md](architecture/overview.md) | Product identity, design principles, non-goals, repo layout, and runtime topology |
-| [architecture/backend-and-api.md](architecture/backend-and-api.md) | 14-module backend inventory, flat namespace rules, HTTP/1.1, `/_tfb/*` contract, WS/watcher |
+| [architecture/backend-and-api.md](architecture/backend-and-api.md) | 19-module backend inventory, flat namespace rules, HTTP/1.1, `/_tfb/*` contract, WS/watcher |
 | [architecture/frontend-ui.md](architecture/frontend-ui.md) | Static asset inventory, SPA subsystems, responsive/theme invariants, z-index contract |
 | [architecture/security-model.md](architecture/security-model.md) | VPN trust boundary, confinement, CSRF, token auth, read-only mode, CSP, atomic writes |
 | [architecture/build-and-budget.md](architecture/build-and-budget.md) | `scripts/build.py` pipeline, byte-unit convention, ceilings, and waiver policy |

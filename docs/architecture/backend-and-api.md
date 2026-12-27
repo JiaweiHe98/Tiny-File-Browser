@@ -1,13 +1,13 @@
 # Backend Modules & HTTP/WS API Specification
 
-> **Baseline:** `v2.2.2`  
-> **Scope:** Exact 14-module backend inventory under `src/tfb/`, flat bundled namespace rules, HTTP/1.1 transport/caching, complete `/_tfb/*` endpoint contract, and WebSocket / filesystem watcher lifecycle.
+> **Baseline:** `v2.2.3`  
+> **Scope:** Exact 19-module backend inventory under `src/tfb/`, flat bundled namespace rules, HTTP/1.1 transport/caching, complete `/_tfb/*` endpoint contract, and WebSocket / filesystem watcher lifecycle.
 
 ---
 
-## 1. Backend Module Inventory (`14` Python Files)
+## 1. Backend Module Inventory (`19` Python Files)
 
-### 1.1 Bundled Modules (`scripts/build.py:MODULE_ORDER`, 11 Files)
+### 1.1 Bundled Modules (`scripts/build.py:MODULE_ORDER`, 16 Files)
 
 Modules are concatenated in topological order into `file_browser.py`:
 
@@ -21,9 +21,14 @@ Modules are concatenated in topological order into `file_browser.py`:
 | 6 | `src/tfb/archive.py` | `_ARCHIVE_*` | Chunked zero-temp-disk streaming ZIP/TAR/TAR.GZ generator and `build_archive_basename()` |
 | 7 | `src/tfb/ws.py` | — | Thread-safe RFC 6455 `WebSocketHub` (per-client write lock, async queue, Ping/Pong heartbeat) |
 | 8 | `src/tfb/watcher.py` | `_WATCH_*`, `_IN_*` | On-demand ref-counted `DirectoryWatcher` (Linux `inotify` via `ctypes` + `1.5s` `scandir` polling fallback) |
-| 9 | `src/tfb/http_handler.py` | — | `FileBrowserHandler` (HTTP/1.1 `TCP_NODELAY`, guards, routing, JSON APIs, Range/`sendfile`, archive, upload, WS upgrade) |
-| 10 | `src/tfb/server.py` | — | Dual-stack IPv4/IPv6 `ReusableTCPServer`, NIC IP resolution, `fs_watcher` wiring, idle timeout watchdog |
-| 11 | `src/tfb/cli.py` | — | CLI argument parser, auto-port fallback (`8000`–`8020` -> ephemeral `0`), startup banner |
+| 9 | `src/tfb/http_base.py` | `_HTTP_*` | `_client_accepts_gzip`, `_etag_matches`, `_HttpBaseMixin` (transport helpers, auth/CSRF/writable guards, JSON/shell/HTML/error writers) |
+| 10 | `src/tfb/http_api_read.py` | `_HTTP_*` | `_HttpReadApiMixin` (`_build_info_payload`, `/info`, `/list`, `/search`, `/checksum`, `/text`, `/exif`, `/thumb`, `/diff`) |
+| 11 | `src/tfb/http_api_write.py` | `_HTTP_*` | `_HttpWriteApiMixin` (`/save`, `/mkdir`, `/rename`, `/move`, `/copy`, `/delete`) |
+| 12 | `src/tfb/http_transfer.py` | `_HTTP_*` | `_HttpTransferMixin` (file serving, Range/`sendfile`, GET/POST streaming archives) |
+| 13 | `src/tfb/http_upload.py` | `_HTTP_*` | `_HttpUploadMixin` (atomic raw single-file and multipart uploads) |
+| 14 | `src/tfb/http_handler.py` | `_HTTP_*` | `FileBrowserHandler` composition (`_HttpReadApiMixin`, `_HttpWriteApiMixin`, `_HttpTransferMixin`, `_HttpUploadMixin`, `_HttpBaseMixin`, `BaseHTTPRequestHandler`), `do_HEAD`/`do_GET`/`do_POST`, `_route_get`/`_route_post`, `broadcast_change`, `handle_websocket` |
+| 15 | `src/tfb/server.py` | — | Dual-stack IPv4/IPv6 `ReusableTCPServer`, NIC IP resolution, `fs_watcher` wiring, idle timeout watchdog |
+| 16 | `src/tfb/cli.py` | — | CLI argument parser, auto-port fallback (`8000`–`8020` -> ephemeral `0`), startup banner |
 
 ### 1.2 Package & Dev-Only Modules (3 Files, Outside `MODULE_ORDER`)
 
@@ -31,12 +36,13 @@ Modules are concatenated in topological order into `file_browser.py`:
 | :--- | :--- | :--- |
 | `src/tfb/__init__.py` | — | Package entrypoint re-exporting public metadata/CLI helpers |
 | `src/tfb/__main__.py` | — | Enables `PYTHONPATH=src python3 -m tfb` execution |
-| `src/tfb/assets.py` | `_DEV_*`, `_STATIC_DIR` | Dev-mode unminified static asset loader with multi-file `(rel_path, mtime_ns, size)` cache (replaced in `file_browser.py` by embedded base85-gzip after `ws.py`) |
+| `src/tfb/assets.py` | `_DEV_*`, `_STATIC_DIR` | Dev-mode unminified static asset loader driven strictly by `src/tfb/static/manifest.json` with multi-file `(rel_path, mtime_ns, size)` cache (replaced in `file_browser.py` by embedded base85-gzip after `ws.py`) |
 
 ### 1.3 Flat Bundled Namespace & Internal Coupling Rules
-- Because `scripts/build.py` strips relative imports and merges all 11 `MODULE_ORDER` modules into a single flat module namespace, every module-private helper and constant must use a unique prefix (`_ARCHIVE_*`, `_EXIF_*`, `_DIFF_*`, `_WATCH_*`, `_IN_*`, `_FS_*`, `_DEV_*`, `_STATIC_DIR`).
+- Because `scripts/build.py` strips relative imports and merges all 16 `MODULE_ORDER` modules into a single flat module namespace, every module-private helper and constant must use a unique prefix (`_ARCHIVE_*`, `_EXIF_*`, `_DIFF_*`, `_WATCH_*`, `_IN_*`, `_FS_*`, `_HTTP_*`, `_DEV_*`, `_STATIC_DIR`).
 - Keep stdlib import aliases consistent across all modules (for example, `import datetime as _dt`, `import stat as _stat`).
-- `src/tfb/http_handler.py` currently imports **8** lower-layer internal modules directly (`archive`, `assets`, `config`, `diff`, `exif`, `fs`, `multipart`, `ws`) and accesses `watcher.py` dynamically via `getattr(self.server, "fs_watcher", None)`. Splitting `http_handler.py` (1,603 lines, 50 methods) is deferred to `v2.2.3`.
+- `src/tfb/http_handler.py` composes the 5 flat sibling `http_*.py` mixin modules (`http_base.py`, `http_api_read.py`, `http_api_write.py`, `http_transfer.py`, `http_upload.py`). `watcher.py` is accessed dynamically via `getattr(self.server, "fs_watcher", None)`.
+- **AST-check invariant:** `class FileBrowserHandler` and its `_route_get` and `_route_post` methods MUST remain directly inside `src/tfb/http_handler.py` (never moved into a mixin), because `EndpointSecurityMatrixTests` AST-parses `src/tfb/http_handler.py` directly to enforce `/_tfb/*` route security-matrix completeness.
 
 ---
 
@@ -76,7 +82,7 @@ All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confineme
 | `GET`/`HEAD` | `/_tfb/archive/<path>?format=zip\|tar&compress=0\|1` | Auth, Browse | Chunked streaming archive with dual `Content-Disposition` (`filename` + RFC 5987 `filename*`) |
 | `GET` | `/_tfb/ws` | Auth | Scoped RFC 6455 live-sync WebSocket (`hello`, client `watch` frames, internal/external `changed` events, Ping/Pong) |
 
-> **Intentional Read-Only Exception (`POST /_tfb/api/archive`):** In `src/tfb/http_handler.py:357-360`, `_route_post()` dispatches `POST /_tfb/api/archive` after `_check_auth()` and `_check_csrf()` **before** `_check_writable()`, because creating a streaming archive does not mutate disk and multi-file downloads must stay usable under `--read-only`.
+> **Intentional Read-Only Exception (`POST /_tfb/api/archive`):** In `src/tfb/http_handler.py:161-166`, `_route_post()` dispatches `POST /_tfb/api/archive` after `_check_auth()` and `_check_csrf()` **before** `_check_writable()`, because creating a streaming archive does not mutate disk and multi-file downloads must stay usable under `--read-only`.
 
 ---
 

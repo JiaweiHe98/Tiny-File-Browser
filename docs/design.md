@@ -1,6 +1,6 @@
 # Tiny File Browser — Design Document
 
-> **Baseline Version:** `v2.2.2` (single source of truth: `VERSION`)  
+> **Baseline Version:** `v2.2.3` (single source of truth: `VERSION`)  
 > **Status:** Stable Entry Point — Detailed living specifications live under `docs/architecture/`.
 
 This document serves as the permanent top-level entry point to Tiny File Browser's architecture so external bookmarks remain stable while each subsystem evolves in its own living document.
@@ -12,7 +12,7 @@ This document serves as the permanent top-level entry point to Tiny File Browser
 Browse the full index in [docs/README.md](README.md) or jump directly to the relevant specification:
 
 - **[Architecture Overview](architecture/overview.md)** — product identity, zero-runtime-dependency design principles, non-goals, repository layout, and runtime topology
-- **[Backend Modules & HTTP/WS API](architecture/backend-and-api.md)** — 14-module `src/tfb/` inventory, flat bundled namespace rules, HTTP/1.1 caching, complete `/_tfb/*` contract (including read-only-safe `POST /_tfb/api/archive`), and WebSocket / `DirectoryWatcher` lifecycle
+- **[Backend Modules & HTTP/WS API](architecture/backend-and-api.md)** — 19-module `src/tfb/` inventory, flat bundled namespace rules, HTTP/1.1 caching, complete `/_tfb/*` contract (including read-only-safe `POST /_tfb/api/archive`), and WebSocket / `DirectoryWatcher` lifecycle
 - **[Frontend UI & Responsive Architecture](architecture/frontend-ui.md)** — current SPA subsystems, two-state interaction model, Card/List modes, Preview/Image/EXIF/Hex/Diff suites, Light/Dark & `360px` invariants, and z-index / `.in-modal` top-layer contract
 - **[Security Model & Trust Boundary](architecture/security-model.md)** — plain-HTTP over VPN trust boundary, `--bind`, two-tier symlink confinement, CSRF, `--token` precedence, `--read-only`, CSP sandboxing, atomic writes, and zero-outbound-network guarantees
 - **[Build Pipeline & Budgets](architecture/build-and-budget.md)** — deterministic `scripts/build.py` + pinned `esbuild@0.28.2` pipeline, byte-unit conventions, ceilings in [budgets.json](architecture/budgets.json), and exception policy in [waivers.json](waivers.json)
@@ -22,7 +22,7 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 
 ## Active Plan & Historical Archive
 
-- **Active Upgrade Plan:** [upgrade-v2.2.3.md](upgrade-v2.2.3.md) — `v2.2.3` functional code modularization (backend `http_*.py`, shared static manifest, JS/CSS split, zero forward refs, and Playwright E2E split)
+- **Active Upgrade Plan:** [upgrade-v2.2.3.md](upgrade-v2.2.3.md) — `v2.2.3` functional code modularization (completed on `dev`; pending final release sign-off)
 - **Historical Archive:** [docs/archive/](README.md#6-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.2`)
 - **Release History:** `CHANGELOG.md`
 

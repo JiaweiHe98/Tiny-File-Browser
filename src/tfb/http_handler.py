@@ -26,7 +26,7 @@ class FileBrowserHandler(
     _HttpBaseMixin,
     BaseHTTPRequestHandler,
 ):
-    """HTTP/1.1 handler for Tiny File Browser v2.2.2."""
+    """HTTP/1.1 handler for Tiny File Browser v2.2.3."""
 
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
