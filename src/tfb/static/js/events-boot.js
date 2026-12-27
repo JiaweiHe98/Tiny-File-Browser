@@ -1,0 +1,382 @@
+// ---- Global Event Wiring & Strictly 2-RTT Bootstrap ----
+
+_onWsChanged = (msg) => {
+    notifyDiffFsChange(msg.path || "/");
+    if (msg.client_id && msg.client_id === CLIENT_ID) return;
+    const cur = state.currentPath || "/";
+    if (msg.action === "external_removed") {
+        if (msg.path && (cur === msg.path || cur.startsWith(msg.path + "/"))) {
+            recoverDeletedDirectory(cur);
+        }
+        return;
+    }
+    if (msg.action === "external") {
+        if (!msg.path || msg.path === cur) {
+            loadDirectory(cur, { preserveScroll: true, fromSync: true });
+        }
+        return;
+    }
+    const matches = !msg.path
+        || msg.path === "/"
+        || msg.path === cur
+        || cur.startsWith(msg.path + "/");
+    if (matches) {
+        loadDirectory(cur, { preserveScroll: true, fromSync: true });
+    }
+};
+
+// ---- Global Event Wiring ----
+
+document.addEventListener("pointerdown", (ev) => {
+    state.lastPointerType = ev.pointerType || "mouse";
+}, true);
+
+el.backBtn.addEventListener("click", () => {
+    if (state.parentPath !== null) loadDirectory(state.parentPath, { pushHistory: true });
+});
+if (el.copyPathBtn) {
+    el.copyPathBtn.addEventListener("click", async () => {
+        const p = state.currentPath || "/";
+        const ok = await copyText(p, "Copied path: " + p);
+        if (ok) flashButtonCopied(el.copyPathBtn, { iconHtml: CHECK_ICON_SVG, duration: 1800 });
+    });
+}
+if (el.viewListBtn) el.viewListBtn.addEventListener("click", () => setViewMode("list"));
+if (el.viewCardBtn) el.viewCardBtn.addEventListener("click", () => setViewMode("card"));
+
+if (el.pathRegion) {
+    el.pathRegion.addEventListener("click", (ev) => {
+        if (ev.target === el.pathRegion || ev.target === el.breadcrumbs) {
+            enterPathEditMode();
+        }
+    });
+    if (typeof ResizeObserver === "function") {
+        new ResizeObserver(() => {
+            if (!state.pathEditing && state.breadcrumbs.length) {
+                fitBreadcrumbs();
+            }
+        }).observe(el.pathRegion);
+    }
+}
+if (el.tableWrap && typeof ResizeObserver === "function") {
+    new ResizeObserver(() => {
+        scheduleScrollIndicatorUpdate();
+    }).observe(el.tableWrap);
+}
+if (el.pathEditForm && el.pathEditInput) {
+    el.pathEditForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const target = normalizeInputPath(el.pathEditInput.value);
+        exitPathEditMode();
+        loadDirectory(target, { pushHistory: true });
+    });
+    el.pathEditInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            exitPathEditMode();
+        }
+    });
+    el.pathEditInput.addEventListener("blur", () => exitPathEditMode());
+}
+el.refreshBtn.addEventListener("click", () => loadDirectory(state.currentPath, { preserveScroll: true }));
+el.helpBtn.addEventListener("click", () => openDialog(el.helpDialog));
+el.helpCloseBtn.addEventListener("click", () => el.helpDialog.close());
+
+el.chooseFiles.addEventListener("click", () => {
+    closeAllDropdowns();
+    el.fileInput.click();
+});
+el.chooseFolder.addEventListener("click", () => {
+    closeAllDropdowns();
+    el.folderInput.click();
+});
+el.fileInput.addEventListener("change", () => {
+    uploadQueue(Array.from(el.fileInput.files || []));
+    el.fileInput.value = "";
+});
+el.folderInput.addEventListener("change", () => {
+    uploadQueue(Array.from(el.folderInput.files || []));
+    el.folderInput.value = "";
+});
+el.newFolderBtn.addEventListener("click", createFolder);
+
+el.cancelUploadBtn.addEventListener("click", () => {
+    state.uploadCanceled = true;
+    state.pendingUploadBatches.length = 0;
+    if (state.uploadAbortController) {
+        try { state.uploadAbortController.abort(); } catch (_) {}
+    }
+    for (const xhr of state.activeUploads) {
+        try { xhr.abort(); } catch (_) {}
+    }
+});
+if (el.uploadCollapseBtn) {
+    el.uploadCollapseBtn.addEventListener("click", () => {
+        setUploadCollapsed(!state.uploadCollapsed);
+    });
+}
+if (el.uploadHeader) {
+    el.uploadHeader.addEventListener("click", (ev) => {
+        if (ev.target.closest("button")) return;
+        setUploadCollapsed(!state.uploadCollapsed);
+    });
+}
+el.closeUploadStatus.addEventListener("click", () => {
+    if (state.uploadInProgress) {
+        if (!state.uploadCollapsed) {
+            setUploadCollapsed(true);
+        } else {
+            toast("Upload in progress \u2014 click Cancel to stop");
+        }
+        return;
+    }
+    el.uploadStatus.hidden = true;
+    el.uploadStatus.dataset.state = "idle";
+    el.uploadResults.innerHTML = "";
+    el.uploadProgress.value = 0;
+    el.uploadSpeed.textContent = "";
+    setUploadCollapsed(false);
+});
+
+el.filterInput.addEventListener("input", () => {
+    state.filterText = el.filterInput.value;
+    state.lastCheckedIndex = -1;
+    if (state.recursiveSearch) {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(runRecursiveSearch, 220);
+    } else {
+        state.searchEntries = null;
+        renderTable();
+    }
+});
+el.recursiveToggle.addEventListener("change", () => {
+    state.recursiveSearch = el.recursiveToggle.checked;
+    state.lastCheckedIndex = -1;
+    clearTimeout(searchTimer);
+    if (state.recursiveSearch && state.filterText.trim()) {
+        runRecursiveSearch();
+    } else {
+        state.searchEntries = null;
+        state.searchTruncated = false;
+        renderTable();
+    }
+});
+el.hiddenToggle.addEventListener("change", () => {
+    state.showHidden = el.hiddenToggle.checked;
+    state.lastCheckedIndex = -1;
+    lsSet(STORAGE_HIDDEN, state.showHidden ? "1" : "0");
+    renderTable();
+});
+
+for (const th of el.fileTable.querySelectorAll("th.sortable")) {
+    const btn = th.querySelector(".sort-btn");
+    if (!btn) continue;
+    btn.addEventListener("click", () => {
+        const key = th.dataset.sort;
+        if (state.sortKey === key) state.sortAsc = !state.sortAsc;
+        else { state.sortKey = key; state.sortAsc = true; }
+        state.lastCheckedIndex = -1;
+        lsSet(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc }));
+        renderTable();
+    });
+}
+
+function _applySelectAllChecked(checked) {
+    const visible = getVisibleEntries();
+    if (checked) {
+        for (const e of visible) selectEntry(e);
+    } else {
+        for (const e of visible) deselectPath(e.path);
+    }
+    syncSelectionDom(visible);
+}
+
+el.selectAll.addEventListener("change", () => _applySelectAllChecked(el.selectAll.checked));
+if (el.cardSelectAll) {
+    el.cardSelectAll.addEventListener("change", () => _applySelectAllChecked(el.cardSelectAll.checked));
+}
+
+el.bulkZipBtn.addEventListener("click", () => {
+    if (state.bulkSingleFile) {
+        downloadSingleFile(state.bulkSingleFile);
+    } else {
+        downloadBulkZip();
+    }
+});
+if (el.bulkDiffBtn) {
+    el.bulkDiffBtn.addEventListener("click", () => {
+        const files = Array.from(state.selected)
+            .map((p) => resolveEntry(p))
+            .filter((e) => isRegularAccessibleFile(e));
+        if (files.length === 2) {
+            openDiff(files[0].path, files[1].path);
+        }
+    });
+}
+el.bulkMoveBtn.addEventListener("click", () => moveOrCopyEntries(Array.from(state.selected), "move"));
+el.bulkCopyBtn.addEventListener("click", () => moveOrCopyEntries(Array.from(state.selected), "copy"));
+el.bulkDeleteBtn.addEventListener("click", () => deleteEntries(Array.from(state.selected)));
+el.bulkClearBtn.addEventListener("click", () => {
+    clearSelection();
+    syncSelectionDom();
+});
+
+// Blank-canvas right-click opens canvas menu; blank-click clear lives at document level.
+if (el.tableWrap) {
+    el.tableWrap.addEventListener("contextmenu", (ev) => {
+        if (ev.shiftKey) return;
+        if (ev.target.closest("tr[data-path], .folder-card, .file-card, .card-header-bar, thead, button, a, input, .tfb-dropdown")) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        openCanvasContextMenu({ x: ev.clientX, y: ev.clientY });
+    });
+}
+let _menuClosedOnOutside = false;
+document.addEventListener("click", (ev) => {
+    const dismissedMenu = _menuClosedOnOutside;
+    _menuClosedOnOutside = false;
+    if (dismissedMenu || hasOpenModal()) return;
+    if (!ev.target || !ev.target.closest) return;
+    if (didJustFinishMarquee()) return;
+    if (ev.target.closest("tr[data-path], .folder-card, .file-card, #bulk-bar, #row-menu, #crumb-menu, .tfb-dropdown, #floating-dock, dialog, button, a, input, label, .column-resizer, .address-bar, .view-toggle, .sort-control-group")) return;
+    if (state.selected.size) {
+        clearSelection();
+        syncSelectionDom();
+    }
+    clearFocus();
+});
+
+
+// Global click, scroll, contextmenu & keyboard shortcuts
+function _dismissMenusOnOutsideEvent(ev) {
+    if (ev.type === "pointerdown") _menuClosedOnOutside = false;
+    if (!ev.target || !ev.target.closest) return;
+    if (
+        !ev.target.closest(".tfb-dropdown") &&
+        !ev.target.closest("#row-menu") &&
+        !ev.target.closest('.row-btn[aria-haspopup="menu"]') &&
+        !ev.target.closest(".crumb-ellipsis") &&
+        !ev.target.closest("#crumb-menu")
+    ) {
+        if (closeAllDropdowns()) _menuClosedOnOutside = true;
+    }
+}
+document.addEventListener("pointerdown", _dismissMenusOnOutsideEvent, true);
+document.addEventListener("click", _dismissMenusOnOutsideEvent, true);
+document.addEventListener("contextmenu", () => {
+    hideNameTooltip();
+    if (!el.rowMenu.hidden) closeRowMenu();
+});
+document.addEventListener("mousedown", () => hideNameTooltip());
+el.tableWrap.addEventListener("scroll", () => {
+    hideNameTooltip();
+    closeAllDropdowns();
+    scheduleScrollIndicatorUpdate();
+}, { passive: true });
+window.addEventListener("resize", () => {
+    hideNameTooltip();
+    closeAllDropdowns();
+    if (!state.pathEditing && state.breadcrumbs.length) {
+        fitBreadcrumbs();
+    }
+    scheduleScrollIndicatorUpdate();
+});
+window.addEventListener("popstate", () => {
+    loadDirectory(decodePath(window.location.pathname), { pushHistory: false });
+});
+window.addEventListener("beforeunload", (ev) => {
+    if (isPreviewDirty()) {
+        ev.preventDefault();
+        ev.returnValue = "";
+    }
+});
+
+document.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
+        if (!hasOpenModal()) {
+            ev.preventDefault();
+            enterPathEditMode();
+        }
+        return;
+    }
+    if (ev.key === "Escape") {
+        const closedMenu = closeAllDropdowns();
+        if (!closedMenu && !hasOpenModal()) {
+            if (state.selected.size) {
+                clearSelection();
+                syncSelectionDom();
+            } else {
+                clearFocus();
+            }
+        }
+        return;
+    }
+    const activeEl = document.activeElement;
+    const tag = activeEl && activeEl.tagName;
+    const inInput = tag === "INPUT" || tag === "TEXTAREA";
+    if (inInput || hasOpenModal()) return;
+
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") {
+        ev.preventDefault();
+        const visible = getVisibleEntries();
+        for (const e of visible) selectEntry(e);
+        syncSelectionDom(visible);
+        return;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+    if (ev.key === "/") {
+        ev.preventDefault();
+        el.filterInput.focus();
+    } else if (ev.key.toLowerCase() === "v") {
+        ev.preventDefault();
+        setViewMode(state.viewMode === "card" ? "list" : "card");
+    } else if (ev.key === "Enter") {
+        const isNameLink = Boolean(activeEl && activeEl.classList && activeEl.classList.contains("name-link"));
+        if (tag === "BUTTON" || (tag === "A" && !isNameLink)) return;
+        let targetEntry = null;
+        if (state.selected.size === 1) {
+            targetEntry = resolveEntry(Array.from(state.selected)[0]);
+        } else if (state.selected.size === 0 && state.focusedPath) {
+            targetEntry = resolveEntry(state.focusedPath);
+        }
+        if (!targetEntry && isNameLink) {
+            const holder = activeEl.closest("[data-path]");
+            if (holder) targetEntry = resolveEntry(holder.dataset.path);
+        }
+        if (targetEntry) {
+            ev.preventDefault();
+            openEntry(targetEntry);
+        }
+    } else if (ev.key === "Backspace" && state.parentPath !== null) {
+        ev.preventDefault();
+        loadDirectory(state.parentPath, { pushHistory: true });
+    } else if (ev.key === "r") {
+        ev.preventDefault();
+        loadDirectory(state.currentPath, { preserveScroll: true });
+    } else if (ev.key === "u" && !state.info.read_only) {
+        ev.preventDefault();
+        el.fileInput.click();
+    } else if (ev.key === "n" && !state.info.read_only) {
+        ev.preventDefault();
+        createFolder();
+    } else if (ev.key === "?") {
+        ev.preventDefault();
+        openDialog(el.helpDialog);
+    }
+});
+
+
+// ---- Bootstrap (Strictly 2 RTTs) ----
+initTheme();
+initDropdowns();
+initResizableColumns();
+initCardMarquee();
+_syncViewChrome();
+loadDirectory(state.currentPath, { pushHistory: false, includeInfo: true }).then((data) => {
+    if (!data || !data.info) {
+        loadInfo();
+    }
+});
+connectWebSocket();

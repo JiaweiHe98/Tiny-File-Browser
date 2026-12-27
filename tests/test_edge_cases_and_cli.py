@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
@@ -82,6 +83,67 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", js_raw)
         native_calls = re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments)
         self.assertEqual(native_calls, [], f"Unexpected native browser dialogs in js/*.js: {native_calls}")
+
+    def test_http_handler_flat_mixin_split_dev_bundle_parity(self) -> None:
+        import importlib.util
+        import tfb.http_handler as dev_http_handler
+
+        build_spec = importlib.util.spec_from_file_location("tfb_build_mod_mixins", REPO_ROOT / "scripts" / "build.py")
+        assert build_spec and build_spec.loader
+        build_mod = importlib.util.module_from_spec(build_spec)
+        build_spec.loader.exec_module(build_mod)
+
+        expected_modules = [
+            "http_base.py",
+            "http_api_read.py",
+            "http_api_write.py",
+            "http_transfer.py",
+            "http_upload.py",
+            "http_handler.py",
+        ]
+        for fname in expected_modules:
+            self.assertTrue((REPO_ROOT / "src" / "tfb" / fname).is_file(), fname)
+        module_indices = [build_mod.MODULE_ORDER.index(fname) for fname in expected_modules]
+        self.assertEqual(module_indices, sorted(module_indices))
+
+        mro_names = [cls.__name__ for cls in dev_http_handler.FileBrowserHandler.__mro__]
+        expected_mro_prefix = [
+            "FileBrowserHandler",
+            "_HttpReadApiMixin",
+            "_HttpWriteApiMixin",
+            "_HttpTransferMixin",
+            "_HttpUploadMixin",
+            "_HttpBaseMixin",
+            "BaseHTTPRequestHandler",
+        ]
+        self.assertEqual(mro_names[: len(expected_mro_prefix)], expected_mro_prefix)
+
+        def _custom_methods(cls: type) -> set[str]:
+            methods: set[str] = set()
+            for base in cls.__mro__:
+                if base.__name__ == "BaseHTTPRequestHandler":
+                    break
+                for name, val in base.__dict__.items():
+                    if not name.startswith("__") and callable(val):
+                        methods.add(name)
+            return methods
+
+        dev_methods = _custom_methods(dev_http_handler.FileBrowserHandler)
+        bundle_methods = _custom_methods(BUNDLE.FileBrowserHandler)
+        self.assertEqual(dev_methods, bundle_methods)
+        self.assertIn("_route_get", dev_methods)
+        self.assertIn("_route_post", dev_methods)
+
+        handler_tree = ast.parse(
+            (REPO_ROOT / "src" / "tfb" / "http_handler.py").read_text(encoding="utf-8"),
+            filename="src/tfb/http_handler.py",
+        )
+        handler_cls = next(
+            node for node in handler_tree.body if isinstance(node, ast.ClassDef) and node.name == "FileBrowserHandler"
+        )
+        direct_methods = {n.name for n in handler_cls.body if isinstance(n, ast.FunctionDef)}
+        self.assertIn("_route_get", direct_methods)
+        self.assertIn("_route_post", direct_methods)
 
     def test_is_binary_bytes_matrix_and_expanded_preview_kinds(self) -> None:
         self.assertFalse(BUNDLE.is_binary_bytes(b""))

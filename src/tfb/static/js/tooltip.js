@@ -114,3 +114,5 @@ if (el.previewTitle) {
         getText: () => el.previewTitle.textContent || "",
     });
 }
+
+_hideTooltip = hideNameTooltip;

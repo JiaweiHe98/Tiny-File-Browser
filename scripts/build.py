@@ -45,6 +45,11 @@ MODULE_ORDER = [
     "archive.py",
     "ws.py",
     "watcher.py",
+    "http_base.py",
+    "http_api_read.py",
+    "http_api_write.py",
+    "http_transfer.py",
+    "http_upload.py",
     "http_handler.py",
     "server.py",
     "cli.py",
@@ -158,11 +163,47 @@ def minify_html(src: str) -> str:
     return "".join(out).strip()
 
 
+def load_static_manifest(static_dir: Path = STATIC_DIR) -> tuple[list[Path], list[Path]]:
+    """Return ordered (css_paths, js_paths) from required manifest.json."""
+    manifest_path = static_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"missing static manifest: {manifest_path}")
+
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise RuntimeError(f"{manifest_path}: root must be an object with schema_version == 1")
+
+    resolved: dict[str, list[Path]] = {}
+    root_resolved = static_dir.resolve()
+    for kind in ("css", "js"):
+        entries = data.get(kind)
+        if not isinstance(entries, list) or not entries:
+            raise RuntimeError(f"{manifest_path}: '{kind}' must be a non-empty list")
+        pat = re.compile(rf"{kind}/[A-Za-z0-9._-]+\.{kind}")
+        seen: set[str] = set()
+        paths: list[Path] = []
+        for item in entries:
+            if not isinstance(item, str) or ".." in item or not pat.fullmatch(item):
+                raise RuntimeError(f"{manifest_path}: invalid {kind} entry {item!r}")
+            if item in seen:
+                raise RuntimeError(f"{manifest_path}: duplicate {kind} entry {item!r}")
+            seen.add(item)
+            fp = (static_dir / item).resolve()
+            try:
+                fp.relative_to(root_resolved)
+            except ValueError as exc:
+                raise RuntimeError(f"{manifest_path}: {kind} entry escapes static dir: {item!r}") from exc
+            if not fp.is_file():
+                raise RuntimeError(f"{manifest_path}: missing {kind} file {item!r}")
+            paths.append(fp)
+        resolved[kind] = paths
+    return resolved["css"], resolved["js"]
+
+
 def load_static_assets(static_dir: Path = STATIC_DIR) -> tuple[str, str, str]:
-    """Load index.html plus deterministically assembled css/*.css and single-IIFE js/*.js."""
+    """Load index.html plus deterministically assembled CSS and single-IIFE JS."""
     index_html = (static_dir / "index.html").read_text(encoding="utf-8")
-    css_files = sorted((static_dir / "css").glob("*.css"), key=lambda p: p.name)
-    js_files = sorted((static_dir / "js").glob("*.js"), key=lambda p: p.name)
+    css_files, js_files = load_static_manifest(static_dir)
     app_css = "\n".join(p.read_text(encoding="utf-8") for p in css_files)
     js_body = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
     app_js = f'(function () {{\n"use strict";\n{js_body}\n}}());\n'

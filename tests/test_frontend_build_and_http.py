@@ -132,10 +132,12 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
 
         src_static = REPO_ROOT / "src" / "tfb" / "static"
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
+            tmp_dir = Path(tmp).resolve()
             shutil.copy2(src_static / "index.html", tmp_dir / "index.html")
+            shutil.copy2(src_static / "manifest.json", tmp_dir / "manifest.json")
             shutil.copytree(src_static / "css", tmp_dir / "css")
             shutil.copytree(src_static / "js", tmp_dir / "js")
+            manifest = json.loads((tmp_dir / "manifest.json").read_text(encoding="utf-8"))
 
             saved_cache = dict(dev_assets._DEV_CACHE)
             dev_assets._DEV_CACHE.clear()
@@ -145,7 +147,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     a2 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
                     self.assertIs(a1, a2)
 
-                    js_mod = tmp_dir / "js" / "09-boot.js"
+                    js_mod = tmp_dir / manifest["js"][-1]
                     original_js = js_mod.read_text(encoding="utf-8")
                     time.sleep(0.01)
                     js_mod.write_text(original_js + "\n/* live-reload-js-marker */\n", encoding="utf-8")
@@ -157,7 +159,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     self.assertIn(b"live-reload-js-marker", a3.plain)
                     self.assertIn(b"live-reload-js-marker", gzip.decompress(a3.gzip))
 
-                    css_mod = tmp_dir / "css" / "03-modals-preview.css"
+                    css_mod = tmp_dir / manifest["css"][-1]
                     original_css = css_mod.read_text(encoding="utf-8")
                     time.sleep(0.01)
                     css_mod.write_text(original_css + "\n/* live-reload-css-marker */\n", encoding="utf-8")
@@ -168,9 +170,88 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     self.assertNotEqual(a3.etag_gzip, a4.etag_gzip)
                     self.assertIn(b"live-reload-css-marker", a4.plain)
                     self.assertIn(b"live-reload-css-marker", gzip.decompress(a4.gzip))
+
+                    extra_css = tmp_dir / "css" / "zz-live-manifest.css"
+                    extra_css.write_text("/* live-reload-manifest-marker */\n", encoding="utf-8")
+                    manifest["css"].append("css/zz-live-manifest.css")
+                    time.sleep(0.01)
+                    (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+                    a5 = dev_assets.get_shell_asset("Tiny File Browser", BUNDLE.__version__)
+                    self.assertIsNot(a4, a5)
+                    self.assertNotEqual(a4.etag_plain, a5.etag_plain)
+                    self.assertNotEqual(a4.etag_gzip, a5.etag_gzip)
+                    self.assertIn(b"live-reload-manifest-marker", a5.plain)
+                    self.assertIn(b"live-reload-manifest-marker", gzip.decompress(a5.gzip))
             finally:
                 dev_assets._DEV_CACHE.clear()
                 dev_assets._DEV_CACHE.update(saved_cache)
+
+    def test_static_manifest_parity_ordering_and_validation(self) -> None:
+        from tfb import assets as dev_assets
+
+        src_static = REPO_ROOT / "src" / "tfb" / "static"
+        manifest = json.loads((src_static / "manifest.json").read_text(encoding="utf-8"))
+
+        build_css, build_js = BUILD.load_static_manifest()
+        dev_css, dev_js = dev_assets._load_static_manifest()
+        self.assertEqual(build_css, dev_css)
+        self.assertEqual(build_js, dev_js)
+        self.assertEqual([p.relative_to(src_static).as_posix() for p in build_css], manifest["css"])
+        self.assertEqual([p.relative_to(src_static).as_posix() for p in build_js], manifest["js"])
+        self.assertEqual(
+            {p.relative_to(src_static).as_posix() for p in (src_static / "css").glob("*.css")},
+            set(manifest["css"]),
+        )
+        self.assertEqual(
+            {p.relative_to(src_static).as_posix() for p in (src_static / "js").glob("*.js")},
+            set(manifest["js"]),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp).resolve()
+            (tmp_dir / "css").mkdir()
+            (tmp_dir / "js").mkdir()
+            (tmp_dir / "index.html").write_text("<html><style>/*__APP_CSS__*/</style><script>/*__APP_JS__*/</script></html>", encoding="utf-8")
+            (tmp_dir / "css" / "a.css").write_text("/*CSS_A*/", encoding="utf-8")
+            (tmp_dir / "css" / "b.css").write_text("/*CSS_B*/", encoding="utf-8")
+            (tmp_dir / "js" / "a.js").write_text("const A = 1;", encoding="utf-8")
+            (tmp_dir / "js" / "b.js").write_text("const B = 2;", encoding="utf-8")
+            (tmp_dir / "manifest.json").write_text(
+                json.dumps({"schema_version": 1, "css": ["css/b.css", "css/a.css"], "js": ["js/b.js", "js/a.js"]}),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(dev_assets, "_STATIC_DIR", tmp_dir):
+                b_bundle = BUILD.load_static_assets(tmp_dir)
+                d_bundle = dev_assets._load_static_assets()
+                self.assertEqual(b_bundle, d_bundle)
+                _idx, css_raw, js_raw = b_bundle
+                self.assertLess(css_raw.index("/*CSS_B*/"), css_raw.index("/*CSS_A*/"))
+                self.assertLess(js_raw.index("const B = 2;"), js_raw.index("const A = 1;"))
+
+                bad_manifests = [
+                    {"schema_version": 2, "css": ["css/a.css"], "js": ["js/a.js"]},
+                    {"schema_version": 1, "css": [], "js": ["js/a.js"]},
+                    {"schema_version": 1, "css": ["css/a.css", "css/a.css"], "js": ["js/a.js"]},
+                    {"schema_version": 1, "css": ["css/../index.html"], "js": ["js/a.js"]},
+                    {"schema_version": 1, "css": ["js/a.js"], "js": ["js/a.js"]},
+                    {"schema_version": 1, "css": ["css/missing.css"], "js": ["js/a.js"]},
+                ]
+                for bad in bad_manifests:
+                    (tmp_dir / "manifest.json").write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises((RuntimeError, json.JSONDecodeError)):
+                        BUILD.load_static_manifest(tmp_dir)
+                    with self.assertRaises((RuntimeError, json.JSONDecodeError)):
+                        dev_assets._load_static_manifest()
+
+                (tmp_dir / "manifest.json").unlink()
+                with self.assertRaises(RuntimeError) as b_ctx:
+                    BUILD.load_static_manifest(tmp_dir)
+                self.assertIn("missing static manifest", str(b_ctx.exception))
+                with self.assertRaises(RuntimeError) as d_ctx:
+                    dev_assets._load_static_manifest()
+                self.assertIn("missing static manifest", str(d_ctx.exception))
 
 
 class HttpNegotiationCachingAndBootTests(ServerCase):

@@ -10,7 +10,7 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | :--- | :--- |
 | [design.md](design.md) | Stable architecture entry point and release/branching summary |
 | [architecture/overview.md](architecture/overview.md) | Product identity, design principles, non-goals, repo layout, and runtime topology |
-| [architecture/backend-and-api.md](architecture/backend-and-api.md) | 14-module backend inventory, flat namespace rules, HTTP/1.1, `/_tfb/*` contract, WS/watcher |
+| [architecture/backend-and-api.md](architecture/backend-and-api.md) | 19-module backend inventory, flat namespace rules, HTTP/1.1, `/_tfb/*` contract, WS/watcher |
 | [architecture/frontend-ui.md](architecture/frontend-ui.md) | Static asset inventory, SPA subsystems, responsive/theme invariants, z-index contract |
 | [architecture/security-model.md](architecture/security-model.md) | VPN trust boundary, confinement, CSRF, token auth, read-only mode, CSP, atomic writes |
 | [architecture/build-and-budget.md](architecture/build-and-budget.md) | `scripts/build.py` pipeline, byte-unit convention, ceilings, and waiver policy |
@@ -29,7 +29,7 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | Rebuilding `file_browser.py` or checking size/context caps | [architecture/build-and-budget.md](architecture/build-and-budget.md) + [architecture/budgets.json](architecture/budgets.json) |
 | Running feature dev, independent QA, PRs, or releases | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) |
 | Requesting a test/budget/security exception | [waivers.json](waivers.json) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
-| Checking `v2.2.2` framework rollout status | [upgrade-v2.2.2.md](upgrade-v2.2.2.md) |
+| Checking `v2.2.3` modularization plan status | [upgrade-v2.2.3.md](upgrade-v2.2.3.md) |
 | Researching why a past version made a specific choice | [Historical Archive](#6-historical-archive-docsarchive) |
 
 ---
@@ -39,12 +39,12 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | Information Category | Canonical Owner | Rule for Other Files |
 | :--- | :--- | :--- |
 | Repo constitutional invariants & task routing | Root `AGENTS.md` | Link here; never duplicate the full constitution |
-| Directory invariants & module catalogs | `<dir>/AGENTS.md` *(planned Phase 2)* | `.agents/rules/*.md` inline via `@[label](path)` with zero duplication |
+| Directory invariants & module catalogs | `<dir>/AGENTS.md` | `.agents/rules/*.md` inline via `@[label](path)` with zero duplication |
 | System architecture, routes & security model | `docs/architecture/{overview,backend-and-api,frontend-ui,security-model}.md` | [design.md](design.md) links here; rules summarize constraints only |
 | Numeric ceilings, context caps & test floors | [architecture/budgets.json](architecture/budgets.json) | Companion docs, guardrails, and tests cite/read `budgets.json` |
 | Approved exceptions & ceiling waivers | [waivers.json](waivers.json) | Cite `WAIVER-vX.Y.Z-NN` IDs only; no ad-hoc inline waivers |
 | 4-role ownership, 3-branch Git & Two-Pass QA | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) | Skills reference workflow/templates without duplicating prose |
-| Multi-step procedural runbooks | `.agents/skills/<name>/SKILL.md` *(planned Phase 3)* | Keep concise (`< 500` lines); invoke scripts as black-box CLIs |
+| Multi-step procedural runbooks | `.agents/skills/<name>/SKILL.md` | Keep concise (`< 500` lines); invoke scripts as black-box CLIs |
 | Historical release notes & past plans | `docs/archive/*.md`, `CHANGELOG.md` | Immutable historical records; excluded from live stale-term checks |
 
 ---
@@ -64,7 +64,7 @@ All 4 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated
 
 ## 5. Active Upgrade Plan
 
-- [upgrade-v2.2.2.md](upgrade-v2.2.2.md) — `v2.2.2` Agent-First engineering framework, 4-role governance, guardrails, CI, and independent Dev/Test workflow *(archived to `docs/archive/` when `v2.2.3` starts)*
+- [upgrade-v2.2.3.md](upgrade-v2.2.3.md) — `v2.2.3` functional code modularization (backend `http_*.py`, shared static manifest, JS/CSS split, zero forward refs, and Playwright E2E split) *(archived to `docs/archive/` when `v2.2.4` starts)*
 
 ---
 
@@ -72,6 +72,7 @@ All 4 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated
 
 These documents are preserved verbatim as **immutable historical records**. Do not treat their paths, metrics, or checklists as current architecture specifications.
 
+- [archive/upgrade-v2.2.2.md](archive/upgrade-v2.2.2.md) — `v2.2.1 -> v2.2.2` Agent-First engineering framework, 4-role governance, guardrails, CI, and independent Dev/Test workflow
 - [archive/upgrade-v2.2.1.md](archive/upgrade-v2.2.1.md) — `v2.2.0 -> v2.2.1` upgrade plan & design note
 - [archive/upgrade-v2.2.0.md](archive/upgrade-v2.2.0.md) — `v2.1.3 -> v2.2.0` upgrade plan & design note
 - [archive/upgrade-v2.1.3.md](archive/upgrade-v2.1.3.md) — `v2.1.2 -> v2.1.3` upgrade plan & design note

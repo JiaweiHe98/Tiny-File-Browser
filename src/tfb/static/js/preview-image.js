@@ -1,0 +1,589 @@
+// ---- Preview Shared Chrome, Image Viewer Pro, Smooth Zoom & EXIF Drawer ----
+
+const GALLERY_PRELOAD_MAX_BYTES = 8 * 1024 * 1024;
+let previewShaReqId = 0;
+let previewExifReqId = 0;
+let previewImgReqId = 0;
+let previewHexReqId = 0;
+let imgResizeObserver = null;
+
+const imgState = {
+    active: false,
+    scale: 1,
+    fitScale: 1,
+    fitMode: true,
+    tx: 0,
+    ty: 0,
+    gridOn: false,
+    dragging: false,
+    pointerId: null,
+    pointerType: "mouse",
+    dragStartX: 0,
+    dragStartY: 0,
+    dragOriginTx: 0,
+    dragOriginTy: 0,
+    gestureBaseScale: 1,
+    stageEl: null,
+    imgEl: null,
+    zoomLabelEl: null,
+    gridBtnEl: null,
+    exifBtnEl: null,
+    exifPinBtnEl: null,
+    exifDrawerEl: null,
+    exifBodyEl: null,
+    exifFooterEl: null,
+    navPrevEl: null,
+    navNextEl: null,
+    counterEl: null,
+};
+
+function hidePreviewShaBar() {
+    el.previewShaBar.hidden = true;
+    el.previewShaValue.textContent = "";
+}
+
+function isPreviewDirty() {
+    if (!state.previewEditing) return false;
+    const ta = document.getElementById("preview-editor-textarea");
+    return Boolean(ta && ta.value !== state.previewEditBaseline);
+}
+
+function syncPreviewDirtyBadge() {
+    if (el.previewDirtyBadge) {
+        el.previewDirtyBadge.hidden = !isPreviewDirty();
+    }
+}
+
+function invalidatePreviewCaches() {
+    previewShaReqId += 1;
+    previewExifReqId += 1;
+    state.previewShaPath = "";
+    state.previewShaDigest = "";
+    state.previewExifPath = "";
+    state.previewExifData = null;
+    hidePreviewShaBar();
+    if (imgState.active && state.previewExifOpen && state.previewEntry) {
+        loadExifForCurrentImage(state.previewEntry);
+    }
+}
+
+function setPreviewFullscreen(enabled) {
+    state.previewFullscreen = Boolean(enabled);
+    el.previewDialog.classList.toggle("is-fullscreen", state.previewFullscreen);
+    if (el.previewFullscreenBtn) {
+        el.previewFullscreenBtn.setAttribute("aria-pressed", state.previewFullscreen ? "true" : "false");
+        const label = state.previewFullscreen ? "Exit fullscreen" : "Enter fullscreen";
+        el.previewFullscreenBtn.setAttribute("aria-label", label);
+        el.previewFullscreenBtn.title = state.previewFullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)";
+    }
+}
+
+async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = {}) {
+    if (!entry) return;
+    if (fromPreview && state.previewShaPath === entry.path && state.previewShaDigest) {
+        el.previewShaValue.textContent = state.previewShaDigest;
+        el.previewShaBar.hidden = false;
+        const ok = await copyText(state.previewShaDigest, "SHA-256 copied: " + state.previewShaDigest.slice(0, 16) + "...");
+        if (ok && triggerBtn) flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+        return;
+    }
+
+    const reqId = (previewShaReqId += 1);
+    const prevLabel = triggerBtn ? triggerBtn.textContent : "";
+    if (fromPreview && triggerBtn) {
+        resetButtonFeedback(triggerBtn);
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = "Hashing...";
+    } else {
+        toast("Computing SHA-256...");
+    }
+
+    try {
+        const data = await apiGet("/_tfb/api/checksum?path=" + encodeURIComponent(entry.path));
+        if (fromPreview && (reqId !== previewShaReqId || !state.previewEntry || state.previewEntry.path !== entry.path)) {
+            return;
+        }
+        if (fromPreview) {
+            state.previewShaPath = entry.path;
+            state.previewShaDigest = data.digest;
+            el.previewShaValue.textContent = data.digest;
+            el.previewShaBar.hidden = false;
+        }
+        if (fromPreview && triggerBtn) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = prevLabel || "SHA-256";
+        }
+        const ok = await copyText(data.digest, "SHA-256 copied: " + data.digest.slice(0, 16) + "...");
+        if (ok && fromPreview && triggerBtn) {
+            flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+        }
+    } catch (err) {
+        if (fromPreview && triggerBtn && reqId === previewShaReqId) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = prevLabel || "SHA-256";
+        }
+        if (!fromPreview || reqId === previewShaReqId) {
+            toast(err.message, "error");
+        }
+    }
+}
+
+function teardownImageViewer() {
+    if (imgResizeObserver) {
+        imgResizeObserver.disconnect();
+        imgResizeObserver = null;
+    }
+    imgState.active = false;
+    imgState.dragging = false;
+    imgState.pointerId = null;
+    imgState.stageEl = null;
+    imgState.imgEl = null;
+    imgState.zoomLabelEl = null;
+    imgState.gridBtnEl = null;
+    imgState.exifBtnEl = null;
+    imgState.exifPinBtnEl = null;
+    imgState.exifDrawerEl = null;
+    imgState.exifBodyEl = null;
+    imgState.exifFooterEl = null;
+    imgState.navPrevEl = null;
+    imgState.navNextEl = null;
+    imgState.counterEl = null;
+    el.previewBody.classList.remove("is-image-mode");
+    el.previewDialog.classList.remove("has-exif-open");
+}
+
+
+// ---- Image Viewer Pro, Smooth Trackpad Zoom & Circular Gallery ----
+
+function _normalizeWheelDeltaY(ev) {
+    if (ev.deltaMode === 1) return ev.deltaY * 16;
+    if (ev.deltaMode === 2) return ev.deltaY * (window.innerHeight || 800);
+    return ev.deltaY;
+}
+
+function _applyImageTransform(animate = false) {
+    if (!imgState.imgEl) return;
+    imgState.imgEl.classList.toggle("is-animating", Boolean(animate));
+    imgState.imgEl.style.transform = `translate3d(${imgState.tx}px, ${imgState.ty}px, 0) scale(${imgState.scale})`;
+    if (imgState.zoomLabelEl) {
+        imgState.zoomLabelEl.textContent = Math.round(imgState.scale * 100) + "%";
+    }
+}
+
+function _computeFitScale() {
+    if (!imgState.stageEl || !imgState.imgEl) return 1;
+    const sw = Math.max(1, imgState.stageEl.clientWidth - 16);
+    const sh = Math.max(1, imgState.stageEl.clientHeight - 16);
+    const nw = imgState.imgEl.naturalWidth || 1;
+    const nh = imgState.imgEl.naturalHeight || 1;
+    return Math.max(0.1, Math.min(sw / nw, sh / nh, 1));
+}
+
+function setImageFit(animate = true) {
+    if (!imgState.active) return;
+    imgState.fitScale = _computeFitScale();
+    imgState.scale = imgState.fitScale;
+    imgState.tx = 0;
+    imgState.ty = 0;
+    imgState.fitMode = true;
+    _applyImageTransform(animate);
+}
+
+function setImageZoomAt(nextScale, clientX = null, clientY = null, animate = false) {
+    if (!imgState.active || !imgState.stageEl) return;
+    const clamped = Math.max(0.1, Math.min(8.0, nextScale));
+    if (clientX !== null && clientY !== null) {
+        const rect = imgState.stageEl.getBoundingClientRect();
+        const cx = clientX - (rect.left + rect.width / 2);
+        const cy = clientY - (rect.top + rect.height / 2);
+        const ratio = clamped / imgState.scale;
+        imgState.tx = cx - (cx - imgState.tx) * ratio;
+        imgState.ty = cy - (cy - imgState.ty) * ratio;
+    }
+    imgState.scale = clamped;
+    imgState.fitMode = false;
+    _applyImageTransform(animate);
+}
+
+function toggleImageGrid() {
+    if (!imgState.active || !imgState.imgEl) return;
+    imgState.gridOn = !imgState.gridOn;
+    imgState.imgEl.classList.toggle("has-grid", imgState.gridOn);
+    if (imgState.gridBtnEl) {
+        imgState.gridBtnEl.classList.toggle("active", imgState.gridOn);
+        imgState.gridBtnEl.setAttribute("aria-pressed", imgState.gridOn ? "true" : "false");
+    }
+}
+
+function getGalleryImages() {
+    return getVisibleEntries().filter((e) => e.preview === "image" && !e.broken && !e.escaped);
+}
+
+function _preloadGalleryNeighbors(gallery, idx) {
+    if (gallery.length <= 1) return;
+    const neighbors = [
+        gallery[(idx - 1 + gallery.length) % gallery.length],
+        gallery[(idx + 1) % gallery.length],
+    ];
+    for (const item of neighbors) {
+        if (!item || (state.previewEntry && item.path === state.previewEntry.path)) continue;
+        if (typeof item.size === "number" && item.size > GALLERY_PRELOAD_MAX_BYTES) continue;
+        const pre = new Image();
+        pre.src = "/_tfb/raw" + item.href;
+    }
+}
+
+function _updateGalleryChrome(entry) {
+    const gallery = getGalleryImages();
+    const idx = gallery.findIndex((e) => e.path === entry.path);
+    const showNav = gallery.length > 1 && idx >= 0;
+    if (imgState.navPrevEl) imgState.navPrevEl.hidden = !showNav;
+    if (imgState.navNextEl) imgState.navNextEl.hidden = !showNav;
+    if (imgState.counterEl) {
+        imgState.counterEl.hidden = !showNav;
+        imgState.counterEl.textContent = showNav ? `${idx + 1} / ${gallery.length}` : "";
+    }
+    if (showNav) _preloadGalleryNeighbors(gallery, idx);
+}
+
+function switchImageInGallery(entry) {
+    if (!entry || !imgState.active || !imgState.imgEl) return;
+    const reqId = (previewImgReqId += 1);
+    previewShaReqId += 1;
+    previewExifReqId += 1;
+    state.previewEntry = entry;
+    state.previewShaPath = "";
+    state.previewShaDigest = "";
+    state.previewExifPath = "";
+    state.previewExifData = null;
+    hidePreviewShaBar();
+    resetButtonFeedback(el.previewShaBtn);
+
+    el.previewTitle.textContent = entry.name;
+    el.previewTitle.title = entry.name;
+    const metaText = [entry.size_human, entry.mime].filter(Boolean).join(" \u00b7 ");
+    el.previewMeta.textContent = metaText;
+    el.previewMeta.title = metaText;
+    el.previewDownloadLink.href = "/_tfb/download" + entry.href;
+
+    imgState.gridOn = ALPHA_IMAGE_EXTS.has(entryExt(entry.name));
+    imgState.imgEl.classList.toggle("has-grid", imgState.gridOn);
+    if (imgState.gridBtnEl) {
+        imgState.gridBtnEl.classList.toggle("active", imgState.gridOn);
+        imgState.gridBtnEl.setAttribute("aria-pressed", imgState.gridOn ? "true" : "false");
+    }
+
+    _updateGalleryChrome(entry);
+
+    const nextSrc = "/_tfb/raw" + entry.href;
+    const probe = new Image();
+    probe.onload = () => {
+        if (reqId !== previewImgReqId || !imgState.active || !imgState.imgEl) return;
+        imgState.imgEl.src = nextSrc;
+        setImageFit(false);
+    };
+    probe.onerror = () => {
+        if (reqId !== previewImgReqId || !imgState.active) return;
+        toast("Failed to load " + entry.name, "error");
+    };
+    probe.src = nextSrc;
+
+    if (state.previewExifOpen) {
+        loadExifForCurrentImage(entry);
+    }
+}
+
+function stepGallery(delta) {
+    if (!imgState.active || !state.previewEntry) return;
+    const gallery = getGalleryImages();
+    if (gallery.length <= 1) return;
+    const curIdx = gallery.findIndex((e) => e.path === state.previewEntry.path);
+    const baseIdx = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = (baseIdx + delta + gallery.length) % gallery.length;
+    switchImageInGallery(gallery[nextIdx]);
+}
+
+function _formatExifCopyAll(data) {
+    const lines = [];
+    for (const group of data.groups || []) {
+        lines.push(`[${group.title}]`);
+        for (const [k, v] of group.items || []) {
+            lines.push(`${k}: ${v}`);
+        }
+    }
+    return lines.join("\n");
+}
+
+function renderExifDrawer(data, errorMsg = "") {
+    if (!imgState.exifBodyEl || !imgState.exifFooterEl) return;
+    imgState.exifBodyEl.innerHTML = "";
+    imgState.exifFooterEl.innerHTML = "";
+    if (errorMsg || !data) {
+        imgState.exifBodyEl.append(mkEl("p", "muted-meta", errorMsg || "Loading metadata..."));
+        return;
+    }
+    const groups = data.groups || [];
+    for (const group of groups) {
+        const sec = mkEl("div");
+        const dl = mkEl("dl", "exif-dl");
+        for (const [k, v] of group.items || []) dl.append(mkEl("dt", "", k), mkEl("dd", "", v));
+        sec.append(mkEl("h4", "exif-group-title", group.title), dl);
+        imgState.exifBodyEl.append(sec);
+    }
+    if (!data.has_exif) imgState.exifBodyEl.append(mkEl("p", "muted-meta", "No EXIF metadata found"));
+    const addCopy = (label, text, msg) => {
+        const b = mkEl("button", "button compact-btn", label);
+        b.type = "button";
+        b.onclick = async () => { if (await copyText(text, msg)) flashButtonCopied(b); };
+        imgState.exifFooterEl.append(b);
+    };
+    if (data.gps && data.gps.text) addCopy("Copy GPS", data.gps.text, "GPS coordinates copied");
+    if (groups.length) addCopy("Copy all", _formatExifCopyAll(data), "EXIF metadata copied");
+}
+
+async function loadExifForCurrentImage(entry) {
+    if (!entry || !imgState.active) return;
+    if (state.previewExifPath === entry.path && state.previewExifData) {
+        renderExifDrawer(state.previewExifData);
+        return;
+    }
+    const reqId = (previewExifReqId += 1);
+    renderExifDrawer(null);
+    try {
+        const data = await apiGet("/_tfb/api/exif?path=" + encodeURIComponent(entry.path));
+        if (reqId !== previewExifReqId || !imgState.active || !state.previewEntry || state.previewEntry.path !== entry.path) {
+            return;
+        }
+        state.previewExifPath = entry.path;
+        state.previewExifData = data;
+        renderExifDrawer(data);
+    } catch (err) {
+        if (reqId !== previewExifReqId || !imgState.active) return;
+        renderExifDrawer(null, err.message || "Failed to read metadata");
+    }
+}
+
+function _syncExifDrawerUi() {
+    const open = Boolean(imgState.active && state.previewExifOpen);
+    if (imgState.exifDrawerEl) imgState.exifDrawerEl.hidden = !open;
+    if (imgState.exifBtnEl) {
+        imgState.exifBtnEl.classList.toggle("active", open);
+        imgState.exifBtnEl.setAttribute("aria-pressed", open ? "true" : "false");
+    }
+    el.previewDialog.classList.toggle("has-exif-open", open);
+}
+
+function _syncExifPinBtn() {
+    const b = imgState.exifPinBtnEl;
+    if (!b) return;
+    const pinned = Boolean(state.previewExifPinned);
+    b.classList.toggle("active", pinned);
+    b.setAttribute("aria-pressed", pinned ? "true" : "false");
+    b.title = pinned ? "Unpin EXIF drawer" : "Keep EXIF drawer open for image previews";
+    const lbl = b.querySelector("span");
+    if (lbl) lbl.textContent = pinned ? "Pinned" : "Pin";
+}
+
+function toggleExifPin() {
+    state.previewExifPinned = !state.previewExifPinned;
+    lsSet(STORAGE_EXIF_PIN, state.previewExifPinned ? "1" : "0");
+    _syncExifPinBtn();
+}
+
+function toggleExifDrawer() {
+    if (!imgState.active || !imgState.exifDrawerEl || !state.previewEntry) return;
+    state.previewExifOpen = !state.previewExifOpen;
+    _syncExifDrawerUi();
+    if (state.previewExifOpen) loadExifForCurrentImage(state.previewEntry);
+    if (imgState.fitMode) requestAnimationFrame(() => setImageFit(false));
+}
+
+function mountImagePreview(entry, rawUrl, { openExif = false } = {}) {
+    teardownImageViewer();
+    imgState.active = true;
+    state.previewExifOpen = false;
+    el.previewBody.classList.add("is-image-mode");
+    el.previewBody.innerHTML = "";
+    imgState.gridOn = ALPHA_IMAGE_EXTS.has(entryExt(entry.name));
+
+    const workspace = mkEl("div", "preview-image-workspace");
+    const stage = mkEl("div", "preview-image-stage");
+    const img = mkEl("img", imgState.gridOn ? "has-grid" : "");
+    img.id = "preview-image";
+    img.src = rawUrl;
+    img.alt = "";
+    img.draggable = false;
+    stage.append(img);
+
+    const mkNav = (id, cls, ch, lbl, title, d) => {
+        const b = mkEl("button", "preview-img-nav " + cls, ch);
+        b.type = "button";
+        b.id = id;
+        b.setAttribute("aria-label", lbl);
+        b.title = title;
+        b.onclick = (ev) => { ev.stopPropagation(); stepGallery(d); };
+        for (const evName of ["pointerdown", "dblclick"]) b.addEventListener(evName, (ev) => ev.stopPropagation());
+        return b;
+    };
+    const navPrev = mkNav("preview-img-prev", "is-prev", "\u2039", "Previous image", "Previous image (\u2190)", -1);
+    const navNext = mkNav("preview-img-next", "is-next", "\u203a", "Next image", "Next image (\u2192)", 1);
+    stage.append(navPrev, navNext);
+
+    const toolbar = mkEl("div", "preview-img-toolbar");
+    toolbar.setAttribute("role", "toolbar");
+    toolbar.setAttribute("aria-label", "Image controls");
+    const mkBtn = (id, label, title, onClick, extraCls = "") => {
+        const b = mkEl("button", "img-tb-btn" + (extraCls ? " " + extraCls : ""), label);
+        b.type = "button";
+        b.id = id;
+        b.title = title;
+        b.onclick = (ev) => { ev.stopPropagation(); onClick(); };
+        toolbar.append(b);
+        return b;
+    };
+    const mkSep = () => {
+        const s = mkEl("span", "img-tb-sep");
+        s.setAttribute("aria-hidden", "true");
+        toolbar.append(s);
+    };
+
+    mkBtn("preview-img-zoom-out", "\u2212", "Zoom out (-)", () => setImageZoomAt(imgState.scale / 1.25, null, null, true));
+    const zoomLabel = mkBtn("preview-img-zoom-val", "100%", "Click to fit (0)", () => setImageFit(true), "img-tb-zoom");
+    mkBtn("preview-img-zoom-in", "+", "Zoom in (+)", () => setImageZoomAt(imgState.scale * 1.25, null, null, true));
+    mkSep();
+    mkBtn("preview-img-fit-btn", "Fit", "Fit to view (0)", () => setImageFit(true));
+    mkBtn("preview-img-actual-btn", "1:1", "Actual size (1)", () => setImageZoomAt(1.0, null, null, true));
+    mkSep();
+    const gridBtn = mkBtn("preview-img-grid-btn", "Grid", "Toggle transparency grid (g)", toggleImageGrid, imgState.gridOn ? "active" : "");
+    gridBtn.setAttribute("aria-pressed", imgState.gridOn ? "true" : "false");
+    mkSep();
+    const exifBtn = mkBtn("preview-exif-btn", "EXIF", "Toggle metadata drawer (i)", toggleExifDrawer);
+    exifBtn.setAttribute("aria-pressed", "false");
+    const counterEl = mkEl("span", "img-tb-counter");
+    counterEl.id = "preview-img-counter";
+    counterEl.hidden = true;
+    toolbar.append(counterEl);
+    for (const evName of ["pointerdown", "dblclick", "wheel"]) toolbar.addEventListener(evName, (ev) => ev.stopPropagation());
+    stage.append(toolbar);
+
+    const drawer = mkEl("aside", "preview-exif-drawer");
+    drawer.id = "preview-exif-drawer";
+    drawer.hidden = true;
+    const exifHdr = mkEl("div", "exif-header");
+    const exifActions = mkEl("div", "exif-header-actions");
+    const exifPin = mkEl("button", "button compact-btn exif-pin-btn");
+    exifPin.type = "button";
+    exifPin.id = "preview-exif-pin-btn";
+    exifPin.append(createSvgIcon("0 0 16 16", "ui-icon", "M5.5 2.5h5l-.6 4 2 2v1.2H4.1V8.5l2-2-.6-4ZM8 9.7v4"), mkEl("span", "", "Pin"));
+    exifPin.onclick = toggleExifPin;
+    const exifClose = mkEl("button", "icon-button", "\u00d7");
+    exifClose.type = "button";
+    exifClose.setAttribute("aria-label", "Close metadata drawer");
+    exifClose.onclick = toggleExifDrawer;
+    exifActions.append(exifPin, exifClose);
+    exifHdr.append(mkEl("span", "", "Image Metadata"), exifActions);
+    const exifBody = mkEl("div", "exif-body");
+    const exifFooter = mkEl("div", "exif-footer");
+    drawer.append(exifHdr, exifBody, exifFooter);
+
+    workspace.append(stage, drawer);
+    el.previewBody.append(workspace);
+
+    Object.assign(imgState, { stageEl: stage, imgEl: img, zoomLabelEl: zoomLabel, gridBtnEl: gridBtn, exifBtnEl: exifBtn, exifPinBtnEl: exifPin, exifDrawerEl: drawer, exifBodyEl: exifBody, exifFooterEl: exifFooter, navPrevEl: navPrev, navNextEl: navNext, counterEl });
+
+    _syncExifPinBtn();
+    _updateGalleryChrome(entry);
+    if (openExif || state.previewExifPinned) {
+        state.previewExifOpen = true;
+        _syncExifDrawerUi();
+        loadExifForCurrentImage(entry);
+    }
+
+    img.addEventListener("load", () => {
+        if (!imgState.active || imgState.imgEl !== img) return;
+        setImageFit(false);
+    });
+    if (img.complete && img.naturalWidth > 0) {
+        setImageFit(false);
+    }
+
+    stage.addEventListener("wheel", (ev) => {
+        ev.preventDefault();
+        const dy = _normalizeWheelDeltaY(ev);
+        const factor = ev.ctrlKey
+            ? Math.exp(-Math.max(-60, Math.min(60, dy)) * 0.0085)
+            : Math.exp(-Math.max(-120, Math.min(120, dy)) * 0.0016);
+        setImageZoomAt(imgState.scale * factor, ev.clientX, ev.clientY, false);
+    }, { passive: false });
+
+    // Safari WebKit pinch gesture events (non-passive to prevent page zoom).
+    stage.addEventListener("gesturestart", (ev) => {
+        ev.preventDefault();
+        imgState.gestureBaseScale = imgState.scale;
+    }, { passive: false });
+    stage.addEventListener("gesturechange", (ev) => {
+        ev.preventDefault();
+        if (typeof ev.scale === "number" && ev.scale > 0) {
+            setImageZoomAt(imgState.gestureBaseScale * ev.scale, ev.clientX, ev.clientY, false);
+        }
+    }, { passive: false });
+
+    stage.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0) return;
+        imgState.dragging = true;
+        imgState.pointerId = ev.pointerId;
+        imgState.pointerType = ev.pointerType || "mouse";
+        imgState.dragStartX = ev.clientX;
+        imgState.dragStartY = ev.clientY;
+        imgState.dragOriginTx = imgState.tx;
+        imgState.dragOriginTy = imgState.ty;
+        stage.classList.add("is-dragging");
+        try { stage.setPointerCapture(ev.pointerId); } catch (_) {}
+    });
+    stage.addEventListener("pointermove", (ev) => {
+        if (!imgState.dragging || ev.pointerId !== imgState.pointerId) return;
+        const dx = ev.clientX - imgState.dragStartX;
+        const dy = ev.clientY - imgState.dragStartY;
+        if (imgState.pointerType === "touch" && imgState.fitMode && Math.abs(dx) > Math.abs(dy)) return;
+        imgState.tx = imgState.dragOriginTx + dx;
+        imgState.ty = imgState.dragOriginTy + dy;
+        imgState.fitMode = false;
+        _applyImageTransform(false);
+    });
+    const endDrag = (ev) => {
+        if (!imgState.dragging || (ev && ev.pointerId !== imgState.pointerId)) return;
+        const dx = ev ? ev.clientX - imgState.dragStartX : 0;
+        const dy = ev ? ev.clientY - imgState.dragStartY : 0;
+        const wasTouchSwipe = imgState.pointerType === "touch" && imgState.fitMode && Math.abs(dx) >= 60 && Math.abs(dx) > Math.abs(dy) * 1.4;
+        imgState.dragging = false;
+        stage.classList.remove("is-dragging");
+        if (ev) {
+            try { stage.releasePointerCapture(ev.pointerId); } catch (_) {}
+        }
+        imgState.pointerId = null;
+        if (wasTouchSwipe) stepGallery(dx < 0 ? 1 : -1);
+    };
+    stage.addEventListener("pointerup", endDrag);
+    stage.addEventListener("pointercancel", endDrag);
+
+    stage.addEventListener("dblclick", (ev) => {
+        if (imgState.fitMode || Math.abs(imgState.scale - imgState.fitScale) < 0.02) {
+            const targetScale = imgState.fitScale >= 0.99 ? 2.0 : 1.0;
+            setImageZoomAt(targetScale, ev.clientX, ev.clientY, true);
+        } else {
+            setImageFit(true);
+        }
+    });
+
+    if (typeof ResizeObserver === "function") {
+        imgResizeObserver = new ResizeObserver(() => {
+            if (imgState.active && imgState.fitMode) {
+                setImageFit(false);
+            }
+        });
+        imgResizeObserver.observe(stage);
+    }
+}
+
+
+_invalidatePreviewCaches = invalidatePreviewCaches;

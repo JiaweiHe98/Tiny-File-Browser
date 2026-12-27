@@ -1,6 +1,6 @@
 # Frontend UI & Responsive Architecture
 
-> **Baseline:** `v2.2.2`  
+> **Baseline:** `v2.2.3`  
 > **Scope:** Current SPA static asset inventory, subsystem design, responsive/theme invariants, and z-index / top-layer contract.
 
 ---
@@ -10,20 +10,38 @@
 | File | Role |
 | :--- | :--- |
 | `src/tfb/static/index.html` | Unminified SPA HTML shell (includes pre-paint theme bootstrap, unified address bar, List/Card containers, `#floating-dock`, and all 6 `<dialog>` modals) |
-| `src/tfb/static/css/01-tokens-base.css` | CSS design tokens (Light/Dark palettes), base resets, focus states, and utility classes |
-| `src/tfb/static/css/02-layout-table.css` | Header, address bar, toolbar, List table, Card Mode grid, Marquee box, Drag & Drop overlay, bulk bar, footer, dock, and responsive breakpoints |
-| `src/tfb/static/css/03-modals-preview.css` | Shared `<dialog>` styling, Move/Copy/File picker, Preview modal, Image Viewer Pro, EXIF drawer, Hex viewer, and Online Diff modal |
-| `src/tfb/static/js/01-core.js` | Storage keys, shared `state`/`el` bindings, `MODAL_DIALOGS` stack, `syncToastHost()`, API helpers, themed `<dialog>` helpers, clipboard copy with `.is-copied` feedback |
-| `src/tfb/static/js/02-tooltip.js` | Singleton `#name-tooltip` hover popover for truncated names, symlink targets, and `#preview-title` (`.in-modal` reparenting) |
-| `src/tfb/static/js/03-table.js` | Directory loading, recursive search, breadcrumbs, selection state, List/Card rendering, lazy thumbnail/snippet queue, Marquee selection, scroll indicators, resizable columns |
-| `src/tfb/static/js/04-menus.js` | Toggleable `···` `#row-menu`, single/bulk/blank-canvas context menus, and unified `.tfb-dropdown` controller |
-| `src/tfb/static/js/05-picker.js` | Fixed-height Google Drive-style `#picker-dialog` (`mode: "folder" \| "file"`) with live conflict/self-nesting validation and inline `+ New folder` |
-| `src/tfb/static/js/06-preview.js` | Preview modal, fullscreen toggle, floating `#preview-sha-bar`, Image Viewer Pro (zoom/pan/grid/Gallery), lazy EXIF drawer with `Pin`, smart binary card, opt-in `16 KB` Range Hex viewer, dirty-guarded Text Edit Mode |
-| `src/tfb/static/js/07-uploads.js` | Mutations (`mkdir`, `rename`, `delete`), smart `Content-Disposition` bulk archive download, `copyCurlCommand()`, FIFO upload queue, empty-dir creation, folder drop traversal |
-| `src/tfb/static/js/08-diff.js` | Online Diff modal (`#diff-dialog`), Split/Unified views, 3-tier large-file defense, expandable gaps, minimap, `.patch` copy/download, aligned binary/image `.diff-meta-table`, live WS stale banner |
-| `src/tfb/static/js/09-boot.js` | WebSocket live sync, global event & shortcut wiring, capture-phase outside-click menu dismissal, Drag & Drop coordinator, theme toggle, strictly 2-RTT bootstrap |
+| `src/tfb/static/manifest.json` | Canonical `schema_version: 1` manifest declaring exact ordered `css` (9 files) and `js` (20 files) arrays shared by `src/tfb/assets.py` and `scripts/build.py` |
+| `src/tfb/static/css/tokens-base.css` | CSS design tokens (Light/Dark palettes), base resets, focus states, and utility classes |
+| `src/tfb/static/css/layout-header.css` | Header, unified address bar, breadcrumbs, toolbar, and custom dropdowns |
+| `src/tfb/static/css/view-table.css` | Table shell, List table, sticky selection column, scroll cues, and resizable columns |
+| `src/tfb/static/css/view-card.css` | Card Mode grid, section headers, joined `.sort-control-group`, and touch rules |
+| `src/tfb/static/css/dnd-marquee-dock.css` | Marquee box, Drag & Drop overlay/pill, bulk bar, footer, and floating upload/toast dock |
+| `src/tfb/static/css/modals-base.css` | Shared `<dialog>` chrome, `#picker-dialog`, and `#confirm-dialog` |
+| `src/tfb/static/css/preview-image-exif.css` | Preview modal shell, fullscreen, `#preview-sha-bar`, Image Viewer Pro, Gallery, EXIF drawer, and top-layer tooltips/toasts (`.in-modal`) |
+| `src/tfb/static/css/preview-hex.css` | Binary summary card and opt-in `16 KB` Range Hex viewer |
+| `src/tfb/static/css/diff-modal.css` | `#diff-dialog`, Split/Unified panes, minimap, `.diff-meta-table`, responsive & reduced-motion media rules |
+| `src/tfb/static/js/core.js` | Storage keys (`lsGet`/`lsSet`), shared `state`/`el` bindings, `MODAL_DIALOGS` stack, `syncToastHost()`, API/dialog/clipboard helpers, and minifiable IIFE-local late-bound callback slots (`_hideTooltip`, `_onWsChanged`, `_renderView`, `_renderHeader`, `_scheduleScroll`, `_updateScroll`, `_invalidatePreviewCaches`, `_closeAllDropdowns`, `_teardownCardPreviews`, `_openPreview`) |
+| `src/tfb/static/js/tooltip.js` | Singleton `#name-tooltip` hover popover for truncated names, symlink targets, and `#preview-title` (`.in-modal` reparenting) |
+| `src/tfb/static/js/theme.js` | Light/Dark theme state, OS `prefers-color-scheme` tracking, and `#theme-btn` toggle |
+| `src/tfb/static/js/ws.js` | WebSocket live-sync transport (`setSyncLive`, `sendWatch`, `connectWebSocket`) |
+| `src/tfb/static/js/state-selection.js` | Directory loading/filtering, selection state & bulk summary helpers (`state.selectedMeta`), and `syncSelectionDom()` |
+| `src/tfb/static/js/breadcrumbs.js` | Breadcrumb rendering, `ResizeObserver` `···` overflow folding, and inline `Ctrl+L` path jump |
+| `src/tfb/static/js/marquee-scroll.js` | Mouse-only blank-space Marquee selection, scroll-overflow cues, and `O(log N)` footer range tracker |
+| `src/tfb/static/js/uploads-core.js` | Mutations (`mkdir`, `rename`, `delete`), smart `Content-Disposition` bulk archive download, and `copyCurlCommand()` |
+| `src/tfb/static/js/uploads-queue.js` | Serialized FIFO upload queue, empty-dir creation, abort support, and folder drop traversal |
+| `src/tfb/static/js/picker.js` | Fixed-height Google Drive-style `#picker-dialog` (`mode: "folder" \| "file"`) with live conflict/self-nesting validation and inline `+ New folder` |
+| `src/tfb/static/js/preview-image.js` | Image Viewer Pro (exponential zoom/pan/grid, circular Gallery, lazy EXIF drawer with `Pin`) |
+| `src/tfb/static/js/preview-hex.js` | Smart binary summary card and opt-in `16 KB` Range-paginated `xxd` Hex viewer |
+| `src/tfb/static/js/preview-modal.js` | Preview modal orchestration, fullscreen toggle, floating `#preview-sha-bar`, and dirty-guarded Text Edit Mode |
+| `src/tfb/static/js/diff-render.js` | Pure diff DOM rendering for Split/Unified panes, gap expansion, minimap, and aligned binary/image `.diff-meta-table` |
+| `src/tfb/static/js/diff-modal.js` | `#diff-dialog` lifecycle, reload/swap controls, `.patch` copy/download, fullscreen, and live WS stale banner |
+| `src/tfb/static/js/dnd.js` | Google Drive-style external & internal Drag & Drop coordinator (`#drop-zone`, `#drop-pill`, Move/Copy ghost) |
+| `src/tfb/static/js/menus.js` | Toggleable `···` `#row-menu`, single/bulk/blank-canvas context menus, and unified `.tfb-dropdown` controller |
+| `src/tfb/static/js/card-render.js` | Google Drive-style `Folders`/`Files` Card Mode grid and lazy `IntersectionObserver` thumbnail/snippet queue |
+| `src/tfb/static/js/table-render.js` | List table rendering, sticky check column, resizable columns, and shared view dispatch |
+| `src/tfb/static/js/events-boot.js` | Global event & shortcut wiring, capture-phase outside-click menu dismissal, and strictly 2-RTT bootstrap |
 
-All JS modules are concatenated in lexicographical order into a single `"use strict"` IIFE closure (both in `src/tfb/assets.py` dev mode and `scripts/build.py` bundles). **18 cross-file forward references** currently exist between earlier and later JS files; refactoring JS/CSS monoliths and introducing a shared asset manifest are deferred to `v2.2.3`.
+All JS modules are concatenated in the topological order declared in `src/tfb/static/manifest.json` into a single `"use strict"` IIFE closure (both in `src/tfb/assets.py` dev mode and `scripts/build.py` bundles), with **`0` cross-file forward references** (enforced unconditionally by `scripts/check_guardrails.py`). Mutual lifecycle callbacks across layers use minifiable IIFE-local `let` slots declared in `js/core.js`.
 
 ---
 

@@ -7,6 +7,10 @@ const STORAGE_THEME = "tfb_theme_v2";
 const STORAGE_VIEW = "tfb_view_v2";
 const STORAGE_EXIF_PIN = "tfb_exif_pin_v2";
 
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+const ALPHA_IMAGE_EXTS = new Set([".png", ".svg", ".webp", ".gif", ".ico", ".avif"]);
+let _hideTooltip, _onWsChanged, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview;
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
 
 const state = {
@@ -58,21 +62,21 @@ const state = {
 };
 
 try {
-    const savedSort = JSON.parse(localStorage.getItem(STORAGE_SORT) || "null");
+    const savedSort = JSON.parse(lsGet(STORAGE_SORT) || "null");
     if (savedSort && savedSort.key) {
         state.sortKey = savedSort.key;
         state.sortAsc = Boolean(savedSort.asc);
     }
-    state.showHidden = localStorage.getItem(STORAGE_HIDDEN) === "1";
-    const savedConflict = localStorage.getItem(STORAGE_CONFLICT);
+    state.showHidden = lsGet(STORAGE_HIDDEN) === "1";
+    const savedConflict = lsGet(STORAGE_CONFLICT);
     if (savedConflict === "rename" || savedConflict === "overwrite" || savedConflict === "skip") {
         state.conflictPolicy = savedConflict;
     }
-    const savedView = localStorage.getItem(STORAGE_VIEW);
+    const savedView = lsGet(STORAGE_VIEW);
     if (savedView === "card" || savedView === "list") {
         state.viewMode = savedView;
     }
-    state.previewExifPinned = localStorage.getItem(STORAGE_EXIF_PIN) === "1";
+    state.previewExifPinned = lsGet(STORAGE_EXIF_PIN) === "1";
 } catch (_) {}
 
 // DOM elements (auto-mapped from static HTML [id] attributes to camelCase)
@@ -195,7 +199,7 @@ function syncToastHost() {
 
 function openDialog(dialog) {
     if (!dialog) return;
-    if (typeof hideNameTooltip === "function") hideNameTooltip();
+    _hideTooltip?.();
     const idx = openModalStack.indexOf(dialog);
     if (idx >= 0) openModalStack.splice(idx, 1);
     openModalStack.push(dialog);
@@ -208,9 +212,7 @@ for (const dlg of MODAL_DIALOGS) {
     dlg.addEventListener("close", () => {
         const idx = openModalStack.indexOf(dlg);
         if (idx >= 0) openModalStack.splice(idx, 1);
-        if (typeof hideNameTooltip === "function" && el.nameTooltip && el.nameTooltip.parentElement === dlg) {
-            hideNameTooltip();
-        }
+        if (el.nameTooltip && el.nameTooltip.parentElement === dlg) _hideTooltip?.();
         syncToastHost();
     });
 }

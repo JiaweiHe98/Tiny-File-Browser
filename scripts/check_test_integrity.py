@@ -30,6 +30,7 @@ LEGACY_SKIP_ALLOWLIST = {
     ("tests/test_ws_security_cli.py", "NetworkCliAndBundleTests.test_ipv6_loopback_server_serves_requests", "IPv6 loopback unavailable in environment"),
     ("tests/test_ws_security_cli.py", "DirectoryWatcherAndExifGuardsTests.test_inotify_watcher_detects_changes_ignores_tmp_suppresses_internal_and_closes_cleanly", "inotify test is Linux-specific"),
     ("tests/test_e2e_browser.py", "BrowserE2EAndIntegrationTests", "playwright is not installed"),
+    ("tests/e2e_harness.py", "E2EBaseCase", "playwright is not installed"),
 }
 ALLOW_CONSOLE_ERRORS_BASELINE = {
     ("tests/test_e2e_browser.py", "BrowserE2EAndIntegrationTests.test_upload_dock_lifecycle_fifo_queue_empty_dirs_and_error_state"),
@@ -37,6 +38,11 @@ ALLOW_CONSOLE_ERRORS_BASELINE = {
     ("tests/test_e2e_browser.py", "BrowserE2EAndIntegrationTests.test_v220_modal_toast_layer_sha_bar_tooltip_fullscreen_and_image_exif"),
     ("tests/test_e2e_browser.py", "BrowserE2EAndIntegrationTests.test_v220_external_fs_live_sync_and_deleted_folder_recovery"),
     ("tests/test_e2e_browser.py", "BrowserE2EAndIntegrationTests.test_v221_online_diff_all_modes_controls_stale_and_mobile"),
+    ("tests/test_e2e_crud_upload.py", "E2ECrudUploadTests.test_upload_dock_lifecycle_fifo_queue_empty_dirs_and_error_state"),
+    ("tests/test_e2e_views_dnd.py", "E2EViewsDndTests.test_v220_interactive_picker_dialog_and_validation"),
+    ("tests/test_e2e_preview_diff.py", "E2EPreviewDiffTests.test_v220_modal_toast_layer_sha_bar_tooltip_fullscreen_and_image_exif"),
+    ("tests/test_e2e_preview_diff.py", "E2EPreviewDiffTests.test_v220_external_fs_live_sync_and_deleted_folder_recovery"),
+    ("tests/test_e2e_preview_diff.py", "E2EPreviewDiffTests.test_v221_online_diff_all_modes_controls_stale_and_mobile"),
 }
 BANNED_MOCK_TARGETS = {
     "sync_playwright",
@@ -108,6 +114,8 @@ def is_runtime_source_path(rel: str) -> bool:
     if rel.startswith("src/tfb/") and rel.endswith(".py"):
         return True
     if rel == "src/tfb/static/index.html":
+        return True
+    if rel == "src/tfb/static/manifest.json":
         return True
     if rel.startswith("src/tfb/static/css/") and rel.endswith(".css"):
         return True
@@ -435,7 +443,7 @@ def _check_static_test_file(rel: str, source: str, errors: list[str]) -> None:
         is_e2e_cls = is_e2e_file or cls.name == "BrowserE2EAndIntegrationTests"
 
         # Verify Playwright error/dialog listeners remain in E2E _open_page helper
-        if cls.name == "BrowserE2EAndIntegrationTests":
+        if cls.name in ("BrowserE2EAndIntegrationTests", "E2EBaseCase"):
             has_pageerror = has_console = has_dialog = False
             for m in cls.body:
                 if isinstance(m, ast.FunctionDef) and m.name == "_open_page":
@@ -444,7 +452,7 @@ def _check_static_test_file(rel: str, source: str, errors: list[str]) -> None:
                     has_console = "'console'" in src_seg or '"console"' in src_seg
                     has_dialog = "'dialog'" in src_seg or '"dialog"' in src_seg
             if not (has_pageerror and has_console and has_dialog):
-                errors.append(f"{rel}: BrowserE2EAndIntegrationTests._open_page must keep pageerror, console, and dialog listeners")
+                errors.append(f"{rel}: {cls.name}._open_page must keep pageerror, console, and dialog listeners")
 
         for item in cls.body:
             if not isinstance(item, ast.FunctionDef):

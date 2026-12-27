@@ -10,12 +10,12 @@
 
 | Script | Status | Purpose |
 | :--- | :--- | :--- |
-| `build.py` | Active | Deterministic AST + pinned `esbuild@0.28.2` bundler generating `file_browser.py` (`--check`, `--stats`) |
-| `verify.py` | Planned (Phase 4) | Programmatic verification CLI (`--fast` / `--full` / `--run-from-ref`), custom `unittest.TestResult`, JSON receipt |
-| `check_guardrails.py` | Planned (Phase 4) | Static auditor for framework files, rules/skills/hooks schemas, links, budgets, waivers, namespace, `package.json`, and source invariants |
-| `check_test_integrity.py` | Planned (Phase 4) | 5-mode anti-shortcut & Git DAG provenance auditor (`static`, `dev-diff`, `test-diff`, `dev-provenance`, `governance-audit`) |
-| `generate_screenshots.py` | Planned (Phase 4) | Deterministic Playwright generator for all 4 `1280×800` `docs/screenshots/*.png` assets asserting `.version-badge == v<VERSION>` |
-| `guard_hook.py` | Planned (Phase 4) | Antigravity `SessionStart` / `PreToolUse` protojson hook enforcing branch, path, and destructive-command guardrails |
+| `build.py` | Active | Deterministic AST + pinned `esbuild@0.28.2` bundler generating `file_browser.py` (`--check`, `--stats`); supports flat `http_*.py` `MODULE_ORDER` and `src/tfb/static/manifest.json` |
+| `verify.py` | Active | Programmatic verification CLI (`--fast` / `--full` / `--run-from-ref`), custom `unittest.TestResult`, JSON receipt |
+| `check_guardrails.py` | Active | Static auditor for framework files, rules/skills/hooks schemas, links, budgets, waivers, manifest schema/orphan coverage, namespace, `package.json`, and source invariants |
+| `check_test_integrity.py` | Active | 5-mode anti-shortcut & Git DAG provenance auditor (`static`, `dev-diff`, `test-diff`, `dev-provenance`, `governance-audit`); enforces `manifest.json` runtime classification and `E2EBaseCase` / `BrowserE2EAndIntegrationTests` listener guards |
+| `generate_screenshots.py` | Active | Deterministic Playwright generator for all 4 `1280×800` `docs/screenshots/*.png` assets asserting `.version-badge == v<VERSION>` |
+| `guard_hook.py` | Active | Antigravity `SessionStart` / `PreToolUse` protojson hook enforcing branch, path, and destructive-command guardrails |
 
 ---
 

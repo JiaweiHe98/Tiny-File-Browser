@@ -1,7 +1,7 @@
 # Dev/Test Workflow, 4-Role Governance & Security Boundaries
 
 > **Status:** Canonical governance specification introduced in `v2.2.2`  
-> **See Also:** [../upgrade-v2.2.2.md](../upgrade-v2.2.2.md) (full rollout plan) · [budgets.json](budgets.json) · [../waivers.json](../waivers.json)
+> **See Also:** [../archive/upgrade-v2.2.2.md](../archive/upgrade-v2.2.2.md) (full rollout plan) · [budgets.json](budgets.json) · [../waivers.json](../waivers.json)
 
 ---
 

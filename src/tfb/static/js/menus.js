@@ -99,7 +99,7 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
             if (isSel) deselectPath(entry.path);
             else selectEntry(entry);
             state.lastCheckedIndex = visible.findIndex((e) => e.path === entry.path);
-            if (typeof syncSelectionDom === "function") syncSelectionDom(visible);
+            syncSelectionDom(visible);
         });
         if (accessible || !state.info.read_only) _appendMenuSep();
     }
@@ -111,7 +111,6 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
             _appendMenuButton("Copy curl command", () => copyCurlCommand(entry));
             _appendMenuButton("SHA-256 checksum", () => showChecksum(entry));
             _appendMenuButton("Compare with...", async () => {
-                if (typeof pickFileForDiff !== "function" || typeof openDiff !== "function") return;
                 const target = await pickFileForDiff(entry);
                 if (target) openDiff(entry.path, target);
             });
@@ -157,7 +156,7 @@ function openBulkContextMenu(point, itemEl = null) {
     _appendMenuButton("Download ZIP", () => downloadBulkZip());
 
     const regFiles = _getSelectedRegularFiles();
-    if (state.selected.size === 2 && regFiles.length === 2 && typeof openDiff === "function") {
+    if (state.selected.size === 2 && regFiles.length === 2) {
         _appendMenuButton("Compare files (Diff)", () => openDiff(regFiles[0].path, regFiles[1].path));
     }
 
@@ -172,11 +171,7 @@ function openBulkContextMenu(point, itemEl = null) {
     _appendMenuSep();
     _appendMenuButton("Clear selection", () => {
         clearSelection();
-        if (typeof syncSelectionDom === "function") syncSelectionDom();
-        else {
-            renderTable();
-            updateBulkBar();
-        }
+        syncSelectionDom();
     });
 
     if (activeRowMenuTr) activeRowMenuTr.classList.add("menu-open");
@@ -204,18 +199,12 @@ function openCanvasContextMenu(point) {
     _appendMenuButton("Select all", () => {
         const visible = getVisibleEntries();
         for (const e of visible) selectEntry(e);
-        if (typeof syncSelectionDom === "function") syncSelectionDom(visible);
-        else {
-            renderTable();
-            updateBulkBar();
-        }
+        syncSelectionDom(visible);
     });
     _appendMenuButton(
         state.viewMode === "card" ? "Switch to List view" : "Switch to Card view",
         () => {
-            if (typeof setViewMode === "function") {
-                setViewMode(state.viewMode === "card" ? "list" : "card");
-            }
+            setViewMode(state.viewMode === "card" ? "list" : "card");
         }
     );
 
@@ -269,7 +258,7 @@ function setConflictPolicy(value) {
             opt.setAttribute("aria-selected", selected ? "true" : "false");
         }
     }
-    try { localStorage.setItem(STORAGE_CONFLICT, value); } catch (_) {}
+    lsSet(STORAGE_CONFLICT, value);
 }
 
 function bindDropdownKeyboard(trigger, panel) {
@@ -347,8 +336,8 @@ function initDropdowns() {
                     state.sortKey = key;
                     state.sortAsc = true;
                     state.lastCheckedIndex = -1;
-                    try { localStorage.setItem(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc })); } catch (_) {}
-                    renderTable();
+                    lsSet(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc }));
+                    _renderView();
                 }
             }
             closeAllDropdowns();
@@ -362,8 +351,10 @@ function initDropdowns() {
             ev.stopPropagation();
             state.sortAsc = !state.sortAsc;
             state.lastCheckedIndex = -1;
-            try { localStorage.setItem(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc })); } catch (_) {}
-            renderTable();
+            lsSet(STORAGE_SORT, JSON.stringify({ key: state.sortKey, asc: state.sortAsc }));
+            _renderView();
         });
     }
 }
+
+_closeAllDropdowns = closeAllDropdowns;

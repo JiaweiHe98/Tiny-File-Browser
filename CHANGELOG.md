@@ -5,6 +5,30 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.3] - 2026-12-27
+
+### Changed / Refactored
+- **Backend flat modularization (`src/tfb/http_*.py`):**
+  - Split `src/tfb/http_handler.py` into 6 flat sibling modules matching `scripts/build.py`'s single-file namespace (`http_base.py`, `http_api_read.py`, `http_api_write.py`, `http_transfer.py`, `http_upload.py`, and `http_handler.py`), expanding `MODULE_ORDER` to `16` bundled modules (`19` total `.py` files under `src/tfb/`).
+  - Retained `FileBrowserHandler`, `_route_get`, and `_route_post` directly inside `src/tfb/http_handler.py` to preserve `EndpointSecurityMatrixTests` AST verification, and kept all `/_tfb/*` behavior and security guard ordering identical (including the read-only-safe `POST /_tfb/api/archive` exception at `src/tfb/http_handler.py:161-166`).
+- **Shared static asset manifest (`src/tfb/static/manifest.json`):**
+  - Added canonical `schema_version: 1` `manifest.json` declaring exact ordered `css` and `js` arrays shared identically by `src/tfb/assets.py` (dev mode cache invalidation) and `scripts/build.py` (mandatory post-Phase 3b, with sorted-glob fallback removed).
+- **Frontend CSS & JS modularization (zero cross-file forward references):**
+  - Split `3` CSS files into `9` semantic stylesheets (`css/tokens-base.css`, `css/layout-header.css`, `css/view-table.css`, `css/view-card.css`, `css/dnd-marquee-dock.css`, `css/modals-base.css`, `css/preview-image-exif.css`, `css/preview-hex.css`, `css/diff-modal.css`) preserving exact selector cascade order, Light/Dark parity, `360px` mobile zero horizontal overflow, and `prefers-reduced-motion: reduce`.
+  - Split `9` JS files into `20` topologically ordered semantic IIFE modules (`js/core.js` through `js/events-boot.js`), eliminating all `18` cross-file JS forward references (`0` remaining) using minifiable IIFE-local late-bound callback slots in `js/core.js` and deduplicating `localStorage` access (`lsGet`/`lsSet`).
+- **Zero user-facing behavior changes & zero budget waivers:** All runtime code remains 100% Python standard library with zero external CDN or outbound calls. Rebuilt `file_browser.py` (`259,335 B` / `253.3 KiB` disk, `5,693 lines`, `96,035 B` / `93.8 KiB` `gzip -9` wire; cold shell `52,992 B` / `51.8 KiB` gzipped; plain shell `207,658 B` / `202.8 KiB`) stays strictly below every untouched ceiling in `docs/architecture/budgets.json` (wire `-37 B` and cold shell `-26 B` vs. `v2.2.2`).
+
+### Governance & Guardrails
+- **Phase 1 & Phase 3b isolated Governance commits:**
+  - Updated `scripts/build.py` (`MODULE_ORDER`, mandatory `manifest.json` loader), `scripts/check_guardrails.py` (manifest schema/orphan coverage and unconditional zero cross-file JS forward-reference check), and `scripts/check_test_integrity.py` (`manifest.json` classified under `is_runtime_source_path()`, single `E2EBaseCase` skip/listener guard, relocated 5 console-error baseline IDs).
+  - Registered Human-approved `WAIVER-v2.2.3-01` (`test-rename`) in `docs/waivers.json` covering the Playwright E2E suite split.
+  - Updated all scoped `<dir>/AGENTS.md` catalogs (keeping `src/tfb/static/AGENTS.md` at `3,669 B <= 6,000 B` and `tests/AGENTS.md` at `5,057 B <= 6,000 B`).
+
+### Tests & Documentation
+- **Independent Test PR #14 (`test -> dev`, Plan A decoupling):** Decoupled 3 hardcoded legacy static asset paths in `tests/` to read dynamically from `src/tfb/static/manifest.json` and added manifest parity, validation, guardrail, and flat mixin tests.
+- **Independent Test PR #15 (`test -> dev`, E2E modularization):** Split `tests/test_e2e_browser.py` into `tests/e2e_harness.py` (`E2EBaseCase` holding the single Playwright skip decorator) plus 4 domain-focused suites (`test_e2e_core_layout.py`, `test_e2e_crud_upload.py`, `test_e2e_views_dnd.py`, `test_e2e_preview_diff.py`), added Phase 3b guardrail self-tests, and verified LIFO temp-dir teardown (`118` tests, `24` E2E, `25` framework self-tests, `0 skipped`).
+- **Release sync:** Synchronized `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` docstring, rebuilt `file_browser.py`, regenerated and visually inspected all 4 `1280×800` screenshots in `docs/screenshots/`, and updated `README.md`, `docs/README.md`, `docs/design.md`, `docs/architecture/*.md`, and `docs/upgrade-v2.2.3.md`.
+
 ## [2.2.2] - 2026-12-27
 
 ### Added
