@@ -350,3 +350,227 @@ class WsWatchAndExifReadOnlyTokenTests(ServerCase):
         self.assertEqual(ev["action"], "external")
         self.assertEqual(ev["path"], "/")
 
+
+class EndpointSecurityMatrixTests(unittest.TestCase):
+    """Canonical /_tfb/* Endpoint Security Matrix covering auth, CSRF, read-only, and confinement."""
+
+    def _start_matrix_server(self, root: Path, *, token: str | None = None, read_only: bool = False) -> tuple[str, int]:
+        cfg = BUNDLE.ServerConfig(
+            root=root,
+            bind="127.0.0.1",
+            port=0,
+            read_only=read_only,
+            token=token,
+            follow_symlinks=False,
+            ws_ping_interval=0.0,
+        )
+        srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+        host, port = srv.server_address[:2]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+
+        def _stop() -> None:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+        self.addCleanup(_stop)
+        return host, port
+
+    def _req(
+        self,
+        host: str,
+        port: int,
+        method: str,
+        path: str,
+        body: bytes | str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        import http.client
+
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, data
+        finally:
+            conn.close()
+
+    def test_canonical_internal_endpoint_security_matrix(self) -> None:
+        import ast
+        import re
+
+        # 1. Verify route completeness directly against src/tfb/http_handler.py
+        handler_src = (REPO_ROOT / "src" / "tfb" / "http_handler.py").read_text(encoding="utf-8")
+        tree = ast.parse(handler_src)
+        discovered_get: set[str] = set()
+        discovered_post: set[str] = set()
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef) or cls.name != "FileBrowserHandler":
+                continue
+            for fn in cls.body:
+                if not isinstance(fn, ast.FunctionDef) or fn.name not in ("_route_get", "_route_post"):
+                    continue
+                seg = ast.get_source_segment(handler_src, fn) or ""
+                for match in re.findall(r'\{INTERNAL_PREFIX\}/([a-z]+(?:/[a-z]+)?)(?=")', seg):
+                    if fn.name == "_route_get":
+                        discovered_get.add(match)
+                    else:
+                        discovered_post.add(match)
+
+        get_matrix = {
+            "ws": "/_tfb/ws",
+            "api/info": "/_tfb/api/info",
+            "api/list": "/_tfb/api/list?path=/",
+            "api/search": "/_tfb/api/search?path=/&q=hello",
+            "api/checksum": "/_tfb/api/checksum?path=/hello.txt",
+            "api/text": "/_tfb/api/text?path=/hello.txt",
+            "api/exif": "/_tfb/api/exif?path=/tiny.gif",
+            "api/thumb": "/_tfb/api/thumb?path=/tiny.gif",
+            "api/diff": "/_tfb/api/diff?a=/hello.txt&b=/other.txt",
+            "download": "/_tfb/download/hello.txt",
+            "raw": "/_tfb/raw/hello.txt",
+            "archive": "/_tfb/archive/hello.txt?format=zip",
+        }
+        post_matrix: dict[str, tuple[str, bytes | str, dict[str, str]]] = {
+            "api/archive": ("/_tfb/api/archive", json.dumps({"paths": ["/hello.txt"]}), {"Content-Type": "application/json"}),
+            "api/upload": ("/_tfb/api/upload?path=/&conflict=rename", b"uploaded", {"X-TFB-Filename": "up.txt"}),
+            "api/mkdir": ("/_tfb/api/mkdir", json.dumps({"path": "/", "name": "newdir"}), {"Content-Type": "application/json"}),
+            "api/rename": ("/_tfb/api/rename", json.dumps({"path": "/hello.txt", "new_name": "renamed.txt"}), {"Content-Type": "application/json"}),
+            "api/move": ("/_tfb/api/move", json.dumps({"sources": ["/hello.txt"], "destination": "/sub"}), {"Content-Type": "application/json"}),
+            "api/copy": ("/_tfb/api/copy", json.dumps({"sources": ["/hello.txt"], "destination": "/sub"}), {"Content-Type": "application/json"}),
+            "api/delete": ("/_tfb/api/delete", json.dumps({"paths": ["/hello.txt"]}), {"Content-Type": "application/json"}),
+            "api/save": ("/_tfb/api/save", json.dumps({"path": "/hello.txt", "content": "updated"}), {"Content-Type": "application/json"}),
+        }
+        self.assertEqual(discovered_get, set(get_matrix.keys()), f"GET route drift: {discovered_get ^ set(get_matrix)}")
+        self.assertEqual(discovered_post, set(post_matrix.keys()), f"POST route drift: {discovered_post ^ set(post_matrix)}")
+
+        tok = "matrix-secret-99"
+        auth_hdr = {"Authorization": f"Bearer {tok}"}
+        wrong_auth_hdr = {"Authorization": "Bearer wrong-token"}
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out_tmp:
+            root = Path(tmp).resolve()
+            outside = Path(out_tmp).resolve()
+            outside_file = outside / "outside_file.txt"
+            outside_file.write_text("top-secret", encoding="utf-8")
+
+            (root / "hello.txt").write_text("hello world\n", encoding="utf-8")
+            (root / "other.txt").write_text("other world\n", encoding="utf-8")
+            (root / "tiny.gif").write_bytes(b"GIF89a\x02\x00\x02\x00" + b"\x00" * 8)
+            (root / "sub").mkdir()
+            (root / "escape_file").symlink_to(outside_file)
+            (root / "escape_dir").symlink_to(outside)
+
+            # 2 & 3. Auth (all 20 routes) and CSRF (all 8 POST routes incl. archive) on read-only + token server
+            host, port = self._start_matrix_server(root, token=tok, read_only=True)
+            same_origin_hdr = {
+                **auth_hdr,
+                "Origin": f"http://{host}:{port}",
+                "Sec-Fetch-Site": "same-origin",
+            }
+
+            for name, url in get_matrix.items():
+                st_no, _, _ = self._req(host, port, "GET", url)
+                self.assertEqual(st_no, 401, f"GET {name} without token must be 401")
+                st_bad, _, _ = self._req(host, port, "GET", url, headers=wrong_auth_hdr)
+                self.assertEqual(st_bad, 401, f"GET {name} with wrong token must be 401")
+
+            for name, (url, body, base_hdrs) in post_matrix.items():
+                st_no, _, _ = self._req(host, port, "POST", url, body=body, headers=base_hdrs)
+                self.assertEqual(st_no, 401, f"POST {name} without token must be 401")
+                st_bad, _, _ = self._req(host, port, "POST", url, body=body, headers={**base_hdrs, **wrong_auth_hdr})
+                self.assertEqual(st_bad, 401, f"POST {name} with wrong token must be 401")
+                st_orig, _, _ = self._req(
+                    host,
+                    port,
+                    "POST",
+                    url,
+                    body=body,
+                    headers={**base_hdrs, **auth_hdr, "Origin": "http://evil.attacker.example"},
+                )
+                self.assertEqual(st_orig, 403, f"POST {name} cross-origin must be 403")
+                st_sfs, _, _ = self._req(
+                    host,
+                    port,
+                    "POST",
+                    url,
+                    body=body,
+                    headers={**base_hdrs, **auth_hdr, "Sec-Fetch-Site": "cross-site"},
+                )
+                self.assertEqual(st_sfs, 403, f"POST {name} cross-site Sec-Fetch-Site must be 403")
+
+            # 4. Read-only enforcement: 7 mutating POST routes return 403; POST /_tfb/api/archive returns 200
+            for name, (url, body, base_hdrs) in post_matrix.items():
+                st_ro, _, data_ro = self._req(host, port, "POST", url, body=body, headers={**base_hdrs, **same_origin_hdr})
+                if name == "api/archive":
+                    self.assertEqual(st_ro, 200, "POST /_tfb/api/archive must remain read-only safe")
+                    self.assertTrue(data_ro.startswith(b"PK\x03\x04"), "POST /_tfb/api/archive must stream ZIP bytes")
+                else:
+                    self.assertEqual(st_ro, 403, f"POST {name} must return 403 in --read-only mode")
+                    payload_ro = json.loads(data_ro.decode("utf-8"))
+                    self.assertIn("read-only", str(payload_ro.get("error", "")))
+
+            # Authorized read GET routes succeed in --read-only mode
+            for name, url in get_matrix.items():
+                if name == "ws":
+                    continue
+                st_ok, _, _ = self._req(host, port, "GET", url, headers=auth_hdr)
+                self.assertIn(st_ok, (200, 204), f"authorized GET {name} failed with {st_ok}")
+
+            # 5. Two-tier path confinement on writable authenticated server
+            whost, wport = self._start_matrix_server(root, token=tok, read_only=False)
+            w_same = {
+                **auth_hdr,
+                "Origin": f"http://{whost}:{wport}",
+                "Sec-Fetch-Site": "same-origin",
+            }
+            confined_gets = [
+                "/_tfb/api/list?path=/escape_dir",
+                "/_tfb/api/search?path=/escape_dir&q=secret",
+                "/_tfb/api/checksum?path=/escape_file",
+                "/_tfb/api/text?path=/escape_file",
+                "/_tfb/api/exif?path=/escape_file",
+                "/_tfb/api/thumb?path=/escape_file",
+                "/_tfb/api/diff?a=/escape_file&b=/hello.txt",
+                "/_tfb/api/diff?a=/hello.txt&b=/escape_file",
+                "/_tfb/download/escape_file",
+                "/_tfb/raw/escape_file",
+                "/_tfb/archive/escape_file?format=zip",
+            ]
+            for url in confined_gets:
+                st_esc, _, _ = self._req(whost, wport, "GET", url, headers=auth_hdr)
+                self.assertEqual(st_esc, 403, f"confined GET {url} must return 403")
+
+            confined_posts = [
+                ("/_tfb/api/archive", json.dumps({"paths": ["/escape_file"]}), {"Content-Type": "application/json"}),
+                ("/_tfb/api/upload?path=/escape_dir&conflict=rename", b"evil", {"X-TFB-Filename": "evil.txt"}),
+                ("/_tfb/api/mkdir", json.dumps({"path": "/escape_dir", "name": "evil"}), {"Content-Type": "application/json"}),
+                ("/_tfb/api/save", json.dumps({"path": "/escape_file", "content": "hacked"}), {"Content-Type": "application/json"}),
+                ("/_tfb/api/move", json.dumps({"sources": ["/hello.txt"], "destination": "/escape_dir"}), {"Content-Type": "application/json"}),
+                ("/_tfb/api/copy", json.dumps({"sources": ["/hello.txt"], "destination": "/escape_dir"}), {"Content-Type": "application/json"}),
+                ("/_tfb/api/rename", json.dumps({"path": "/escape_dir/outside_file.txt", "new_name": "pwn.txt"}), {"Content-Type": "application/json"}),
+                ("/_tfb/api/delete", json.dumps({"paths": ["/escape_dir/outside_file.txt"]}), {"Content-Type": "application/json"}),
+            ]
+            for url, body, base_hdrs in confined_posts:
+                st_esc, _, _ = self._req(whost, wport, "POST", url, body=body, headers={**base_hdrs, **w_same})
+                self.assertEqual(st_esc, 403, f"confined POST {url} must return 403")
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "top-secret")
+
+            # Entry-path delete removes symlink itself without touching outside target
+            st_del, _, _ = self._req(
+                whost,
+                wport,
+                "POST",
+                "/_tfb/api/delete",
+                body=json.dumps({"paths": ["/escape_file"]}),
+                headers={"Content-Type": "application/json", **w_same},
+            )
+            self.assertEqual(st_del, 200)
+            self.assertFalse((root / "escape_file").is_symlink())
+            self.assertTrue(outside_file.is_file())
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "top-secret")

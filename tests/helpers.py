@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -16,7 +17,7 @@ import threading
 import unittest
 
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(os.environ.get("TFB_REPO_ROOT") or Path(__file__).resolve().parent.parent).resolve()
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
