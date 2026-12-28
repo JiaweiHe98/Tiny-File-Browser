@@ -241,16 +241,21 @@ class _HttpTransferMixin:
             mime = "application/gzip" if compress else "application/x-tar"
 
         self._begin_transfer()
+        transfer_active = True
         try:
             try:
                 items = preflight_archive_items(self.root, targets, follow_symlinks=self.cfg.follow_symlinks)
             except FileNotFoundError as exc:
+                self._end_transfer()
+                transfer_active = False
                 if json_errors:
                     self.send_json({"ok": False, "error": str(exc) or "file not found"}, HTTPStatus.NOT_FOUND, head_only=head_only)
                 else:
                     self.send_error_page(HTTPStatus.NOT_FOUND, "Not found", str(exc) or "That file or folder does not exist.", head_only=head_only)
                 return
             except OSError as exc:
+                self._end_transfer()
+                transfer_active = False
                 if json_errors:
                     self.send_json({"ok": False, "error": str(exc) or "cannot read archive source"}, HTTPStatus.FORBIDDEN, head_only=head_only)
                 else:
@@ -263,6 +268,9 @@ class _HttpTransferMixin:
             )
             ascii_fallback = ascii_raw.strip(" ._") or "archive"
             filename_encoded = quote(f"{base_name}{ext}")
+            if head_only:
+                self._end_transfer()
+                transfer_active = False
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime)
             self.send_header("Transfer-Encoding", "chunked")
@@ -299,4 +307,5 @@ class _HttpTransferMixin:
             except (BrokenPipeError, ConnectionResetError, OSError):
                 self.close_connection = True
         finally:
-            self._end_transfer()
+            if transfer_active:
+                self._end_transfer()

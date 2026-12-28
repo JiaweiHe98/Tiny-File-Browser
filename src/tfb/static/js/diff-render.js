@@ -31,6 +31,9 @@ function _getPatchUiBlockReason(data) {
     if (!data || data.mode !== "text") return "Patch export is only available for text comparisons";
     if (diffState.loading) return "Diff is still loading";
     if (diffState.stale) return "Files changed on disk \u2014 reload diff before exporting patch";
+    if (data.patch_exportable === false) {
+        return data.patch_block_reason || "Patch export disabled for this comparison";
+    }
     if (data.truncated || data.tail) return "Patch export disabled for truncated/windowed comparisons";
     if (data.lossy_decode) return "Patch export disabled for invalid UTF-8 (lossy) files";
     if (data.bom_differs) return "Patch export disabled when BOM differs";
@@ -127,10 +130,12 @@ function _renderDiffSummaryBar(data) {
             _appendDiffPill(el.diffSummaryBar, "\u2713 Identical");
         } else if (data.identical === null) {
             _appendDiffPill(el.diffSummaryBar, "Full equality unknown (>100 MB)", "warn");
-        } else if (data.text_identical && data.ignore_ws) {
+        } else if (data.verdict === "equivalent_ignore_ws") {
             _appendDiffPill(el.diffSummaryBar, "Equivalent (whitespace ignored)", "warn");
-        } else if (data.text_identical) {
+        } else if (data.verdict === "text_identical") {
             _appendDiffPill(el.diffSummaryBar, "Text identical (bytes differ)", "warn");
+        } else if (data.truncated && stats.changed_hunks === 0) {
+            _appendDiffPill(el.diffSummaryBar, "Window matches (files differ)", "warn");
         } else {
             _appendDiffPill(
                 el.diffSummaryBar,
@@ -435,8 +440,8 @@ function _renderTextDiff(data) {
         let emptyMsg = "No text differences found in the compared window.";
         if (data.identical === true) emptyMsg = "Files are identical.";
         else if (data.identical === null) emptyMsg = "No line differences in the compared window (full file equality unknown).";
-        else if (data.text_identical && data.ignore_ws) emptyMsg = "No differences when ignoring whitespace (bytes differ).";
-        else if (data.text_identical) emptyMsg = "Text lines match, but file bytes differ (see badges above).";
+        else if (data.verdict === "equivalent_ignore_ws") emptyMsg = "No differences when ignoring whitespace (bytes differ).";
+        else if (data.verdict === "text_identical") emptyMsg = "Text lines match, but file bytes differ (see badges above).";
         el.diffBody.append(mkEl("div", "card-empty", emptyMsg));
         diffState.tableEl = diffState.tbodyEl = diffState.loadMoreEl = null;
         if (el.diffMinimap) el.diffMinimap.hidden = true;
@@ -613,30 +618,30 @@ function _renderNonTextDiff(data) {
 
 function _buildUnifiedPatch(data) {
     const fmtHdr = (prefix, p) => prefix + p + (/\s/.test(p) ? "\t" : "");
-    const eol = (data.a.eol === "CRLF" && data.b.eol === "CRLF") ? "\r\n" : "\n";
+    const eolA = data.a.eol === "CRLF" ? "\r\n" : "\n";
+    const eolB = data.b.eol === "CRLF" ? "\r\n" : "\n";
     const totalA = Number(data.a.lines || 0);
     const totalB = Number(data.b.lines || 0);
     const aTrailing = Boolean(data.a.trailing_nl);
     const bTrailing = Boolean(data.b.trailing_nl);
-    const hunks = (data.hunks && data.hunks.length)
-        ? data.hunks
-        : (data.trailing_nl_hunk ? [data.trailing_nl_hunk] : []);
-    const lines = [
-        fmtHdr("--- a", data.a.path),
-        fmtHdr("+++ b", data.b.path),
+    const hunks = (data.hunks || []).slice();
+    if (data.trailing_nl_hunk) hunks.push(data.trailing_nl_hunk);
+    const out = [
+        fmtHdr("--- a", data.a.path) + "\n",
+        fmtHdr("+++ b", data.b.path) + "\n",
     ];
     for (const h of hunks) {
-        lines.push(h.header);
+        out.push(h.header + "\n");
         let delRows = [];
         let insRows = [];
         const flush = () => {
             for (const d of delRows) {
-                lines.push("-" + d.text);
-                if (d.ln === totalA && !aTrailing) lines.push("\\ No newline at end of file");
+                const noNl = d.ln === totalA && !aTrailing;
+                out.push("-" + d.text + (noNl ? "\n\\ No newline at end of file\n" : eolA));
             }
             for (const i of insRows) {
-                lines.push("+" + i.text);
-                if (i.ln === totalB && !bTrailing) lines.push("\\ No newline at end of file");
+                const noNl = i.ln === totalB && !bTrailing;
+                out.push("+" + i.text + (noNl ? "\n\\ No newline at end of file\n" : eolB));
             }
             delRows = [];
             insRows = [];
@@ -650,8 +655,7 @@ function _buildUnifiedPatch(data) {
                     insRows.push({ ln: r.ln_b, text: r.text_b });
                 } else {
                     flush();
-                    lines.push(" " + r.text_a);
-                    if (aNoNl && bNoNl) lines.push("\\ No newline at end of file");
+                    out.push(" " + r.text_a + (aNoNl && bNoNl ? "\n\\ No newline at end of file\n" : eolA));
                 }
             } else if (r.type === "del") {
                 delRows.push({ ln: r.ln_a, text: r.text_a });
@@ -664,6 +668,6 @@ function _buildUnifiedPatch(data) {
         }
         flush();
     }
-    return lines.join(eol) + eol;
+    return out.join("");
 }
 
