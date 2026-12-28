@@ -908,3 +908,132 @@ class E2EViewsDndTests(E2EBaseCase):
         self._wait_ready(touch)
         touch.locator('.name-link:has-text("readme.txt")').tap()
         touch.wait_for_selector("#preview-dialog[open]")
+
+    def test_v224_wave2_e2e_bulk_zip_cancel_detached_click_and_readonly(self) -> None:
+        root = self._make_temp_dir()
+        (root / "z1.bin").write_bytes(b"A" * 4096)
+        (root / "z2.bin").write_bytes(b"B" * 4096)
+        srv = self._start_bundle_server(root)
+
+        # 1. Desktop (1280x800, Light): Cancel ZIP via AbortController, normal ZIP download, detached click guard
+        page = self._open_page(viewport=(1280, 800))
+        page.add_init_script(
+            """(() => {
+                const origFetch = window.fetch.bind(window);
+                window.__holdArchive = false;
+                window.fetch = (input, init) => {
+                    const url = typeof input === "string" ? input : (input && input.url) || "";
+                    if (window.__holdArchive && url.includes("/_tfb/api/archive")) {
+                        return new Promise((_resolve, reject) => {
+                            const sig = init && init.signal;
+                            if (sig && sig.aborted) {
+                                reject(new DOMException("Aborted", "AbortError"));
+                                return;
+                            }
+                            if (sig) {
+                                sig.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+                            }
+                        });
+                    }
+                    return origFetch(input, init);
+                };
+            })();"""
+        )
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.locator('input[aria-label="Select z1.bin"]').click()
+        page.locator('input[aria-label="Select z2.bin"]').click()
+        page.evaluate("() => { window.__holdArchive = true; }")
+        page.click("#bulk-zip-btn")
+        page.wait_for_function("() => document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+        page.wait_for_selector("#toast-container .toast:has-text('Preparing ZIP archive (click button to cancel)...')")
+        page.click("#bulk-zip-btn")
+        page.wait_for_selector("#toast-container .toast:has-text('ZIP download canceled')")
+        page.wait_for_function("() => !document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+        self.assertIn("ZIP", page.locator("#bulk-zip-btn").text_content() or "")
+
+        # Normal multi-select ZIP download completes and restores #bulk-zip-btn
+        page.evaluate("() => { window.__holdArchive = false; }")
+        with page.expect_download() as dl_info:
+            page.click("#bulk-zip-btn")
+        self.assertTrue(dl_info.value.suggested_filename.endswith(".zip"))
+        page.wait_for_function("() => !document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+
+        # Detached click target guard (events-boot.js): removing clicked node before document bubble keeps selection
+        page.evaluate(
+            """() => {
+                const btn = document.createElement("div");
+                btn.id = "temp-detach";
+                btn.textContent = "detach";
+                btn.style.cssText = "position:fixed;left:4px;bottom:4px;width:40px;height:20px;z-index:9999;";
+                btn.addEventListener("click", () => btn.remove());
+                document.body.appendChild(btn);
+            }"""
+        )
+        page.click("#temp-detach")
+        self.assertTrue(page.locator("#bulk-bar").is_visible())
+        self.assertIn("2 selected", page.locator("#bulk-summary").text_content() or "")
+
+        # 2. Mobile (360x640, Dark, reduced_motion="reduce"): cancel ZIP + zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.add_init_script(
+            """(() => {
+                const origFetch = window.fetch.bind(window);
+                window.__holdArchive = true;
+                window.fetch = (input, init) => {
+                    const url = typeof input === "string" ? input : (input && input.url) || "";
+                    if (window.__holdArchive && url.includes("/_tfb/api/archive")) {
+                        return new Promise((_resolve, reject) => {
+                            const sig = init && init.signal;
+                            if (sig) sig.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+                        });
+                    }
+                    return origFetch(input, init);
+                };
+            })();"""
+        )
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('input[aria-label="Select z1.bin"]').click()
+        mob.locator('input[aria-label="Select z2.bin"]').click()
+        mob.click("#bulk-zip-btn")
+        mob.wait_for_function("() => document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click("#bulk-zip-btn")
+        mob.wait_for_selector("#toast-container .toast:has-text('ZIP download canceled')")
+        mob.wait_for_function("() => !document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+
+        # 3. Read-only mode (1280x800, Dark): bulk ZIP cancel & normal download both work cleanly
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        ro_page.add_init_script(
+            """(() => {
+                const origFetch = window.fetch.bind(window);
+                window.__holdArchive = true;
+                window.fetch = (input, init) => {
+                    const url = typeof input === "string" ? input : (input && input.url) || "";
+                    if (window.__holdArchive && url.includes("/_tfb/api/archive")) {
+                        return new Promise((_resolve, reject) => {
+                            const sig = init && init.signal;
+                            if (sig) sig.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+                        });
+                    }
+                    return origFetch(input, init);
+                };
+            })();"""
+        )
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('input[aria-label="Select z1.bin"]').click()
+        ro_page.locator('input[aria-label="Select z2.bin"]').click()
+        ro_page.click("#bulk-zip-btn")
+        ro_page.wait_for_function("() => document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+        ro_page.click("#bulk-zip-btn")
+        ro_page.wait_for_selector("#toast-container .toast:has-text('ZIP download canceled')")
+        ro_page.evaluate("() => { window.__holdArchive = false; }")
+        with ro_page.expect_download() as ro_dl:
+            ro_page.click("#bulk-zip-btn")
+        self.assertTrue(ro_dl.value.suggested_filename.endswith(".zip"))
+        ro_page.wait_for_function("() => !document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+

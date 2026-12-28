@@ -394,6 +394,84 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in r.iterdir()), ["a.txt", "dst"])
                 self.assertEqual(list((r / "dst").iterdir()), [])
 
+    def test_v224_wave2_dev_vs_bundle_parity(self) -> None:
+        import http.client
+        from tfb import archive as tfb_archive
+        from tfb import config as tfb_config
+        from tfb import fs as tfb_fs
+        from tfb import http_handler as tfb_http_handler
+        from tfb import http_upload as tfb_http_upload
+        from tfb import server as tfb_server
+
+        for mod, name in (
+            (tfb_fs, "CrossDevicePartialMoveError"),
+            (tfb_fs, "_fs_check_batch_overlaps"),
+            (tfb_fs, "copy_tree_staged"),
+            (tfb_archive, "preflight_archive_items"),
+            (tfb_http_upload, "_HttpPathConflictError"),
+            (tfb_http_upload, "_http_ensure_upload_parent"),
+        ):
+            self.assertTrue(hasattr(mod, name), f"dev module missing {name}")
+            self.assertTrue(hasattr(BUNDLE, name), f"BUNDLE missing {name}")
+        self.assertTrue(callable(getattr(tfb_archive.ChunkedStreamWriter, "abort", None)))
+        self.assertTrue(callable(getattr(BUNDLE.ChunkedStreamWriter, "abort", None)))
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _post(host: str, port: int, path: str, body: bytes | str, headers: dict[str, str]) -> tuple[int, dict[str, object]]:
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                conn.request("POST", path, body=raw, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            root_dev = Path(d_dev).resolve()
+            root_bun = Path(d_bun).resolve()
+            for r in (root_dev, root_bun):
+                (r / "sub").mkdir()
+                (r / "sub" / "child.txt").write_text("c", encoding="utf-8")
+                (r / "blocker").write_text("b", encoding="utf-8")
+                (r / "dest").mkdir()
+                unr = r / "unreadable.txt"
+                unr.write_text("nope", encoding="utf-8")
+                os.chmod(unr, 0o000)
+                self.addCleanup(lambda p=unr: os.chmod(p, 0o644) if p.exists() else None)
+
+            dev_hp = _spawn(tfb_config, tfb_server, tfb_http_handler, root_dev)
+            bun_hp = _spawn(BUNDLE, BUNDLE, BUNDLE, root_bun)
+
+            cases: list[tuple[str, str, bytes | str, dict[str, str], int, str]] = [
+                ("copy_overlap", "/_tfb/api/copy", json.dumps({"sources": ["/sub", "/sub/child.txt"], "destination": "/dest"}), {"Content-Type": "application/json"}, 400, ""),
+                ("upload_path_conflict", "/_tfb/api/upload?path=/&conflict=rename", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "blocker/file.txt"}, 409, "path_conflict"),
+                ("archive_preflight_403", "/_tfb/api/archive", json.dumps({"paths": ["/unreadable.txt"], "format": "zip"}), {"Content-Type": "application/json"}, 403, ""),
+            ]
+            for label, path, body, hdrs, exp_status, exp_code in cases:
+                s_dev, p_dev = _post(dev_hp[0], dev_hp[1], path, body, hdrs)
+                s_bun, p_bun = _post(bun_hp[0], bun_hp[1], path, body, hdrs)
+                self.assertEqual(s_dev, exp_status, f"{label} dev: {p_dev}")
+                self.assertEqual(s_bun, exp_status, f"{label} bundle: {p_bun}")
+                self.assertEqual(p_dev.get("ok"), p_bun.get("ok"), label)
+                if exp_code:
+                    self.assertEqual(p_dev.get("code"), exp_code, label)
+                    self.assertEqual(p_bun.get("code"), exp_code, label)
+
 
 class ApiErrorAndEdgeCaseTests(ServerCase):
     def test_get_head_direct_file_empty_file_and_errors(self) -> None:
