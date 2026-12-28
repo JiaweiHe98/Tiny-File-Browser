@@ -50,6 +50,23 @@
       "rationale": "v2.2.3 leaves only 256 B of cold ShellAsset.gzip headroom (52,992 B / 53,248 B) and 2,269 B of file_browser.py gzip headroom (96,035 B / 98,304 B). Implementing the 47 data-integrity findings and 6 risk mitigations in v2.2.4 (revision tokens, mandatory preconditions, conflict recovery modal, editor session state machine, kernel no-clobber publication, staging copy/move, fail-loud streaming archives, batch item-level reporting, honest upload reconciliation, Diff/Hex accuracy) requires expanding artifact ceilings while staying zero-runtime-dependency and compact.",
       "replacement_coverage": "Enforced deterministically via scripts/build.py --check --stats, scripts/check_guardrails.py, and tests/test_frontend_build_and_http.py against the updated SSOT ceilings in docs/architecture/budgets.json (310 KiB disk / 108 KiB gzip wire / 58 KiB cold shell gzip), alongside 5-layer regression coverage for all 47 findings and 8 baseline witnesses.",
       "approved_in_pr": "Human Maintainer approval in v2.2.4 Wave 0 planning conversation"
+    },
+    {
+      "id": "WAIVER-v2.2.4-02",
+      "category": "budget-ceiling",
+      "targets": [
+        "artifacts.file_browser_disk_bytes",
+        "artifacts.file_browser_gzip_bytes",
+        "artifacts.shell_gzip_bytes"
+      ],
+      "max_values": {
+        "artifacts.file_browser_disk_bytes": 368640,
+        "artifacts.file_browser_gzip_bytes": 126976,
+        "artifacts.shell_gzip_bytes": 65536
+      },
+      "rationale": "Wave 1 (19 findings) leaves only 9.5 KiB disk / 4.7 KiB gzip wire / 3.8 KiB cold shell gzip headroom for the remaining 27 findings and 4 risk mitigations across Waves 2 and 3; raising the bounded ceilings once preserves strict automated bounds without compromising data integrity.",
+      "replacement_coverage": "Bounded deterministically via max_values in scripts/check_guardrails.py, scripts/build.py --check --stats, and tests/test_frontend_build_and_http.py against docs/architecture/budgets.json (360 KiB disk / 124 KiB gzip wire / 64 KiB cold shell gzip), paired with 5-layer regressions for all 47 findings.",
+      "approved_in_pr": "Human Maintainer approval in v2.2.4 Wave 2a planning conversation"
     }
   ]
 }
