@@ -46,6 +46,7 @@ function _bindItemInteractions(node, entry, index, visible, cb) {
     node.dataset.path = entry.path;
     if (entry.is_dir && !entry.broken && !entry.escaped) {
         node.dataset.dropDir = entry.path;
+        if (entry.dir_id) node.dataset.dropDirId = entry.dir_id;
     }
     const canDrag = !state.info.read_only && !entry.broken && !entry.escaped;
     if (canDrag) {

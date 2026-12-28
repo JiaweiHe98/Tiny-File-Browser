@@ -19,15 +19,17 @@ function setUploadCollapsed(collapsed) {
     }
 }
 
-async function createEmptyDirs(emptyDirs, targetDir, signal) {
+async function createEmptyDirs(emptyDirs, targetDir, signal, targetDirId = "") {
     if (!emptyDirs.length) return;
     const form = new FormData();
     form.append("empty_dirs", JSON.stringify(emptyDirs));
+    const reqHeaders = { "X-TFB-Action": "1", "X-TFB-Client": CLIENT_ID };
+    if (targetDirId) reqHeaders["X-TFB-Dest-Id"] = targetDirId;
     const resp = await fetch(
         "/_tfb/api/upload?path=" + encodeURIComponent(targetDir),
         {
             method: "POST",
-            headers: { "X-TFB-Action": "1", "X-TFB-Client": CLIENT_ID },
+            headers: reqHeaders,
             body: form,
             signal,
         }
@@ -43,7 +45,7 @@ async function createEmptyDirs(emptyDirs, targetDir, signal) {
 }
 
 
-async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "", enumErrors = [] } = {}) {
+async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "", enumErrors = [], targetDirId = "" } = {}) {
     if (state.info.read_only) {
         toast("Server is read-only", "error");
         return;
@@ -54,11 +56,16 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
     if (!batchFiles.length && !batchDirs.length && !batchErrors.length) return;
 
     const resolvedTarget = targetDir || state.currentPath;
+    const resolvedTargetId = targetDirId
+        || (resolvedTarget === state.currentPath
+            ? (state.currentDirId || "")
+            : ((resolveEntry(resolvedTarget) && resolveEntry(resolvedTarget).dir_id) || ""));
     const batch = {
         files: batchFiles,
         emptyDirs: batchDirs,
         enumErrors: batchErrors,
         targetDir: resolvedTarget,
+        targetDirId: resolvedTargetId,
         conflict: conflict || state.conflictPolicy || "rename",
     };
     if (resolvedTarget !== state.currentPath) {
@@ -207,13 +214,15 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 }
             };
 
+            let batchDestChanged = false;
             if (currentBatch.emptyDirs.length && !state.uploadCanceled) {
                 for (const right of dirRows) right.textContent = "Creating...";
                 try {
                     const dirRes = await createEmptyDirs(
                         currentBatch.emptyDirs,
                         currentBatch.targetDir,
-                        state.uploadAbortController ? state.uploadAbortController.signal : undefined
+                        state.uploadAbortController ? state.uploadAbortController.signal : undefined,
+                        currentBatch.targetDirId
                     );
                     if (dirRes && Array.isArray(dirRes.dir_results)) {
                         applyDirOutcomes(dirRes.dir_results, "");
@@ -234,6 +243,9 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                             right.className = "status-skip";
                         }
                     } else {
+                        if (err && err.status === 409 && err.data && err.data.code === "dest_changed") {
+                            batchDestChanged = true;
+                        }
                         const partial = err && err.data && err.data.dir_results;
                         applyDirOutcomes(partial, (err && err.message) || "Failed");
                     }
@@ -251,6 +263,15 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                     entryObj.right.textContent = "Canceled (not sent)";
                     entryObj.right.className = "status-skip";
                     completedFiles += 1;
+                    resolve();
+                    return;
+                }
+                if (batchDestChanged) {
+                    failedCount += 1;
+                    completedFiles += 1;
+                    entryObj.right.textContent = "Stopped (destination changed)";
+                    entryObj.right.className = "status-err";
+                    updateAggregate();
                     resolve();
                     return;
                 }
@@ -292,6 +313,9 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                             right.className = "status-ok";
                         }
                     } else {
+                        if (xhr.status === 409 && data && data.code === "dest_changed") {
+                            batchDestChanged = true;
+                        }
                         failedCount += 1;
                         right.textContent = data.error || ("HTTP " + xhr.status);
                         right.className = "status-err";
@@ -325,6 +349,9 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 xhr.open("POST", url);
                 xhr.setRequestHeader("Content-Type", "application/octet-stream");
                 xhr.setRequestHeader("X-TFB-Filename", encodeURIComponent(rel));
+                if (currentBatch.targetDirId) {
+                    xhr.setRequestHeader("X-TFB-Dest-Id", currentBatch.targetDirId);
+                }
                 xhr.setRequestHeader("X-TFB-Action", "1");
                 xhr.setRequestHeader("X-TFB-Client", CLIENT_ID);
                 xhr.send(file);
@@ -352,6 +379,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
 
             const curPrefix = state.currentPath === "/" ? "/" : state.currentPath + "/";
             if (
+                batchDestChanged ||
                 state.currentPath === currentBatch.targetDir ||
                 canceledTargetDirs.has(state.currentPath) ||
                 (state.recursiveSearch && currentBatch.targetDir.startsWith(curPrefix))

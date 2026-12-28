@@ -1,6 +1,6 @@
 # Tiny File Browser v2.2.5 — Cross-Storage Data Integrity, Snapshot Consistency & Reliability Upgrade Plan
 
-> **Current Step:** `Prep-B` (in progress) | **Progress:** `Prep-A ✓` · `Prep-B ▶` · `Wave 1a ○` · `Wave 1b ○` · `Wave 1c ○` · `Wave 1d ○` · `Wave 2a ○` · `Wave 2b ○` · `Wave 3a ○` · `Wave 3b ○` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
+> **Current Step:** `Wave 1a` (in progress) | **Progress:** `Prep-A ✓` · `Prep-B ✓` · `Wave 1a ▶` · `Wave 1b ○` · `Wave 1c ○` · `Wave 1d ○` · `Wave 2a ○` · `Wave 2b ○` · `Wave 3a ○` · `Wave 3b ○` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
 > **Baseline:** `v2.2.4` (`84e4a0c9b2888983733818b76e18e5ae15f9dc73`; bundled `file_browser.py` SHA-256 `41286f1c188e6d5d1324c5124179498653db9f219d6b1be9ed63c2190d63e499`; post-tag `dev` doc/governance prep `0cd0e22`, `436894b` with zero runtime delta; archived plan: [archive/upgrade-v2.2.4.md](archive/upgrade-v2.2.4.md))  
 > **Audit Sources:** [audits/audit-v2.2.4.md](audits/audit-v2.2.4.md) (`26` A/C findings: `11 P0`, `11 P1`, `4 P2`; `6` remaining risks `R1`–`R6`) · [audits/audit-v2.2.2.md](audits/audit-v2.2.2.md) (`47` historical regression controls `01`–`47`)  
 > **Target:** `v2.2.5` (Cross-Storage Data Integrity, Snapshot Consistency & Honest Refusals)  
@@ -272,7 +272,7 @@ Per [audits/audit-v2.2.4.md](audits/audit-v2.2.4.md), independent QA MUST execut
 ## 5. Release Sign-Off Acceptance Checklist
 
 - [x] **`Prep-A`:** `docs/upgrade-v2.2.4.md` archived verbatim to [archive/upgrade-v2.2.4.md](archive/upgrade-v2.2.4.md); `docs/upgrade-v2.2.5.md` published with concrete QA harnesses, 9-item risk matrix, zero CJK characters, and zero broken links; living-doc links updated.
-- [ ] **`Prep-B`:** `A17` gzip OS byte normalized in `scripts/build.py`; `WAIVER-v2.2.5-01` recorded in [waivers.json](waivers.json) and [architecture/budgets.json](architecture/budgets.json); `independent-testing` skill & templates upgraded; macOS `hdiutil` job added to `.github/workflows/ci.yml`.
+- [x] **`Prep-B`:** `A17` gzip OS byte normalized in `scripts/build.py`; `WAIVER-v2.2.5-01` recorded in [waivers.json](waivers.json) and [architecture/budgets.json](architecture/budgets.json); `independent-testing` skill & templates upgraded; macOS `hdiutil` job added to `.github/workflows/ci.yml` (`fa4cbff`; Linux CI 3/3 passed; `macos-storage` pending GitHub hosted macOS arm64 runner capacity).
 - [ ] **All 11 `P0` findings closed or safely refused:** `A02`, `A03`, `A04`, `A05`, `A06`, `A07`, `A08`, `C01`, `C02`, `C03`, `C08` verified independently across affected entry points using Section 3.3 harnesses.
 - [ ] **All 11 `P1` findings closed or explicitly bounded:** `A01`, `A09`, `A10`, `A11`, `A12`, `A14`, `A15`, `C04`, `C05`, `C06`, `C07` verified independently.
 - [ ] **All 4 `P2` findings resolved:** `A13`, `A16`, `A17`, `A18` verified with regression coverage.

@@ -54,16 +54,16 @@ class _HttpTransferMixin:
                 file_size = st.st_size
                 etag = make_etag(st, content_sha256=sha) if stable else make_etag(st, weak=True)
             else:
-                etag = make_etag(st)
+                etag = make_etag(st, weak=True)
         except OSError as exc:
             self.send_error_page(HTTPStatus.FORBIDDEN, "Cannot read file", str(exc), head_only=head_only)
             return
 
         last_modified = formatdate(st.st_mtime, usegmt=True)
         content_type = guess_mime(target)
+        strong_etag = etag.startswith('"') and etag.endswith('"')
         if_match = self.headers.get("If-Match", "").strip()
         if if_match and if_match != "*":
-            strong_etag = etag.startswith('"') and etag.endswith('"')
             matched = strong_etag and any(part.strip() == etag for part in if_match.split(","))
             if not matched:
                 file_obj.close()
@@ -76,8 +76,8 @@ class _HttpTransferMixin:
         if_range = self.headers.get("If-Range", "").strip()
         if_none_match = self.headers.get("If-None-Match", "").strip()
 
-        # Conditional GET (304) when no Range requested.
-        if not range_header and if_none_match and _etag_matches(if_none_match, etag):
+        # Conditional GET (304) when no Range requested and server ETag is strong.
+        if not range_header and if_none_match and strong_etag and _etag_matches(if_none_match, etag):
             file_obj.close()
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", etag)

@@ -161,25 +161,38 @@ async function openPreview(entry, { startInHex = false, openExif = false } = {})
     await loadTextPreview(entry, false);
 }
 
-async function loadTextPreview(entry, tail) {
+async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = {}) {
     teardownHexViewer();
     const sessionId = state.previewSessionId;
     const viewReqId = (state.previewViewReqId += 1);
-    state.previewMode = "text";
-    state.previewTail = tail;
-    state.previewEditing = false;
-    state.previewEditBaseline = "";
-    syncPreviewDirtyBadge();
+    const keepEditor = Boolean(preserveEditorOnError && state.previewEditing);
+    if (!keepEditor) {
+        state.previewMode = "text";
+        state.previewTail = tail;
+        state.previewEditing = false;
+        state.previewEditBaseline = "";
+        syncPreviewDirtyBadge();
+    } else {
+        el.previewSaveBtn.disabled = true;
+    }
     try {
         const data = await apiGet(
             "/_tfb/api/text?path=" + encodeURIComponent(entry.path) + "&tail=" + (tail ? "1" : "0")
         );
-        if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
-        if (!state.previewEntry || state.previewEntry.path !== entry.path) return;
+        if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return false;
+        if (!state.previewEntry || state.previewEntry.path !== entry.path) return false;
+        if (keepEditor) {
+            state.previewMode = "text";
+            state.previewTail = tail;
+            state.previewEditing = false;
+            state.previewEditBaseline = "";
+            el.previewSaveBtn.disabled = false;
+            syncPreviewDirtyBadge();
+        }
         if (data.binary) {
             state.previewIsBinary = true;
             renderBinarySummaryCard(entry, "Binary content detected");
-            return;
+            return true;
         }
         state.previewIsBinary = false;
         state.previewRev = data.rev || entry.rev || "";
@@ -204,11 +217,20 @@ async function loadTextPreview(entry, tail) {
         }
         _applyPreviewTextNotice(data, tail);
         renderTextPreviewContent();
+        return true;
     } catch (err) {
-        if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
+        if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return false;
+        if (keepEditor) {
+            el.previewSaveBtn.disabled = Boolean(state.previewSaveInFlight);
+            el.previewNotice.hidden = false;
+            el.previewNotice.textContent = (err.message || "Reload failed") + " \u2014 your draft is preserved. Copy your text or click Save to Save as copy / retry.";
+            toast(err.message || "Failed to reload latest version", "error");
+            return false;
+        }
         el.previewBody.innerHTML = "";
         el.previewNotice.hidden = false;
         el.previewNotice.textContent = err.message;
+        return false;
     }
 }
 
@@ -304,15 +326,20 @@ async function _saveDraftAsCopy(entry, text, eol, bom) {
     const copyName = dot > 0
         ? entry.name.slice(0, dot) + " (conflict copy)" + entry.name.slice(dot)
         : entry.name + " (conflict copy)";
-    const url = "/_tfb/api/upload?path=" + encodeURIComponent(parentDirOf(entry.path)) + "&conflict=rename";
+    const targetParent = parentDirOf(entry.path);
+    const url = "/_tfb/api/upload?path=" + encodeURIComponent(targetParent) + "&conflict=rename";
+    const reqHeaders = {
+        "Content-Type": "application/octet-stream",
+        "X-TFB-Filename": encodeURIComponent(copyName),
+        "X-TFB-Action": "1",
+        "X-TFB-Client": CLIENT_ID,
+    };
+    if (targetParent === state.currentPath && state.currentDirId) {
+        reqHeaders["X-TFB-Dest-Id"] = state.currentDirId;
+    }
     const resp = await fetch(url, {
         method: "POST",
-        headers: {
-            "Content-Type": "application/octet-stream",
-            "X-TFB-Filename": encodeURIComponent(copyName),
-            "X-TFB-Action": "1",
-            "X-TFB-Client": CLIENT_ID,
-        },
+        headers: reqHeaders,
         body: new Blob(parts, { type: "application/octet-stream" }),
     });
     const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
@@ -320,16 +347,17 @@ async function _saveDraftAsCopy(entry, text, eol, bom) {
     return (data.saved && data.saved[0]) || copyName;
 }
 
-async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } = {}) {
+async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, snapshotText = null, expectedSessionId = null } = {}) {
     const entry = state.previewEntry;
     const ta = document.getElementById("preview-editor-textarea");
     if (!entry || !ta || !state.previewEditing) return false;
+    if (expectedSessionId !== null && expectedSessionId !== state.previewSessionId) return false;
     if (state.previewTruncated) {
         toast("Cannot save a truncated preview", "error");
         return false;
     }
 
-    const submittedText = ta.value;
+    const submittedText = snapshotText !== null ? snapshotText : ta.value;
     const maxBytes = state.info.max_edit_bytes || 2097152;
     const eol = state.previewEol;
     const bom = state.previewBom;
@@ -340,9 +368,22 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } 
 
     if (state.previewSaveInFlight) {
         if (submittedText === state.previewInFlightText) {
+            state.previewQueuedSave = null;
             return state.previewInFlightPromise || false;
         }
-        state.previewQueuedSave = { exitAfterSave, breakHardLinks };
+        if (
+            state.previewQueuedSave &&
+            state.previewQueuedSave.snapshotText === submittedText &&
+            state.previewQueuedSave.breakHardLinks === Boolean(breakHardLinks)
+        ) {
+            return state.previewInFlightPromise || false;
+        }
+        state.previewQueuedSave = {
+            snapshotText: submittedText,
+            exitAfterSave: Boolean(exitAfterSave),
+            breakHardLinks: Boolean(breakHardLinks),
+            expectedSessionId: state.previewSessionId,
+        };
         return state.previewInFlightPromise || false;
     }
 
@@ -385,7 +426,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } 
             state.previewQueuedSave = null;
             el.previewSaveBtn.disabled = false;
 
-            if (queued) {
+            if (queued && queued.expectedSessionId === sessionId) {
                 return saveTextPreview(queued);
             }
             if (typedMore) {
@@ -421,14 +462,16 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } 
                     danger: true,
                 });
                 if (ok && sessionId === state.previewSessionId) {
-                    return saveTextPreview({ exitAfterSave, breakHardLinks: true });
+                    return saveTextPreview({ exitAfterSave, breakHardLinks: true, snapshotText: submittedText, expectedSessionId: sessionId });
                 }
                 return false;
             }
-            if (err && err.status === 409 && code === "conflict") {
+            if ((err && err.status === 409 && (code === "conflict" || code === "file_changed")) || (err && err.status === 404)) {
                 const choice = await openConfirmChoice({
-                    title: "File changed on disk",
-                    message: `"${entry.name}" was modified outside this editor. Your draft is preserved.`,
+                    title: err.status === 404 ? "File no longer exists on disk" : "File changed on disk",
+                    message: err.status === 404
+                        ? `"${entry.name}" was moved or deleted outside this editor. Your draft is preserved.`
+                        : `"${entry.name}" was modified outside this editor. Your draft is preserved.`,
                     confirmText: "Save as copy",
                     altText: "Reload latest",
                     cancelText: "Keep editing",
@@ -436,7 +479,9 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } 
                 if (sessionId !== state.previewSessionId) return false;
                 if (choice === "confirm") {
                     try {
-                        const savedPath = await _saveDraftAsCopy(entry, submittedText, eol, bom);
+                        const liveTa = document.getElementById("preview-editor-textarea");
+                        const draftText = liveTa ? liveTa.value : submittedText;
+                        const savedPath = await _saveDraftAsCopy(entry, draftText, eol, bom);
                         toast("Saved draft copy: " + savedPath, "ok");
                         await loadDirectory(state.currentPath, { preserveScroll: true });
                     } catch (copyErr) {
@@ -445,7 +490,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } 
                     return false;
                 }
                 if (choice === "alt") {
-                    await loadTextPreview(entry, false);
+                    await loadTextPreview(entry, false, { preserveEditorOnError: true });
                     return false;
                 }
                 return false;

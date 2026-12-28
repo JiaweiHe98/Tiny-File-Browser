@@ -460,8 +460,8 @@ def compute_file_diff(
         sha_b, st_b = _diff_stable_sha256(path_b, st_b)
         exif_a = extract_image_exif(path_a)
         exif_b = extract_image_exif(path_b)
-        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a)
-        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b)
+        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a, allow_probe=False)
+        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b, allow_probe=False)
         meta_a.update({"width": exif_a.get("width"), "height": exif_a.get("height"), "format": exif_a.get("format"), "sha256": sha_a, "rev": rev_a})
         meta_b.update({"width": exif_b.get("width"), "height": exif_b.get("height"), "format": exif_b.get("format"), "sha256": sha_b, "rev": rev_b})
         identical: bool | None = (sha_a == sha_b) if (sha_a is not None and sha_b is not None) else (False if size_a != size_b else None)
@@ -484,8 +484,8 @@ def compute_file_diff(
             sha_a, st_a = _diff_stable_sha256(path_a, st_a)
         if sha_b is None:
             sha_b, st_b = _diff_stable_sha256(path_b, st_b)
-        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a)
-        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b)
+        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a, allow_probe=False)
+        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b, allow_probe=False)
         meta_a.update({"sha256": sha_a, "rev": rev_a})
         meta_b.update({"sha256": sha_b, "rev": rev_b})
         identical_bin: bool | None = (sha_a == sha_b) if (sha_a is not None and sha_b is not None) else (False if total_a != total_b else None)
@@ -685,8 +685,8 @@ def compute_file_diff(
         exact_identical=exact_identical,
     )
 
-    rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a)
-    rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b)
+    rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a, allow_probe=False)
+    rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b, allow_probe=False)
 
     meta_a.update({
         "lines": len(lines_a),

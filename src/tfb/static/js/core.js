@@ -16,8 +16,11 @@ const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" str
 const state = {
     info: { read_only: false, hostname: "", version: "" },
     currentPath: decodePath(window.location.pathname),
+    currentDirId: "",
     parentPath: null,
+    parentDirId: "",
     breadcrumbs: [],
+    breadcrumbDirIds: {},
     entries: [],
     disk: null,
     sortKey: "name",
@@ -301,7 +304,7 @@ function openPrompt({ title, label, value = "", hint = "", confirmText = "Confir
 
         const onSubmit = (event) => {
             event.preventDefault();
-            result = readOnly ? el.promptInput.value : el.promptInput.value.trim();
+            result = el.promptInput.value;
             el.promptDialog.close();
         };
         const onCancel = (event) => {

@@ -83,8 +83,11 @@ async function recoverDeletedDirectory(missingPath, reqId = null) {
             const data = await apiGet("/_tfb/api/list?path=" + encodeURIComponent(candidate));
             if (activeReqId !== listReqId) return null;
             state.currentPath = data.path;
+            state.currentDirId = data.dir_id || "";
             state.parentPath = data.parent;
+            state.parentDirId = data.parent_dir_id || "";
             state.breadcrumbs = data.breadcrumbs || [];
+            state.breadcrumbDirIds = data.breadcrumb_dir_ids || {};
             state.entries = data.entries || [];
             state.disk = data.disk || null;
             state.searchEntries = null;
@@ -142,8 +145,11 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
             applyInfo(data.info);
         }
         state.currentPath = data.path;
+        state.currentDirId = data.dir_id || "";
         state.parentPath = data.parent;
+        state.parentDirId = data.parent_dir_id || "";
         state.breadcrumbs = data.breadcrumbs || [];
+        state.breadcrumbDirIds = data.breadcrumb_dir_ids || {};
         state.entries = data.entries || [];
         state.disk = data.disk || null;
         if (data.watch_backend) state.watchBackend = data.watch_backend;

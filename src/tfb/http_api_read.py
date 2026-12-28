@@ -21,6 +21,7 @@ from .fs import (
     is_binary_bytes,
     list_directory,
     make_content_rev,
+    make_dir_id,
     make_entry_rev,
     make_etag,
     resolve_browse_path,
@@ -65,12 +66,37 @@ class _HttpReadApiMixin:
             self.send_json({"ok": False, "error": "path is not a directory"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
             return
         try:
-            entries = list_directory(self.root, target, follow_symlinks=self.cfg.follow_symlinks)
+            entries = list_directory(
+                self.root,
+                target,
+                follow_symlinks=self.cfg.follow_symlinks,
+                allow_probe=not self.cfg.read_only,
+            )
         except OSError as exc:
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
             return
 
         parent = target.parent if target != self.root else None
+        crumbs = breadcrumbs_for(self.root, target)
+        breadcrumb_dir_ids: dict[str, str] = {}
+        for crumb in crumbs:
+            c_path = str(crumb.get("path", "/"))
+            c_fs = resolve_browse_path(self.root, c_path, follow_symlinks=self.cfg.follow_symlinks)
+            if c_fs is not None:
+                try:
+                    breadcrumb_dir_ids[c_path] = make_dir_id(c_fs)
+                except (OSError, ValueError):
+                    pass
+        try:
+            cur_dir_id = make_dir_id(target)
+        except (OSError, ValueError):
+            cur_dir_id = ""
+        parent_dir_id: str | None = None
+        if parent is not None:
+            try:
+                parent_dir_id = make_dir_id(parent)
+            except (OSError, ValueError):
+                parent_dir_id = None
         disk = disk_usage_info(self.root)
         watcher = getattr(self.server, "fs_watcher", None)
         watch_backend = watcher.backend if watcher is not None else "none"
@@ -79,9 +105,12 @@ class _HttpReadApiMixin:
             "ok": True,
             "path": display_path_for(self.root, target),
             "href": web_path_for(self.root, target),
+            "dir_id": cur_dir_id,
             "parent": display_path_for(self.root, parent) if parent is not None else None,
             "parent_href": web_path_for(self.root, parent) if parent is not None else None,
-            "breadcrumbs": breadcrumbs_for(self.root, target),
+            "parent_dir_id": parent_dir_id,
+            "breadcrumbs": crumbs,
+            "breadcrumb_dir_ids": breadcrumb_dir_ids,
             "entries": entries,
             "disk": disk,
             "watch_backend": watch_backend,
@@ -111,6 +140,7 @@ class _HttpReadApiMixin:
             needle,
             follow_symlinks=self.cfg.follow_symlinks,
             include_hidden=include_hidden,
+            allow_probe=not self.cfg.read_only,
         )
         self.send_json(
             {
@@ -324,8 +354,13 @@ class _HttpReadApiMixin:
         editable = False
         can_load_full_edit = False
         edit_blocked_reason: str | None = None
-        rev = make_entry_rev(leaf_entry, leaf_lstat) if (leaf_entry is not None and leaf_lstat is not None) else make_entry_rev(target, st)
-        etag = make_etag(st)
+        allow_probe = not self.cfg.read_only
+        rev = (
+            make_entry_rev(leaf_entry, leaf_lstat, allow_probe=allow_probe)
+            if (leaf_entry is not None and leaf_lstat is not None)
+            else make_entry_rev(target, st, allow_probe=allow_probe)
+        )
+        etag = make_etag(st, weak=True)
         hard_link_count: int | None = None if is_leaf_symlink else st.st_nlink
 
         if is_binary:
@@ -342,8 +377,7 @@ class _HttpReadApiMixin:
             info = inspect_text_bytes(raw)
             sha = hashlib.sha256(raw).hexdigest()
             if not is_leaf_symlink:
-                rev = make_content_rev(st, sha)
-                etag = make_etag(st, content_sha256=sha) if total_size <= _FS_ETAG_HASH_MAX_BYTES else make_etag(st)
+                etag = make_etag(st, content_sha256=sha) if total_size <= _FS_ETAG_HASH_MAX_BYTES else make_etag(st, weak=True)
             if info["raw_binary"]:
                 is_binary = True
                 content = ""
@@ -366,6 +400,7 @@ class _HttpReadApiMixin:
                     edit_blocked_reason = "mixed_eol"
                 else:
                     editable = True
+                    rev = make_content_rev(st, sha)
         else:
             content = raw.decode("utf-8", errors="replace")
             if self.cfg.read_only:

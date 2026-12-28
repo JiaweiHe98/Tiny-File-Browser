@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from http import HTTPStatus
 import os
@@ -11,15 +12,21 @@ import stat as _stat
 import unicodedata
 
 from .fs import (
+    _FS_ETAG_HASH_MAX_BYTES,
     CrossDevicePartialMoveError,
     _fs_check_batch_overlaps,
+    _fs_is_coarse_timestamp_dev,
+    advisory_lock_fd,
     compute_open_file_sha256,
     copy_tree_staged,
     display_path_for,
     entry_kind_from_mode,
     fsync_file_and_parent,
     get_dir_lock,
+    inspect_text_bytes,
+    make_coarse_entry_rev,
     make_content_rev,
+    make_dir_id,
     make_entry_rev,
     make_etag,
     make_staging_path,
@@ -46,6 +53,133 @@ def _http_extract_expected_spec(expected_map: object, key: str) -> tuple[str, st
     if isinstance(item, str):
         return "", item.strip()
     return "", ""
+
+
+def _http_is_quoted_etag(token: str) -> bool:
+    """Return True if token looks like a strong or weak HTTP ETag rather than a TFB revision."""
+    t = token.strip()
+    if len(t) >= 2 and t.startswith('"') and t.endswith('"'):
+        return True
+    if len(t) >= 4 and (t.startswith('W/"') or t.startswith('w/"')) and t.endswith('"'):
+        return True
+    return False
+
+
+def _http_stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _http_dest_matches_id(root: Path, dest_raw: str, follow_symlinks: bool, pinned_dest_id: str) -> bool:
+    dest_now = resolve_browse_path(root, dest_raw, follow_symlinks=follow_symlinks, encoded=False)
+    if dest_now is None or not dest_now.is_dir():
+        return False
+    try:
+        return make_dir_id(dest_now) == pinned_dest_id
+    except (OSError, ValueError):
+        return False
+
+
+def _http_verify_entry_precondition(
+    entry: Path,
+    cur_lstat: os.stat_result,
+    exp_kind: str,
+    exp_rev: str,
+    chunk_size: int,
+) -> tuple[str, str, str, str] | None:
+    """Verify (exp_kind, exp_rev) against cur_lstat and content on coarse-timestamp volumes.
+
+    Returns None when valid, or (code, message, current_kind, current_rev) on conflict/refusal.
+    """
+    cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
+    if exp_rev and _http_is_quoted_etag(exp_rev):
+        return (
+            "etag_not_revision",
+            "download ETag cannot be used as a write revision token; supply a TFB revision token",
+            cur_kind,
+            make_entry_rev(entry, cur_lstat),
+        )
+    if exp_kind and exp_kind != cur_kind:
+        return (
+            "conflict",
+            f"'{entry.name}' changed on disk; please refresh",
+            cur_kind,
+            make_entry_rev(entry, cur_lstat),
+        )
+    if cur_kind == "dir" and exp_rev.startswith(("v1:file:", "v1:symlink:")):
+        return (
+            "conflict",
+            f"'{entry.name}' changed on disk; please refresh",
+            cur_kind,
+            make_entry_rev(entry, cur_lstat),
+        )
+    if cur_kind == "file" and exp_rev:
+        coarse = _fs_is_coarse_timestamp_dev(entry.parent)
+        exp_is_content = exp_rev.startswith("v1:file:") and exp_rev.count(":") == 7
+        exp_is_coarse = exp_rev.startswith("v1:file:") and exp_rev.count(":") == 8 and ":h:" in exp_rev
+        if coarse or exp_is_content or exp_is_coarse:
+            if cur_lstat.st_size > _FS_ETAG_HASH_MAX_BYTES:
+                if exp_is_content:
+                    fd = -1
+                    try:
+                        fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                        with os.fdopen(fd, "rb") as f:
+                            fd = -1
+                            sha, st_after, stable = compute_open_file_sha256(f, chunk_size=chunk_size)
+                    except OSError as exc:
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                        return ("conflict", f"cannot verify '{entry.name}': {exc}", cur_kind, make_entry_rev(entry, cur_lstat))
+                    if not stable or _http_stat_sig(st_after) != _http_stat_sig(cur_lstat) or exp_rev != make_content_rev(st_after, sha):
+                        return (
+                            "conflict",
+                            f"'{entry.name}' changed on disk; please refresh",
+                            cur_kind,
+                            make_content_rev(st_after, sha) if stable else make_entry_rev(entry, st_after),
+                        )
+                    return None
+                if coarse:
+                    return (
+                        "coarse_timestamp_unverifiable",
+                        f"cannot verify unchanged content for '{entry.name}' (> 2 MiB) on coarse-timestamp storage using metadata alone; supply a content revision from /_tfb/api/checksum",
+                        cur_kind,
+                        make_entry_rev(entry, cur_lstat),
+                    )
+            else:
+                fd = -1
+                try:
+                    fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(fd, "rb") as f:
+                        fd = -1
+                        sha, st_after, stable = compute_open_file_sha256(f, chunk_size=chunk_size)
+                except OSError as exc:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    return ("conflict", f"cannot verify '{entry.name}': {exc}", cur_kind, make_entry_rev(entry, cur_lstat))
+                cur_rev = make_coarse_entry_rev(st_after, sha) if (coarse and stable) else make_entry_rev(entry, st_after)
+                if not stable or _http_stat_sig(st_after) != _http_stat_sig(cur_lstat):
+                    return ("conflict", f"'{entry.name}' changed during validation; please refresh", cur_kind, cur_rev)
+                if exp_is_content:
+                    matched = exp_rev == make_content_rev(st_after, sha)
+                elif exp_is_coarse:
+                    matched = exp_rev == make_coarse_entry_rev(st_after, sha)
+                elif coarse:
+                    matched = False
+                else:
+                    matched = rev_matches_entry(exp_rev, entry, st_after, sha)
+                if not matched:
+                    return ("conflict", f"'{entry.name}' changed on disk; please refresh", cur_kind, cur_rev)
+                return None
+
+    cur_rev = make_entry_rev(entry, cur_lstat)
+    if exp_rev and exp_rev != cur_rev:
+        return ("conflict", f"'{entry.name}' changed on disk; please refresh", cur_kind, cur_rev)
+    return None
 
 
 class _HttpWriteApiMixin:
@@ -114,19 +248,71 @@ class _HttpWriteApiMixin:
             with get_dir_lock(entry.parent):
                 read_fd = -1
                 write_fd = -1
+                verify_fd = -1
                 try:
                     parent_st = entry.parent.stat()
                     read_fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                     with os.fdopen(read_fd, "rb") as cur_f:
                         read_fd = -1
-                        cur_sha, st_cur, stable = compute_open_file_sha256(cur_f, chunk_size=self.cfg.chunk_size)
-                    if not _stat.S_ISREG(st_cur.st_mode):
-                        self.send_json({"ok": False, "error": "target must be an existing regular file"}, HTTPStatus.NOT_FOUND)
-                        return
-                    if not stable:
+                        st_before = os.fstat(cur_f.fileno())
+                        if not _stat.S_ISREG(st_before.st_mode):
+                            self.send_json({"ok": False, "error": "target must be an existing regular file"}, HTTPStatus.NOT_FOUND)
+                            return
+                        if st_before.st_size > self.cfg.max_edit_bytes:
+                            self.send_json({"ok": False, "error": "file exceeds inline edit size limit"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                            return
+                        cur_raw = cur_f.read(self.cfg.max_edit_bytes + 1)
+                        st_cur = os.fstat(cur_f.fileno())
+                    if len(cur_raw) != st_before.st_size or _http_stat_sig(st_before) != _http_stat_sig(st_cur):
                         self.send_json({"ok": False, "code": "file_changed", "error": "file changed during validation; please retry"}, HTTPStatus.CONFLICT)
                         return
+                    cur_sha = hashlib.sha256(cur_raw).hexdigest()
                     cur_rev = make_content_rev(st_cur, cur_sha)
+                    if _http_is_quoted_etag(expected_rev):
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "code": "etag_not_revision",
+                                "error": "download ETag cannot be used as a save revision token; supply a full-edit rev",
+                                "current_rev": cur_rev,
+                                "current_size": st_cur.st_size,
+                            },
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
+                    cur_info = inspect_text_bytes(cur_raw)
+                    if cur_info["raw_binary"] or cur_info["lossy"]:
+                        self.send_json(
+                            {"ok": False, "code": "not_utf8_editable", "error": "file is binary or contains invalid UTF-8 bytes and cannot be edited safely"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    if cur_info["eol"] == "Mixed":
+                        self.send_json(
+                            {"ok": False, "code": "mixed_eol", "error": "file has mixed line endings and is read-only to preserve exact terminators"},
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
+                    is_content_rev = expected_rev.startswith("v1:file:") and expected_rev.count(":") == 7
+                    is_coarse_entry_rev = expected_rev.startswith("v1:file:") and expected_rev.count(":") == 8 and ":h:" in expected_rev
+                    require_content_now = (
+                        st_cur.st_size > self.cfg.max_preview_bytes
+                        or _fs_is_coarse_timestamp_dev(entry.parent)
+                        or is_coarse_entry_rev
+                    )
+                    if require_content_now and not is_content_rev:
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "code": "conflict",
+                                "reason": "edit_baseline_required",
+                                "error": "full-edit content revision is required to save",
+                                "current_rev": cur_rev,
+                                "current_size": st_cur.st_size,
+                            },
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
                     if not rev_matches_entry(expected_rev, entry, st_cur, cur_sha):
                         self.send_json(
                             {
@@ -162,24 +348,47 @@ class _HttpWriteApiMixin:
                             os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
                         fsync_file_and_parent(out.fileno(), entry.parent)
 
-                    parent_after = entry.parent.stat()
-                    entry_after = entry.lstat()
-                    if (
-                        parent_after.st_dev != parent_st.st_dev
-                        or parent_after.st_ino != parent_st.st_ino
-                        or not _stat.S_ISREG(entry_after.st_mode)
-                        or entry_after.st_dev != st_cur.st_dev
-                        or entry_after.st_ino != st_cur.st_ino
-                    ):
+                    try:
+                        verify_fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    except FileNotFoundError:
                         tmp_path.unlink(missing_ok=True)
                         self.send_json(
                             {"ok": False, "code": "conflict", "error": "file or folder changed during save; draft preserved"},
                             HTTPStatus.CONFLICT,
                         )
                         return
-
-                    os.replace(tmp_path, entry)
-                    saved_ok = True
+                    with os.fdopen(verify_fd, "rb") as verify_f:
+                        verify_fd = -1
+                        with advisory_lock_fd(verify_f.fileno()):
+                            parent_after = entry.parent.stat()
+                            entry_after = entry.lstat()
+                            verify_sha, verify_st, verify_stable = compute_open_file_sha256(verify_f, chunk_size=self.cfg.chunk_size)
+                            entry_after2 = entry.lstat()
+                            if (
+                                (parent_after.st_dev, parent_after.st_ino) != (parent_st.st_dev, parent_st.st_ino)
+                                or not _stat.S_ISREG(entry_after.st_mode)
+                                or not _stat.S_ISREG(entry_after2.st_mode)
+                                or _http_stat_sig(entry_after) != _http_stat_sig(st_cur)
+                                or _http_stat_sig(verify_st) != _http_stat_sig(st_cur)
+                                or _http_stat_sig(entry_after2) != _http_stat_sig(st_cur)
+                                or not verify_stable
+                                or verify_sha != cur_sha
+                                or (verify_st.st_nlink > 1 and not break_hard_links)
+                            ):
+                                tmp_path.unlink(missing_ok=True)
+                                self.send_json(
+                                    {
+                                        "ok": False,
+                                        "code": "conflict",
+                                        "error": "file or folder changed during save; draft preserved",
+                                        "current_rev": make_content_rev(verify_st, verify_sha) if verify_stable else make_entry_rev(entry, verify_st),
+                                        "current_size": verify_st.st_size,
+                                    },
+                                    HTTPStatus.CONFLICT,
+                                )
+                                return
+                            os.replace(tmp_path, entry)
+                            saved_ok = True
                     new_st = entry.lstat()
                     new_sha = hashlib.sha256(encoded).hexdigest()
                 except FileNotFoundError:
@@ -188,16 +397,12 @@ class _HttpWriteApiMixin:
                     self.send_json({"ok": False, "error": "target must be an existing regular file"}, HTTPStatus.NOT_FOUND)
                     return
                 except OSError as exc:
-                    if read_fd >= 0:
-                        try:
-                            os.close(read_fd)
-                        except OSError:
-                            pass
-                    if write_fd >= 0:
-                        try:
-                            os.close(write_fd)
-                        except OSError:
-                            pass
+                    for open_fd in (read_fd, write_fd, verify_fd):
+                        if open_fd >= 0:
+                            try:
+                                os.close(open_fd)
+                            except OSError:
+                                pass
                     if tmp_path is not None:
                         try:
                             tmp_path.unlink(missing_ok=True)
@@ -238,7 +443,7 @@ class _HttpWriteApiMixin:
             return
         destination = safe_child(parent, raw_name)
         if destination is None:
-            self.send_json({"ok": False, "error": "folder name must be a plain name without slashes"}, HTTPStatus.BAD_REQUEST)
+            self.send_json({"ok": False, "error": "folder name must be a plain name without slashes or leading/trailing whitespace"}, HTTPStatus.BAD_REQUEST)
             return
         if destination.exists() or destination.is_symlink():
             self.send_json({"ok": False, "error": "a file or folder with that name already exists"}, HTTPStatus.CONFLICT)
@@ -289,7 +494,7 @@ class _HttpWriteApiMixin:
             return
         destination = safe_child(entry.parent, new_name)
         if destination is None:
-            self.send_json({"ok": False, "error": "new name must be a plain file or folder name"}, HTTPStatus.BAD_REQUEST)
+            self.send_json({"ok": False, "error": "new name must be a plain file or folder name without slashes or leading/trailing whitespace"}, HTTPStatus.BAD_REQUEST)
             return
 
         renamed = False
@@ -304,14 +509,16 @@ class _HttpWriteApiMixin:
                 except OSError as exc:
                     self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
                     return
-                cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-                cur_rev = make_entry_rev(entry, cur_lstat)
-                if (expected_kind and expected_kind != cur_kind) or (expected_rev and expected_rev != cur_rev):
+                pre_err = _http_verify_entry_precondition(
+                    entry, cur_lstat, expected_kind, expected_rev, self.cfg.chunk_size
+                )
+                if pre_err is not None:
+                    err_code, err_msg, cur_kind, cur_rev = pre_err
                     self.send_json(
                         {
                             "ok": False,
-                            "code": "conflict",
-                            "error": "item changed on disk before rename; please refresh",
+                            "code": err_code,
+                            "error": err_msg,
                             "current_kind": cur_kind,
                             "current_rev": cur_rev,
                         },
@@ -405,6 +612,7 @@ class _HttpWriteApiMixin:
         sources_raw = payload.get("sources")
         dest_raw = str(payload.get("destination", ""))
         expected_map = payload.get("expected")
+        expected_dest_id = str(payload.get("expected_dest_id") or "").strip()
         if not isinstance(sources_raw, list) or not sources_raw:
             self.send_json({"ok": False, "error": "sources must be a non-empty list"}, HTTPStatus.BAD_REQUEST)
             return
@@ -415,6 +623,23 @@ class _HttpWriteApiMixin:
         if not dest_dir.exists() or not dest_dir.is_dir():
             self.send_json({"ok": False, "error": "destination must be an existing directory"}, HTTPStatus.BAD_REQUEST)
             return
+        try:
+            cur_dest_id = make_dir_id(dest_dir)
+        except (OSError, ValueError):
+            self.send_json({"ok": False, "error": "destination must be an existing directory"}, HTTPStatus.BAD_REQUEST)
+            return
+        if expected_dest_id and expected_dest_id != cur_dest_id:
+            self.send_json(
+                {
+                    "ok": False,
+                    "code": "dest_changed",
+                    "error": "destination folder changed on disk; please re-select destination",
+                    "current_dest_id": cur_dest_id,
+                },
+                HTTPStatus.CONFLICT,
+            )
+            return
+        pinned_dest_id = expected_dest_id or cur_dest_id
 
         operations, err = plan_move_operations(
             self.root,
@@ -438,7 +663,8 @@ class _HttpWriteApiMixin:
             if ent is not None:
                 raw_key_by_display[display_path_for(self.root, ent)] = raw_str
 
-        for entry, _target in operations:
+        op_specs: list[tuple[Path, Path, str, str]] = []
+        for entry, target in operations:
             rel_key = display_path_for(self.root, entry)
             exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
             if not exp_kind and not exp_rev:
@@ -452,14 +678,16 @@ class _HttpWriteApiMixin:
             except FileNotFoundError:
                 self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
                 return
-            cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-            cur_rev = make_entry_rev(entry, cur_lstat)
-            if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
+            pre_err = _http_verify_entry_precondition(
+                entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
+            )
+            if pre_err is not None:
+                err_code, err_msg, cur_kind, cur_rev = pre_err
                 self.send_json(
                     {
                         "ok": False,
-                        "code": "conflict",
-                        "error": f"'{entry.name}' changed on disk before move; please refresh",
+                        "code": err_code,
+                        "error": err_msg,
                         "current_kind": cur_kind,
                         "current_rev": cur_rev,
                     },
@@ -472,6 +700,7 @@ class _HttpWriteApiMixin:
                     HTTPStatus.PRECONDITION_REQUIRED,
                 )
                 return
+            op_specs.append((entry, target, exp_kind, exp_rev))
 
         moved: list[str] = []
         results: list[dict[str, object]] = []
@@ -481,12 +710,68 @@ class _HttpWriteApiMixin:
         error_msg = ""
         self._begin_transfer()
         try:
-            for idx, (entry, target) in enumerate(operations):
+            for idx, (entry, target, exp_kind, exp_rev) in enumerate(op_specs):
                 src_disp = display_path_for(self.root, entry)
                 dst_disp = display_path_for(self.root, target)
                 src_parent = entry.parent
+                lock_dirs = sorted(
+                    {src_parent, dest_dir},
+                    key=lambda p: os.path.normcase(os.path.abspath(str(p))),
+                )
                 try:
-                    move_entry_no_clobber(entry, target)
+                    with contextlib.ExitStack() as stack:
+                        for ldir in lock_dirs:
+                            stack.enter_context(get_dir_lock(ldir))
+                        if not _http_dest_matches_id(self.root, dest_raw, self.cfg.follow_symlinks, pinned_dest_id):
+                            error_status = HTTPStatus.CONFLICT
+                            error_code = "dest_changed"
+                            error_msg = "destination folder changed on disk; move stopped"
+                            results.append({"source": src_disp, "destination": dst_disp, "status": "conflict", "error": error_msg})
+                            for rem_entry, rem_target, _rk, _rr in op_specs[idx + 1 :]:
+                                results.append({
+                                    "source": display_path_for(self.root, rem_entry),
+                                    "destination": display_path_for(self.root, rem_target),
+                                    "status": "unattempted",
+                                })
+                            break
+                        try:
+                            cur_lstat = entry.lstat()
+                        except FileNotFoundError:
+                            error_status = HTTPStatus.CONFLICT
+                            error_code = "conflict"
+                            error_msg = f"'{entry.name}' no longer exists"
+                            results.append({"source": src_disp, "destination": dst_disp, "status": "conflict", "error": error_msg})
+                            for rem_entry, rem_target, _rk, _rr in op_specs[idx + 1 :]:
+                                results.append({
+                                    "source": display_path_for(self.root, rem_entry),
+                                    "destination": display_path_for(self.root, rem_target),
+                                    "status": "unattempted",
+                                })
+                            break
+                        pre_err = _http_verify_entry_precondition(
+                            entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
+                        )
+                        if pre_err is not None:
+                            err_code, err_msg, cur_kind, cur_rev = pre_err
+                            error_status = HTTPStatus.CONFLICT
+                            error_code = err_code
+                            error_msg = err_msg
+                            results.append({
+                                "source": src_disp,
+                                "destination": dst_disp,
+                                "status": "conflict",
+                                "error": err_msg,
+                                "current_kind": cur_kind,
+                                "current_rev": cur_rev,
+                            })
+                            for rem_entry, rem_target, _rk, _rr in op_specs[idx + 1 :]:
+                                results.append({
+                                    "source": display_path_for(self.root, rem_entry),
+                                    "destination": display_path_for(self.root, rem_target),
+                                    "status": "unattempted",
+                                })
+                            break
+                        move_entry_no_clobber(entry, target)
                 except CrossDevicePartialMoveError as exc:
                     touched_parents.add(dest_dir)
                     error_status = HTTPStatus.CONFLICT
@@ -498,7 +783,7 @@ class _HttpWriteApiMixin:
                         "status": "partial_source_retained",
                         "error": error_msg,
                     })
-                    for rem_entry, rem_target in operations[idx + 1 :]:
+                    for rem_entry, rem_target, _rk, _rr in op_specs[idx + 1 :]:
                         results.append({
                             "source": display_path_for(self.root, rem_entry),
                             "destination": display_path_for(self.root, rem_target),
@@ -510,7 +795,7 @@ class _HttpWriteApiMixin:
                     error_code = "conflict"
                     error_msg = str(exc) or "destination already exists"
                     results.append({"source": src_disp, "destination": dst_disp, "status": "failed", "error": error_msg})
-                    for rem_entry, rem_target in operations[idx + 1 :]:
+                    for rem_entry, rem_target, _rk, _rr in op_specs[idx + 1 :]:
                         results.append({
                             "source": display_path_for(self.root, rem_entry),
                             "destination": display_path_for(self.root, rem_target),
@@ -521,7 +806,7 @@ class _HttpWriteApiMixin:
                     error_status = HTTPStatus.BAD_REQUEST
                     error_msg = str(exc)
                     results.append({"source": src_disp, "destination": dst_disp, "status": "failed", "error": error_msg})
-                    for rem_entry, rem_target in operations[idx + 1 :]:
+                    for rem_entry, rem_target, _rk, _rr in op_specs[idx + 1 :]:
                         results.append({
                             "source": display_path_for(self.root, rem_entry),
                             "destination": display_path_for(self.root, rem_target),
@@ -532,7 +817,7 @@ class _HttpWriteApiMixin:
                     error_status = HTTPStatus.FORBIDDEN
                     error_msg = str(exc)
                     results.append({"source": src_disp, "destination": dst_disp, "status": "failed", "error": error_msg})
-                    for rem_entry, rem_target in operations[idx + 1 :]:
+                    for rem_entry, rem_target, _rk, _rr in op_specs[idx + 1 :]:
                         results.append({
                             "source": display_path_for(self.root, rem_entry),
                             "destination": display_path_for(self.root, rem_target),
@@ -569,6 +854,8 @@ class _HttpWriteApiMixin:
             return
         sources_raw = payload.get("sources")
         dest_raw = str(payload.get("destination", ""))
+        expected_map = payload.get("expected")
+        expected_dest_id = str(payload.get("expected_dest_id") or "").strip()
         if not isinstance(sources_raw, list) or not sources_raw:
             self.send_json({"ok": False, "error": "sources must be a non-empty list"}, HTTPStatus.BAD_REQUEST)
             return
@@ -579,6 +866,66 @@ class _HttpWriteApiMixin:
         if not dest_dir.exists() or not dest_dir.is_dir():
             self.send_json({"ok": False, "error": "destination must be an existing directory"}, HTTPStatus.BAD_REQUEST)
             return
+        try:
+            cur_dest_id = make_dir_id(dest_dir)
+        except (OSError, ValueError):
+            self.send_json({"ok": False, "error": "destination must be an existing directory"}, HTTPStatus.BAD_REQUEST)
+            return
+        if expected_dest_id and expected_dest_id != cur_dest_id:
+            self.send_json(
+                {
+                    "ok": False,
+                    "code": "dest_changed",
+                    "error": "destination folder changed on disk; please re-select destination",
+                    "current_dest_id": cur_dest_id,
+                },
+                HTTPStatus.CONFLICT,
+            )
+            return
+        pinned_dest_id = expected_dest_id or cur_dest_id
+
+        raw_key_by_display: dict[str, str] = {}
+        if expected_map is not None:
+            for raw in sources_raw:
+                raw_str = str(raw)
+                ent = resolve_entry_path(self.root, raw_str, follow_symlinks=self.cfg.follow_symlinks, encoded=False)
+                if ent is None or (not ent.exists() and not ent.is_symlink()):
+                    continue
+                rel_key = display_path_for(self.root, ent)
+                raw_key_by_display[rel_key] = raw_str
+                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
+                if not exp_kind and not exp_rev:
+                    exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_str)
+                if not exp_kind and not exp_rev:
+                    exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
+                try:
+                    cur_lstat = ent.lstat()
+                except FileNotFoundError:
+                    self.send_json({"ok": False, "code": "conflict", "error": f"'{ent.name}' no longer exists"}, HTTPStatus.CONFLICT)
+                    return
+                # Verify source kind/rev BEFORE plan_copy_operations so replacement trees are never scanned (C05).
+                pre_err = _http_verify_entry_precondition(
+                    ent, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
+                )
+                if pre_err is not None:
+                    err_code, err_msg, cur_kind, cur_rev = pre_err
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "code": err_code,
+                            "error": err_msg,
+                            "current_kind": cur_kind,
+                            "current_rev": cur_rev,
+                        },
+                        HTTPStatus.CONFLICT,
+                    )
+                    return
+                if not exp_rev:
+                    self.send_json(
+                        {"ok": False, "code": "precondition_required", "error": f"expected rev precondition is required for '{ent.name}'"},
+                        HTTPStatus.PRECONDITION_REQUIRED,
+                    )
+                    return
 
         entries, err = plan_copy_operations(
             self.root,
@@ -592,18 +939,80 @@ class _HttpWriteApiMixin:
             self.send_json({"ok": False, "error": message}, HTTPStatus(code))
             return
 
+        copy_specs: list[tuple[Path, str, str]] = []
+        for entry in entries:
+            try:
+                cur_lstat = entry.lstat()
+            except FileNotFoundError:
+                self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
+                return
+            rel_key = display_path_for(self.root, entry)
+            exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
+            if not exp_kind and not exp_rev and rel_key in raw_key_by_display:
+                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_key_by_display[rel_key])
+            if not exp_kind and not exp_rev:
+                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
+            pin_kind = exp_kind or entry_kind_from_mode(cur_lstat.st_mode)
+            pin_rev = exp_rev or make_entry_rev(entry, cur_lstat)
+            copy_specs.append((entry, pin_kind, pin_rev))
+
         copied: list[str] = []
         results: list[dict[str, object]] = []
         error_status: HTTPStatus | None = None
+        error_code = ""
         error_msg = ""
         self._begin_transfer()
         try:
-            for idx, entry in enumerate(entries):
+            for idx, (entry, pin_kind, pin_rev) in enumerate(copy_specs):
                 src_disp = display_path_for(self.root, entry)
+                if not _http_dest_matches_id(self.root, dest_raw, self.cfg.follow_symlinks, pinned_dest_id):
+                    error_status = HTTPStatus.CONFLICT
+                    error_code = "dest_changed"
+                    error_msg = "destination folder changed on disk; copy stopped"
+                    results.append({"source": src_disp, "status": "conflict", "error": error_msg})
+                    for rem, _rk, _rr in copy_specs[idx + 1 :]:
+                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                    break
                 try:
-                    if entry.is_symlink():
+                    cur_lstat = entry.lstat()
+                except FileNotFoundError:
+                    error_status = HTTPStatus.CONFLICT
+                    error_code = "conflict"
+                    error_msg = f"'{entry.name}' no longer exists"
+                    results.append({"source": src_disp, "status": "conflict", "error": error_msg})
+                    for rem, _rk, _rr in copy_specs[idx + 1 :]:
+                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                    break
+                pre_err = _http_verify_entry_precondition(
+                    entry, cur_lstat, pin_kind, pin_rev, self.cfg.chunk_size
+                )
+                if pre_err is not None:
+                    err_code, err_msg, cur_kind, cur_rev = pre_err
+                    error_status = HTTPStatus.CONFLICT
+                    error_code = err_code
+                    error_msg = err_msg
+                    results.append({
+                        "source": src_disp,
+                        "status": "conflict",
+                        "error": err_msg,
+                        "current_kind": cur_kind,
+                        "current_rev": cur_rev,
+                    })
+                    for rem, _rk, _rr in copy_specs[idx + 1 :]:
+                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                    break
+                try:
+                    if pin_kind == "symlink" or _stat.S_ISLNK(cur_lstat.st_mode):
                         link_target = os.readlink(entry)
                         with get_dir_lock(dest_dir):
+                            if not _http_dest_matches_id(self.root, dest_raw, self.cfg.follow_symlinks, pinned_dest_id):
+                                error_status = HTTPStatus.CONFLICT
+                                error_code = "dest_changed"
+                                error_msg = "destination folder changed on disk; copy stopped"
+                                results.append({"source": src_disp, "status": "conflict", "error": error_msg})
+                                for rem, _rk, _rr in copy_specs[idx + 1 :]:
+                                    results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                                break
                             base = dest_dir / entry.name
                             stem, suffix = base.stem, base.suffix
                             for cidx in range(0, 10000):
@@ -616,10 +1025,19 @@ class _HttpWriteApiMixin:
                                     continue
                             else:
                                 raise OSError(f"cannot choose a unique name for {entry.name}")
-                    elif entry.is_dir():
-                        target = copy_tree_staged(entry, dest_dir, entry.name, allow_rename=True)
+                    elif pin_kind == "dir" and _stat.S_ISDIR(cur_lstat.st_mode):
+                        with get_dir_lock(dest_dir):
+                            if not _http_dest_matches_id(self.root, dest_raw, self.cfg.follow_symlinks, pinned_dest_id):
+                                error_status = HTTPStatus.CONFLICT
+                                error_code = "dest_changed"
+                                error_msg = "destination folder changed on disk; copy stopped"
+                                results.append({"source": src_disp, "status": "conflict", "error": error_msg})
+                                for rem, _rk, _rr in copy_specs[idx + 1 :]:
+                                    results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                                break
+                            target = copy_tree_staged(entry, dest_dir, entry.name, allow_rename=True)
                     else:
-                        src_st = entry.lstat()
+                        src_st = cur_lstat
                         tmp_path = make_staging_path(dest_dir)
                         fd = -1
                         try:
@@ -631,7 +1049,18 @@ class _HttpWriteApiMixin:
                                 if os.name == "posix":
                                     os.fchmod(out.fileno(), src_st.st_mode & 0o777)
                                 fsync_file_and_parent(out.fileno(), dest_dir)
-                            published = publish_file_no_clobber(tmp_path, dest_dir / entry.name, conflict="rename")
+                            with get_dir_lock(dest_dir):
+                                if not _http_dest_matches_id(self.root, dest_raw, self.cfg.follow_symlinks, pinned_dest_id):
+                                    tmp_path.unlink(missing_ok=True)
+                                    unregister_staging_path(tmp_path)
+                                    error_status = HTTPStatus.CONFLICT
+                                    error_code = "dest_changed"
+                                    error_msg = "destination folder changed on disk; copy stopped"
+                                    results.append({"source": src_disp, "status": "conflict", "error": error_msg})
+                                    for rem, _rk, _rr in copy_specs[idx + 1 :]:
+                                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                                    break
+                                published = publish_file_no_clobber(tmp_path, dest_dir / entry.name, conflict="rename")
                             if published is None:
                                 raise OSError(f"cannot copy {entry.name}")
                             target = published
@@ -651,24 +1080,30 @@ class _HttpWriteApiMixin:
                     error_status = HTTPStatus.BAD_REQUEST
                     error_msg = str(exc)
                     results.append({"source": src_disp, "status": "failed", "error": error_msg})
-                    for rem in entries[idx + 1 :]:
+                    for rem, _rk, _rr in copy_specs[idx + 1 :]:
                         results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
                     break
                 except OSError as exc:
                     error_status = HTTPStatus.FORBIDDEN
                     error_msg = str(exc)
                     results.append({"source": src_disp, "status": "failed", "error": error_msg})
-                    for rem in entries[idx + 1 :]:
+                    for rem, _rk, _rr in copy_specs[idx + 1 :]:
                         results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
                     break
                 dst_disp = display_path_for(self.root, target)
                 copied.append(dst_disp)
                 results.append({"source": src_disp, "destination": dst_disp, "status": "completed"})
             if error_status is not None:
-                self.send_json(
-                    {"ok": False, "error": error_msg, "copied": copied, "count": len(copied), "results": results},
-                    error_status,
-                )
+                err_body_c: dict[str, object] = {
+                    "ok": False,
+                    "error": error_msg,
+                    "copied": copied,
+                    "count": len(copied),
+                    "results": results,
+                }
+                if error_code:
+                    err_body_c["code"] = error_code
+                self.send_json(err_body_c, error_status)
             else:
                 self.send_json({"ok": True, "copied": copied, "count": len(copied), "results": results})
         finally:
@@ -730,14 +1165,16 @@ class _HttpWriteApiMixin:
             except FileNotFoundError:
                 self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
                 return
-            cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-            cur_rev = make_entry_rev(entry, cur_lstat)
-            if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
+            pre_err = _http_verify_entry_precondition(
+                entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
+            )
+            if pre_err is not None:
+                err_code, err_msg, cur_kind, cur_rev = pre_err
                 self.send_json(
                     {
                         "ok": False,
-                        "code": "conflict",
-                        "error": f"'{entry.name}' changed on disk since confirmation was opened; please refresh",
+                        "code": err_code,
+                        "error": err_msg,
                         "current_kind": cur_kind,
                         "current_rev": cur_rev,
                     },
@@ -763,24 +1200,26 @@ class _HttpWriteApiMixin:
                 try:
                     with get_dir_lock(entry.parent):
                         cur_lstat = entry.lstat()
-                        cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-                        cur_rev = make_entry_rev(entry, cur_lstat)
-                        if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
-                            msg = f"'{entry.name}' changed on disk; delete aborted"
-                            results.append({"source": src_disp, "status": "failed", "error": msg})
+                        pre_err = _http_verify_entry_precondition(
+                            entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
+                        )
+                        if pre_err is not None:
+                            err_code, err_msg, cur_kind, cur_rev = pre_err
+                            results.append({"source": src_disp, "status": "failed", "error": err_msg})
                             for rem in entries[idx + 1 :]:
                                 results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
                             error_status = HTTPStatus.CONFLICT
                             error_payload = {
                                 "ok": False,
-                                "code": "conflict",
-                                "error": msg,
+                                "code": err_code,
+                                "error": err_msg,
                                 "deleted": deleted,
                                 "current_kind": cur_kind,
                                 "current_rev": cur_rev,
                                 "results": results,
                             }
                             break
+                        cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
                         parent = entry.parent
                         # Never escalate a file/symlink confirmation into recursive directory deletion.
                         if (

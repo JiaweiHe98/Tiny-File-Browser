@@ -2,8 +2,14 @@
 
 function renderHeader() {
     el.backBtn.disabled = state.parentPath === null;
-    if (state.parentPath !== null) el.backBtn.dataset.dropDir = state.parentPath;
-    else delete el.backBtn.dataset.dropDir;
+    if (state.parentPath !== null) {
+        el.backBtn.dataset.dropDir = state.parentPath;
+        if (state.parentDirId) el.backBtn.dataset.dropDirId = state.parentDirId;
+        else delete el.backBtn.dataset.dropDirId;
+    } else {
+        delete el.backBtn.dataset.dropDir;
+        delete el.backBtn.dataset.dropDirId;
+    }
     el.downloadDirBtn.href = "/_tfb/archive" + encodePathSegments(state.currentPath) + "?format=zip";
     if (el.copyPathBtn) {
         el.copyPathBtn.title = "Copy path: " + (state.currentPath || "/");

@@ -10,12 +10,14 @@ const pickerState = {
     onResolve: null,
     resolved: false,
     browsePath: "/",
+    browseDirId: "",
     parentPath: null,
     breadcrumbs: [],
     folders: [],
     files: [],
     allChildNames: new Set(),
     selectedPath: null,
+    selectedDirId: "",
     selectedName: "",
     selectedKind: "",
     submitting: false,
@@ -92,6 +94,10 @@ function exitPickerPathEdit() {
 
 function _pickerTargetDest() {
     return pickerState.selectedPath || pickerState.browsePath || "/";
+}
+
+function _pickerTargetDestId() {
+    return pickerState.selectedPath ? (pickerState.selectedDirId || "") : (pickerState.browseDirId || "");
 }
 
 function _pickerTargetLabel() {
@@ -269,10 +275,12 @@ function _buildPickerRow(entry, { isFile = false } = {}) {
             }
             if (pickerState.selectedPath === entry.path) {
                 pickerState.selectedPath = null;
+                pickerState.selectedDirId = "";
                 pickerState.selectedName = "";
                 pickerState.selectedKind = "";
             } else {
                 pickerState.selectedPath = entry.path;
+                pickerState.selectedDirId = entry.dir_id || "";
                 pickerState.selectedName = entry.name;
                 pickerState.selectedKind = "dir";
             }
@@ -286,6 +294,7 @@ function _buildPickerRow(entry, { isFile = false } = {}) {
         row.addEventListener("click", (ev) => {
             ev.stopPropagation();
             pickerState.selectedPath = entry.path;
+            pickerState.selectedDirId = "";
             pickerState.selectedName = entry.name;
             pickerState.selectedKind = "file";
             renderPickerList();
@@ -293,6 +302,7 @@ function _buildPickerRow(entry, { isFile = false } = {}) {
         row.addEventListener("dblclick", (ev) => {
             ev.stopPropagation();
             pickerState.selectedPath = entry.path;
+            pickerState.selectedDirId = "";
             pickerState.selectedName = entry.name;
             pickerState.selectedKind = "file";
             submitPicker();
@@ -331,6 +341,7 @@ async function loadPickerDir(path, { autoSelectName = "" } = {}) {
         const data = await apiGet("/_tfb/api/list?path=" + encodeURIComponent(path));
         if (reqId !== pickerReqId) return false;
         pickerState.browsePath = data.path;
+        pickerState.browseDirId = data.dir_id || "";
         pickerState.parentPath = data.parent;
         pickerState.breadcrumbs = data.breadcrumbs || [];
         const entries = data.entries || [];
@@ -342,12 +353,14 @@ async function loadPickerDir(path, { autoSelectName = "" } = {}) {
             (e) => !e.is_dir && !e.broken && !e.escaped && (state.showHidden || !e.hidden)
         );
         pickerState.selectedPath = null;
+        pickerState.selectedDirId = "";
         pickerState.selectedName = "";
         pickerState.selectedKind = "";
         if (autoSelectName) {
             const match = pickerState.folders.find((f) => f.name === autoSelectName);
             if (match && !_pickerBlockedBySelfNesting(match.path)) {
                 pickerState.selectedPath = match.path;
+                pickerState.selectedDirId = match.dir_id || "";
                 pickerState.selectedName = match.name;
                 pickerState.selectedKind = "dir";
             }
@@ -392,19 +405,19 @@ async function submitPicker() {
     }
     const op = pickerState.op;
     const dest = _pickerTargetDest();
+    const destId = _pickerTargetDestId();
     pickerState.submitting = true;
     el.pickerSubmitBtn.disabled = true;
     try {
         const body = { sources: pickerState.paths, destination: dest };
-        if (op === "move") {
-            const expected = {};
-            for (const item of pickerState.items) {
-                if (item && item.path && (item.kind || item.rev)) {
-                    expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
-                }
+        if (destId) body.expected_dest_id = destId;
+        const expected = {};
+        for (const item of pickerState.items) {
+            if (item && item.path && (item.kind || item.rev)) {
+                expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
             }
-            body.expected = expected;
         }
+        if (Object.keys(expected).length) body.expected = expected;
         const res = await apiPost("/_tfb/api/" + op, body);
         pickerState.submitting = false;
         el.pickerDialog.close();
@@ -446,15 +459,27 @@ async function submitPicker() {
 async function moveOrCopyEntries(paths, op) {
     if (!paths || !paths.length || state.info.read_only) return;
     if (el.pickerDialog.open) return;
+    const rawItems = paths.map((p) => resolveEntry(p) || { path: p, name: _pickerBaseName(p), kind: "file" });
+    const pinnedItems = [];
+    try {
+        for (const it of rawItems) {
+            const rev = await _resolveCoarseFileRev(it);
+            pinnedItems.push(rev && rev !== it.rev ? { ...it, rev } : it);
+        }
+    } catch (err) {
+        toast(err.message || "Failed to verify selection", "error");
+        return;
+    }
     const verb = op === "move" ? "Move" : "Copy";
     pickerState.mode = "folder";
     pickerState.op = op;
     pickerState.paths = paths.slice();
-    pickerState.items = paths.map((p) => resolveEntry(p) || { path: p, name: _pickerBaseName(p), kind: "file" });
+    pickerState.items = pinnedItems;
     pickerState.excludePath = "";
     pickerState.onResolve = null;
     pickerState.resolved = false;
     pickerState.selectedPath = null;
+    pickerState.selectedDirId = "";
     pickerState.selectedName = "";
     pickerState.selectedKind = "";
     pickerState.submitting = false;
@@ -555,7 +580,7 @@ el.pickerMkdirBtn.addEventListener("click", () => {
 el.pickerMkdirCancel.addEventListener("click", () => hidePickerMkdir());
 el.pickerMkdirForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const name = el.pickerMkdirInput.value.trim();
+    const name = el.pickerMkdirInput.value;
     if (!name) return;
     try {
         await apiPost("/_tfb/api/mkdir", { path: pickerState.browsePath, name });
@@ -571,6 +596,7 @@ el.pickerListWrap.addEventListener("click", (ev) => {
     if (ev.target === el.pickerListWrap || ev.target === el.pickerList) {
         if (pickerState.selectedPath) {
             pickerState.selectedPath = null;
+            pickerState.selectedDirId = "";
             pickerState.selectedName = "";
             pickerState.selectedKind = "";
             renderPickerList();
@@ -619,6 +645,7 @@ el.pickerDialog.addEventListener("keydown", (ev) => {
             ? (curIdx < 0 ? 0 : (curIdx + 1) % enabled.length)
             : (curIdx <= 0 ? enabled.length - 1 : curIdx - 1);
         pickerState.selectedPath = enabled[nextIdx].path;
+        pickerState.selectedDirId = pickerState.mode === "file" ? "" : (enabled[nextIdx].dir_id || "");
         pickerState.selectedName = enabled[nextIdx].name;
         pickerState.selectedKind = pickerState.mode === "file" ? "file" : "dir";
         renderPickerList();

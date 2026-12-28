@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import datetime as _dt
 import errno
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
 import hashlib
 import mimetypes
 import os
@@ -53,6 +58,7 @@ _FS_TEXT_CTRL_ALLOWED = frozenset({0x09, 0x0A, 0x0C, 0x0D, 0x1B})
 _FS_ETAG_HASH_MAX_BYTES = 2 * 1024 * 1024
 _FS_AT_FDCWD = -100
 _FS_RENAME_NOREPLACE = 1
+_FS_COARSE_TS_PROBE_NS = 1_700_000_000_123_456_789
 _FS_NO_LINK_ERRNOS = frozenset(
     e for e in (
         getattr(errno, "EPERM", None),
@@ -67,11 +73,33 @@ _FS_STAGING_LOCK = threading.Lock()
 _FS_ACTIVE_STAGING: set[str] = set()
 _FS_DIR_LOCKS_GUARD = threading.Lock()
 _FS_DIR_LOCKS: dict[str, threading.RLock] = {}
-_FS_CASE_FOLD_GUARD = threading.Lock()
-_FS_CASE_FOLD_CACHE: dict[int, bool] = {}
+_FS_VOL_CAPS_GUARD = threading.Lock()
+_FS_VOL_CAPS_CACHE: dict[int, dict[str, bool]] = {}
+_FS_COARSE_TS_GUARD = threading.Lock()
+_FS_COARSE_TS_CACHE: dict[int, bool] = {}
 
 IMAGE_MIME_PREFIXES = ("image/",)
 MEDIA_MIME_PREFIXES = ("video/", "audio/")
+
+
+@contextlib.contextmanager
+def advisory_lock_fd(fd: int):
+    """Best-effort POSIX exclusive advisory lock around an open file descriptor."""
+    locked = False
+    if _fcntl is not None:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            locked = True
+        except OSError:
+            locked = False
+    try:
+        yield
+    finally:
+        if locked and _fcntl is not None:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def _fs_staging_key(path: Path) -> str:
@@ -248,9 +276,9 @@ def resolve_entry_path(
 
 def safe_child(parent: Path, raw_name: str) -> Path | None:
     """Resolve a single plain child filename inside parent without following leaf symlinks."""
-    name = raw_name.strip()
-    if not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+    if not raw_name or raw_name != raw_name.strip() or "/" in raw_name or "\\" in raw_name or "\x00" in raw_name or raw_name in (".", ".."):
         return None
+    name = raw_name
     try:
         parent_resolved = parent.resolve()
     except OSError:
@@ -272,7 +300,7 @@ def safe_upload_target(
         return None
     name = raw_name.replace("\\", "/").strip("/")
     parts = [part for part in name.split("/") if part and part not in (".", "..")]
-    if not parts:
+    if not parts or any(part != part.strip() for part in parts):
         return None
     root_resolved = root.resolve()
     try:
@@ -448,9 +476,16 @@ def entry_kind_from_mode(mode: int) -> str:
     return "other"
 
 
-def make_entry_rev(entry: Path, lstat_res: os.stat_result | None = None) -> str:
-    """Build an opaque entry revision token capturing kind, inode, size, timestamps, and link target."""
-    st = lstat_res if lstat_res is not None else entry.lstat()
+def make_dir_id(directory: Path, stat_res: os.stat_result | None = None) -> str:
+    """Build a directory identity token omitting mtime so sequential batch writes stay valid."""
+    st = stat_res if stat_res is not None else directory.stat()
+    if not _stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"path is not a directory: {directory.name}")
+    return f"d1:{st.st_dev:x}:{st.st_ino:x}"
+
+
+def _make_base_entry_rev(entry: Path, st: os.stat_result) -> str:
+    """Build a metadata-only entry revision token (6 colons, or 7 with symlink target digest)."""
     kind = entry_kind_from_mode(st.st_mode)
     base = f"v1:{kind}:{st.st_dev:x}:{st.st_ino:x}:{st.st_size:x}:{st.st_mtime_ns:x}:{st.st_ctime_ns:x}"
     if kind == "symlink":
@@ -462,18 +497,59 @@ def make_entry_rev(entry: Path, lstat_res: os.stat_result | None = None) -> str:
     return base
 
 
+def make_coarse_entry_rev(st: os.stat_result, sha256_hex: str) -> str:
+    """Build an 8-colon entry revision token bound to a digest prefix for coarse-timestamp storage."""
+    return f"v1:file:{st.st_dev:x}:{st.st_ino:x}:{st.st_size:x}:{st.st_mtime_ns:x}:{st.st_ctime_ns:x}:h:{sha256_hex[:16]}"
+
+
+def make_entry_rev(entry: Path, lstat_res: os.stat_result | None = None, *, allow_probe: bool = True) -> str:
+    """Build an opaque entry revision token capturing kind, inode, size, timestamps, and digest on coarse volumes."""
+    st = lstat_res if lstat_res is not None else entry.lstat()
+    if (
+        _stat.S_ISREG(st.st_mode)
+        and st.st_size <= _FS_ETAG_HASH_MAX_BYTES
+        and _fs_is_coarse_timestamp_dev(entry.parent, allow_probe=allow_probe)
+    ):
+        fd = -1
+        try:
+            fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                sha, st_after, stable = compute_open_file_sha256(f)
+            if stable and st_after.st_dev == st.st_dev and st_after.st_ino == st.st_ino:
+                return make_coarse_entry_rev(st_after, sha)
+        except OSError:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return _make_base_entry_rev(entry, st)
+
+
 def make_content_rev(st: os.stat_result, sha256_hex: str) -> str:
     """Build a content-bound revision token for regular-file editing and checksums."""
     return f"v1:file:{st.st_dev:x}:{st.st_ino:x}:{st.st_size:x}:{st.st_mtime_ns:x}:{st.st_ctime_ns:x}:{sha256_hex}"
 
 
-def rev_matches_entry(expected_rev: str, entry: Path, st: os.stat_result, content_sha: str | None = None) -> bool:
+def rev_matches_entry(
+    expected_rev: str,
+    entry: Path,
+    st: os.stat_result,
+    content_sha: str | None = None,
+    *,
+    require_content: bool = False,
+) -> bool:
     """Return True if expected_rev matches either the content-bound or entry-level revision."""
     if not expected_rev:
         return False
-    if content_sha is not None and expected_rev.startswith("v1:file:") and expected_rev.count(":") == 7:
-        return expected_rev == make_content_rev(st, content_sha)
-    return expected_rev == make_entry_rev(entry, st)
+    if expected_rev.startswith("v1:file:") and expected_rev.count(":") == 7:
+        return content_sha is not None and expected_rev == make_content_rev(st, content_sha)
+    if require_content:
+        return False
+    if expected_rev.startswith("v1:file:") and expected_rev.count(":") == 8 and ":h:" in expected_rev:
+        return content_sha is not None and expected_rev == make_coarse_entry_rev(st, content_sha)
+    return expected_rev == _make_base_entry_rev(entry, st)
 
 
 def inspect_text_bytes(raw: bytes) -> dict[str, object]:
@@ -552,50 +628,181 @@ def compute_open_file_sha256(file_obj: object, chunk_size: int = 512 * 1024) -> 
     return digest.hexdigest(), st_after, stable
 
 
-def _fs_dir_is_case_insensitive(dest_dir: Path) -> bool:
-    """Dynamically probe whether dest_dir's filesystem folds case, cached per st_dev."""
+def _fs_is_coarse_timestamp_dev(directory: Path, *, allow_probe: bool = True) -> bool:
+    """Return True if directory's filesystem truncates timestamps to >= 1 ms resolution."""
     try:
-        dev = dest_dir.stat().st_dev
+        st = directory.stat()
     except OSError:
         return False
-    with _FS_CASE_FOLD_GUARD:
-        cached = _FS_CASE_FOLD_CACHE.get(dev)
+    dev = st.st_dev
+    with _FS_COARSE_TS_GUARD:
+        cached = _FS_COARSE_TS_CACHE.get(dev)
         if cached is not None:
             return cached
-    lower_probe = make_staging_path(dest_dir, ".tfb-tmp-ci-a-")
-    upper_probe = lower_probe.with_name(lower_probe.name.replace("-a-", "-A-"))
-    folded = False
+    if (st.st_mtime_ns % 1_000_000 != 0) or (st.st_ctime_ns % 1_000_000 != 0):
+        with _FS_COARSE_TS_GUARD:
+            _FS_COARSE_TS_CACHE[dev] = False
+        return False
+    if not allow_probe:
+        return True
+    probe = make_staging_path(directory, ".tfb-tmp-ts-")
     fd = -1
+    created = False
     try:
-        fd = os.open(str(lower_probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
         fd = -1
-        try:
-            folded = os.path.samefile(lower_probe, upper_probe)
-        except OSError:
-            folded = False
+        created = True
+        os.utime(probe, ns=(_FS_COARSE_TS_PROBE_NS, _FS_COARSE_TS_PROBE_NS))
+        st2 = probe.lstat()
+        coarse = (st2.st_mtime_ns % 1_000_000 == 0) or (abs(st2.st_mtime_ns - _FS_COARSE_TS_PROBE_NS) >= 1_000_000)
     except OSError:
-        folded = False
+        return True
     finally:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        if created:
+            try:
+                probe.unlink(missing_ok=True)
+            except OSError:
+                pass
+        unregister_staging_path(probe)
+    with _FS_COARSE_TS_GUARD:
+        _FS_COARSE_TS_CACHE[dev] = coarse
+    return coarse
+
+
+def get_volume_capabilities(directory: Path) -> dict[str, bool]:
+    """Dynamically probe independent filesystem capabilities for directory's device, cached per st_dev."""
+    defaults = {
+        "case_insensitive": False,
+        "unicode_normalizing": False,
+        "coarse_timestamps": False,
+        "supports_hardlink": False,
+        "supports_rename_noreplace": False,
+    }
+    try:
+        dev = directory.stat().st_dev
+    except OSError:
+        return defaults
+    with _FS_VOL_CAPS_GUARD:
+        cached = _FS_VOL_CAPS_CACHE.get(dev)
+        if cached is not None:
+            return dict(cached)
+
+    coarse_ts = _fs_is_coarse_timestamp_dev(directory)
+    lower_probe = make_staging_path(directory, ".tfb-tmp-ci-a-")
+    upper_probe = lower_probe.with_name(lower_probe.name.replace("-a-", "-A-"))
+    hl_probe = make_staging_path(directory, ".tfb-tmp-hl-")
+    rn_probe = make_staging_path(directory, ".tfb-tmp-rn-")
+    nfc_probe = make_staging_path(directory, ".tfb-tmp-uni-" + unicodedata.normalize("NFC", "caf\u00e9") + "-")
+    nfd_probe = nfc_probe.with_name(nfc_probe.name.replace(unicodedata.normalize("NFC", "caf\u00e9"), unicodedata.normalize("NFD", "caf\u00e9")))
+
+    folded = False
+    uni_norm = False
+    hardlink_ok = False
+    noreplace_ok = False
+    probe_created = False
+    fd = -1
+    try:
+        fd = os.open(str(lower_probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        fd = -1
+        probe_created = True
         try:
-            lower_probe.unlink(missing_ok=True)
+            folded = os.path.samefile(lower_probe, upper_probe)
+        except OSError:
+            folded = False
+        try:
+            os.link(lower_probe, hl_probe)
+            hardlink_ok = True
+        except OSError:
+            hardlink_ok = False
+        finally:
+            try:
+                hl_probe.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            noreplace_ok = _fs_try_rename_noreplace(lower_probe, rn_probe)
+        except OSError:
+            noreplace_ok = False
+        finally:
+            if noreplace_ok:
+                try:
+                    rn_probe.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        defaults["coarse_timestamps"] = coarse_ts
+        return defaults
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for p in (lower_probe, hl_probe, rn_probe):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        unregister_staging_path(lower_probe)
+        unregister_staging_path(hl_probe)
+        unregister_staging_path(rn_probe)
+
+    u_fd = -1
+    try:
+        u_fd = os.open(str(nfc_probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(u_fd)
+        u_fd = -1
+        try:
+            uni_norm = os.path.samefile(nfc_probe, nfd_probe)
+        except OSError:
+            uni_norm = False
+    except OSError:
+        uni_norm = False
+    finally:
+        if u_fd >= 0:
+            try:
+                os.close(u_fd)
+            except OSError:
+                pass
+        try:
+            nfc_probe.unlink(missing_ok=True)
         except OSError:
             pass
-        unregister_staging_path(lower_probe)
-    with _FS_CASE_FOLD_GUARD:
-        _FS_CASE_FOLD_CACHE[dev] = folded
-    return folded
+        unregister_staging_path(nfc_probe)
+
+    caps = {
+        "case_insensitive": folded,
+        "unicode_normalizing": uni_norm,
+        "coarse_timestamps": coarse_ts,
+        "supports_hardlink": hardlink_ok,
+        "supports_rename_noreplace": noreplace_ok,
+    }
+    if probe_created:
+        with _FS_VOL_CAPS_GUARD:
+            _FS_VOL_CAPS_CACHE[dev] = dict(caps)
+    return caps
 
 
-def _fs_alias_key(name: str, case_insensitive: bool) -> str:
-    if case_insensitive:
-        return unicodedata.normalize("NFD", name).casefold()
-    return name
+def _fs_dir_is_case_insensitive(dest_dir: Path) -> bool:
+    """Dynamically probe whether dest_dir's filesystem folds case, cached per st_dev."""
+    return bool(get_volume_capabilities(dest_dir)["case_insensitive"])
+
+
+def _fs_dir_is_unicode_normalizing(dest_dir: Path) -> bool:
+    """Dynamically probe whether dest_dir's filesystem normalizes Unicode aliases, cached per st_dev."""
+    return bool(get_volume_capabilities(dest_dir)["unicode_normalizing"])
+
+
+def _fs_alias_key(name: str, case_insensitive: bool, unicode_normalizing: bool = False) -> str:
+    out = unicodedata.normalize("NFD", name) if (unicode_normalizing or case_insensitive) else name
+    return out.casefold() if case_insensitive else out
 
 
 def _fs_try_rename_noreplace(src: Path, dest: Path) -> bool:
@@ -925,7 +1132,13 @@ def move_entry_no_clobber(src: Path, dest: Path) -> None:
             raise
 
 
-def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dict[str, object] | None:
+def inspect_entry(
+    root: Path,
+    entry: Path,
+    follow_symlinks: bool = False,
+    *,
+    allow_probe: bool = True,
+) -> dict[str, object] | None:
     """Inspect a filesystem entry using lstat() so symlinks & broken links are handled safely."""
     try:
         lstat_res = entry.lstat()
@@ -940,6 +1153,7 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
     escaped = False
     is_dir = False
     kind = "file"
+    dir_id: str | None = None
     size: int | None = lstat_res.st_size
     mtime = lstat_res.st_mtime
     nlink: int | None = lstat_res.st_nlink if _stat.S_ISREG(mode) else None
@@ -958,6 +1172,8 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
             else:
                 target_stat = resolved.stat()
                 is_dir = _stat.S_ISDIR(target_stat.st_mode)
+                if is_dir:
+                    dir_id = make_dir_id(resolved, target_stat)
                 size = None if is_dir else target_stat.st_size
                 mtime = target_stat.st_mtime
         except OSError:
@@ -966,6 +1182,7 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
     elif _stat.S_ISDIR(mode):
         kind = "dir"
         is_dir = True
+        dir_id = make_dir_id(entry, lstat_res)
         size = None
     elif _stat.S_ISREG(mode):
         kind = "file"
@@ -975,6 +1192,7 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
         kind = "other"
         size = None
 
+    coarse_ts = _fs_is_coarse_timestamp_dev(entry.parent, allow_probe=allow_probe) if kind == "file" else False
     mime = "" if (is_dir or broken or escaped) else guess_mime(entry)
     preview = None if (is_dir or broken or escaped or kind == "other") else preview_kind_for(entry, mime)
     return {
@@ -983,6 +1201,8 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
         "href": web_path_for(root_resolved, entry),
         "kind": kind,
         "is_dir": is_dir,
+        "dir_id": dir_id,
+        "coarse_timestamp": coarse_ts,
         "size": size,
         "size_human": "" if size is None else human_size(size),
         "mtime": mtime,
@@ -993,19 +1213,30 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
         "broken": broken,
         "escaped": escaped,
         "hidden": entry.name.startswith("."),
-        "rev": make_entry_rev(entry, lstat_res),
+        "rev": make_entry_rev(entry, lstat_res, allow_probe=allow_probe),
         "nlink": nlink,
     }
 
 
-def list_directory(root: Path, directory: Path, follow_symlinks: bool = False) -> list[dict[str, object]]:
+def list_directory(
+    root: Path,
+    directory: Path,
+    follow_symlinks: bool = False,
+    *,
+    allow_probe: bool = True,
+) -> list[dict[str, object]]:
     """Return inspected entries for directory, sorted directories-first then name."""
     items: list[dict[str, object]] = []
     with os.scandir(directory) as scanner:
         for dirent in scanner:
             if is_active_staging_path(Path(dirent.path)):
                 continue
-            info = inspect_entry(root, Path(dirent.path), follow_symlinks=follow_symlinks)
+            info = inspect_entry(
+                root,
+                Path(dirent.path),
+                follow_symlinks=follow_symlinks,
+                allow_probe=allow_probe,
+            )
             if info is not None:
                 items.append(info)
     items.sort(key=lambda item: (not bool(item["is_dir"]), str(item["name"]).lower()))
@@ -1020,6 +1251,8 @@ def search_entries(
     max_seconds: float = 2.0,
     follow_symlinks: bool = False,
     include_hidden: bool = True,
+    *,
+    allow_probe: bool = True,
 ) -> tuple[list[dict[str, object]], bool]:
     """Recursively search for entries matching query under start_dir within cooperative time/count bounds.
 
@@ -1061,7 +1294,12 @@ def search_entries(
                     if is_active_staging_path(child_path):
                         continue
                     if needle in dirent.name.lower():
-                        info = inspect_entry(root_resolved, child_path, follow_symlinks=follow_symlinks)
+                        info = inspect_entry(
+                            root_resolved,
+                            child_path,
+                            follow_symlinks=follow_symlinks,
+                            allow_probe=allow_probe,
+                        )
                         if info is not None:
                             results.append(info)
                             if len(results) >= limit:
@@ -1183,13 +1421,14 @@ def plan_move_operations(
     root_resolved = root.resolve()
     dest_resolved = dest_dir.resolve()
     case_insensitive = _fs_dir_is_case_insensitive(dest_resolved)
+    unicode_normalizing = _fs_dir_is_unicode_normalizing(dest_resolved)
     existing_keys: dict[str, str] = {}
     try:
         with os.scandir(dest_resolved) as scanner:
             for dirent in scanner:
                 if is_active_staging_path(Path(dirent.path)):
                     continue
-                existing_keys[_fs_alias_key(dirent.name, case_insensitive)] = dirent.name
+                existing_keys[_fs_alias_key(dirent.name, case_insensitive, unicode_normalizing)] = dirent.name
     except OSError:
         pass
 
@@ -1220,7 +1459,7 @@ def plan_move_operations(
         target = dest_dir / entry.name
         if target == entry:
             continue
-        alias_key = _fs_alias_key(entry.name, case_insensitive)
+        alias_key = _fs_alias_key(entry.name, case_insensitive, unicode_normalizing)
         if target.exists() or target.is_symlink() or alias_key in existing_keys:
             return [], (409, f"'{entry.name}' already exists in destination")
         if alias_key in planned_keys:

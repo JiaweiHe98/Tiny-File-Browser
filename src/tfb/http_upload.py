@@ -14,6 +14,7 @@ from .fs import (
     display_path_for,
     fsync_file_and_parent,
     get_dir_lock,
+    make_dir_id,
     make_staging_path,
     publish_file_no_clobber,
     safe_upload_target,
@@ -37,6 +38,29 @@ class _HttpHardLinkSplitError(OSError):
 
 class _HttpPathConflictError(OSError):
     """Raised when a file or non-directory entry blocks an upload parent or empty-dir path."""
+
+
+class _HttpDestChangedError(OSError):
+    """Raised when the upload destination directory identity changes before commit."""
+
+    def __init__(self, current_dest_id: str = "") -> None:
+        super().__init__("destination folder changed on disk; upload stopped")
+        self.current_dest_id = current_dest_id
+
+
+def _http_verify_dest_id(target: Path, pinned_dest_id: str) -> None:
+    """Raise _HttpDestChangedError if target no longer exists as the pinned directory identity."""
+    if not pinned_dest_id:
+        return
+    try:
+        st = target.stat()
+    except OSError as exc:
+        raise _HttpDestChangedError("") from exc
+    if not _stat.S_ISDIR(st.st_mode):
+        raise _HttpDestChangedError("")
+    cur_id = make_dir_id(target, st)
+    if cur_id != pinned_dest_id:
+        raise _HttpDestChangedError(cur_id)
 
 
 def _http_ensure_upload_parent(
@@ -86,11 +110,19 @@ class _HttpUploadMixin:
         destination: Path,
         conflict: str,
         break_hard_links: bool = False,
+        dest_root: Path | None = None,
+        pinned_dest_id: str = "",
     ) -> Path | None:
         """Move temp upload file into final destination respecting conflict policy and no-clobber guarantees."""
         if conflict == "overwrite":
             try:
                 with get_dir_lock(destination.parent):
+                    if dest_root is not None and pinned_dest_id:
+                        try:
+                            _http_verify_dest_id(dest_root, pinned_dest_id)
+                        except _HttpDestChangedError:
+                            tmp_path.unlink(missing_ok=True)
+                            raise
                     orig_mode: int | None = None
                     try:
                         dest_lstat = destination.lstat()
@@ -110,6 +142,17 @@ class _HttpUploadMixin:
                     return destination
             finally:
                 unregister_staging_path(tmp_path)
+        if dest_root is not None and pinned_dest_id:
+            try:
+                with get_dir_lock(destination.parent):
+                    try:
+                        _http_verify_dest_id(dest_root, pinned_dest_id)
+                    except _HttpDestChangedError:
+                        tmp_path.unlink(missing_ok=True)
+                        raise
+                    return publish_file_no_clobber(tmp_path, destination, conflict=conflict)
+            finally:
+                unregister_staging_path(tmp_path)
         return publish_file_no_clobber(tmp_path, destination, conflict=conflict)
 
     def upload_files(self, target: Path, conflict: str = "rename") -> None:
@@ -119,12 +162,37 @@ class _HttpUploadMixin:
             return
         if conflict not in ("rename", "overwrite", "skip"):
             conflict = "rename"
+        expected_dest_id = self.headers.get("X-TFB-Dest-Id", "").strip()
+        try:
+            cur_dest_id = make_dir_id(target)
+        except (OSError, ValueError):
+            self.send_json({"ok": False, "error": "uploads must target a folder"}, HTTPStatus.BAD_REQUEST)
+            return
+        if expected_dest_id and expected_dest_id != cur_dest_id:
+            self.close_connection = True
+            self.send_json(
+                {
+                    "ok": False,
+                    "code": "dest_changed",
+                    "error": "destination folder changed on disk; upload stopped",
+                    "current_dest_id": cur_dest_id,
+                },
+                HTTPStatus.CONFLICT,
+            )
+            return
+        pinned_dest_id = expected_dest_id or cur_dest_id
         break_hard_links = self.headers.get("X-TFB-Break-Hard-Links", "").strip().lower() in ("1", "true", "yes")
 
         content_type = self.headers.get("Content-Type", "")
         raw_filename_header = self.headers.get("X-TFB-Filename")
         if raw_filename_header is not None and "multipart/form-data" not in content_type.lower():
-            self._upload_raw_single_file(target, unquote(raw_filename_header), conflict, break_hard_links=break_hard_links)
+            self._upload_raw_single_file(
+                target,
+                unquote(raw_filename_header),
+                conflict,
+                break_hard_links=break_hard_links,
+                pinned_dest_id=pinned_dest_id,
+            )
             return
 
         boundary = parse_content_type_boundary(content_type)
@@ -204,12 +272,18 @@ class _HttpUploadMixin:
                                             dir_results.append({"path": rem_rel, "status": "unattempted"})
                                         raise _HttpPathConflictError(msg)
                                     try:
+                                        _http_verify_dest_id(target, pinned_dest_id)
                                         _http_ensure_upload_parent(dir_target.parent, target, touched_dirs)
                                         dir_target.mkdir(parents=False, exist_ok=True)
                                         disp_dir = display_path_for(self.root, dir_target)
                                         created_dirs.append(disp_dir)
                                         dir_results.append({"path": disp_dir, "status": "created"})
                                         touched_dirs.add(dir_target.parent)
+                                    except _HttpDestChangedError:
+                                        dir_results.append({"path": rel_dir_str, "status": "failed", "error": "destination folder changed on disk; upload stopped"})
+                                        for rem_rel, _rem_tgt in validated_dirs[idx + 1 :]:
+                                            dir_results.append({"path": rem_rel, "status": "unattempted"})
+                                        raise
                                     except _HttpPathConflictError as exc:
                                         dir_results.append({"path": rel_dir_str, "status": "failed", "error": str(exc)})
                                         for rem_rel, _rem_tgt in validated_dirs[idx + 1 :]:
@@ -228,6 +302,7 @@ class _HttpUploadMixin:
                         done = reader.stream_part_to(NullWriter())
                         continue
 
+                    _http_verify_dest_id(target, pinned_dest_id)
                     if conflict == "skip" and (destination.exists() or destination.is_symlink()):
                         done = reader.stream_part_to(NullWriter())
                         skipped.append(display_path_for(self.root, destination))
@@ -248,6 +323,8 @@ class _HttpUploadMixin:
                             destination,
                             conflict,
                             break_hard_links=break_hard_links,
+                            dest_root=target,
+                            pinned_dest_id=pinned_dest_id,
                         )
                         if final_dest is not None:
                             saved.append(display_path_for(self.root, final_dest))
@@ -266,6 +343,23 @@ class _HttpUploadMixin:
                             pass
                         unregister_staging_path(tmp_path)
                         raise
+            except _HttpDestChangedError as exc:
+                self.close_connection = True
+                self.send_json(
+                    {
+                        "ok": False,
+                        "code": "dest_changed",
+                        "error": str(exc),
+                        "current_dest_id": exc.current_dest_id,
+                        "saved": saved,
+                        "skipped": skipped,
+                        "created_dirs": created_dirs,
+                        "dir_results": dir_results,
+                        "count": len(saved),
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return
             except _HttpPathConflictError as exc:
                 self.close_connection = True
                 self.send_json(
@@ -350,6 +444,7 @@ class _HttpUploadMixin:
         raw_filename: str,
         conflict: str,
         break_hard_links: bool = False,
+        pinned_dest_id: str = "",
     ) -> None:
         """Fast atomic raw-body single-file upload (no multipart framing overhead)."""
         length = self._parse_content_length()
@@ -386,6 +481,7 @@ class _HttpUploadMixin:
         self._begin_transfer()
         try:
             try:
+                _http_verify_dest_id(target, pinned_dest_id)
                 _http_ensure_upload_parent(destination.parent, target, touched_dirs)
                 tmp_path = make_staging_path(destination.parent)
                 remaining = length
@@ -405,7 +501,16 @@ class _HttpUploadMixin:
                     destination,
                     conflict,
                     break_hard_links=break_hard_links,
+                    dest_root=target,
+                    pinned_dest_id=pinned_dest_id,
                 )
+            except _HttpDestChangedError as exc:
+                self.close_connection = True
+                self.send_json(
+                    {"ok": False, "code": "dest_changed", "error": str(exc), "current_dest_id": exc.current_dest_id},
+                    HTTPStatus.CONFLICT,
+                )
+                return
             except _HttpPathConflictError as exc:
                 self.close_connection = True
                 self.send_json({"ok": False, "code": "path_conflict", "error": str(exc)}, HTTPStatus.CONFLICT)

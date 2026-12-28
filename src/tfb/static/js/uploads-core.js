@@ -1,9 +1,19 @@
 // ---- File Mutations, Single Download & Smart Bulk Archive Download ----
 
 function copyCurlCommand(entry) {
-    const url = window.location.origin + "/_tfb/download" + entry.href;
-    const safeName = entry.name.replace(/'/g, "'\\''");
-    copyText(`curl -fL -C - -o '${safeName}' '${url}'`, "Copied curl command");
+    const url = (window.location.origin + "/_tfb/download" + entry.href).replace(/'/g, "'\\''");
+    const safeName = String(entry.name || "download").replace(/'/g, "'\\''");
+    const cmd = `(f='./${safeName}'; [ ! -e "$f" ] && [ ! -L "$f" ] || { echo "Refusing to overwrite existing file: $f" >&2; exit 1; }; t="$(mktemp './.tfb-curl-XXXXXX')" || exit 1; curl -fL -o "$t" '${url}' || { rc=$?; rm -f "$t"; exit "$rc"; }; [ ! -e "$f" ] && [ ! -L "$f" ] || { rm -f "$t"; echo "Refusing to overwrite existing file: $f" >&2; exit 1; }; (ln "$t" "$f" 2>/dev/null && rm -f "$t") || { [ ! -e "$f" ] && [ ! -L "$f" ] && mv "$t" "$f"; } || { rc=$?; rm -f "$t"; exit "$rc"; })`;
+    copyText(cmd, "Copied curl command");
+}
+
+async function _resolveCoarseFileRev(item) {
+    if (!item || !item.path) return "";
+    if (item.coarse_timestamp && item.kind === "file" && typeof item.size === "number" && item.size > 2097152) {
+        const chk = await apiGet("/_tfb/api/checksum?path=" + encodeURIComponent(item.path));
+        return chk.rev || item.rev || "";
+    }
+    return item.rev || "";
 }
 
 async function createFolder() {
@@ -24,6 +34,13 @@ async function createFolder() {
 }
 
 async function renameEntry(entry) {
+    let expectedRev = entry.rev || "";
+    try {
+        expectedRev = await _resolveCoarseFileRev(entry);
+    } catch (err) {
+        toast(err.message || "Failed to verify file before rename", "error");
+        return;
+    }
     const newName = await openPrompt({
         title: "Rename",
         label: "New name:",
@@ -35,7 +52,7 @@ async function renameEntry(entry) {
         await apiPost("/_tfb/api/rename", {
             path: entry.path,
             new_name: newName,
-            expected_rev: entry.rev || "",
+            expected_rev: expectedRev,
             expected_kind: entry.kind || "",
         });
         toast("Renamed to " + newName, "ok");
@@ -71,13 +88,19 @@ function applyBatchResults(results) {
 async function deleteEntries(paths, entryOrLabel) {
     if (!paths.length) return;
     const expected = {};
-    for (const p of paths) {
-        const item = (paths.length === 1 && entryOrLabel && typeof entryOrLabel === "object")
-            ? entryOrLabel
-            : resolveEntry(p);
-        if (item && (item.kind || item.rev)) {
-            expected[p] = { kind: item.kind || "", rev: item.rev || "" };
+    try {
+        for (const p of paths) {
+            const item = (paths.length === 1 && entryOrLabel && typeof entryOrLabel === "object")
+                ? entryOrLabel
+                : resolveEntry(p);
+            if (item && (item.kind || item.rev)) {
+                const resolvedRev = await _resolveCoarseFileRev(item);
+                expected[p] = { kind: item.kind || "", rev: resolvedRev };
+            }
         }
+    } catch (err) {
+        toast(err.message || "Failed to verify selection before delete", "error");
+        return;
     }
     let title;
     let message;
@@ -98,6 +121,7 @@ async function deleteEntries(paths, entryOrLabel) {
         } else if (item && item.kind === "dir") {
             title = "Delete Folder";
             message = `Delete folder "${name}" and all of its contents permanently?`;
+            hint = "Deletes this folder recursively, including all descendants present at execution time (even items added since the list loaded). This action cannot be undone.";
         } else if (item && item.kind === "file") {
             title = "Delete File";
             message = `Delete "${name}" permanently?`;
@@ -113,7 +137,7 @@ async function deleteEntries(paths, entryOrLabel) {
         title = `Delete ${paths.length} Items`;
         message = `Delete ${paths.length} selected items permanently?`;
         if (hasDir) {
-            hint = "Folders will be deleted recursively. This action cannot be undone.";
+            hint = "Folders will be deleted recursively, including all descendants present at execution time (even items added since the list loaded). This action cannot be undone.";
         }
     }
     const visibleSet = new Set(getVisibleEntries().map((e) => e.path));

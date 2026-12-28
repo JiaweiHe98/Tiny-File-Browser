@@ -62,27 +62,31 @@ All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confineme
 | Method | Endpoint | Guards | Purpose |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/_tfb/api/info` | Auth | Server metadata (`version`, `hostname`, `read_only`, `follow_symlinks`, limits, disk usage) |
-| `GET` | `/_tfb/api/list?path=/...&include_info=0\|1` | Auth, Browse | `lstat`-safe directory entries, breadcrumbs, parent, disk usage, `watch_backend`/`watch_freshness`, optional coalesced `info` |
+| `GET` | `/_tfb/api/list?path=/...&include_info=0\|1` | Auth, Browse | `lstat`-safe directory entries (with `dir_id` on dirs and `coarse_timestamp` on files), `dir_id`/`parent_dir_id`/`breadcrumb_dir_ids`, breadcrumbs, parent, disk usage, `watch_backend`/`watch_freshness`, optional coalesced `info` |
 | `GET` | `/_tfb/api/search?path=/...&q=...&include_hidden=0\|1` | Auth, Browse | Incremental `scandir` recursive case-insensitive search (defaults `include_hidden=1`; cooperative soft syscall deadline) |
-| `GET` | `/_tfb/api/checksum?path=/...` | Auth, Browse | On-demand SHA-256 hex digest |
+| `GET` | `/_tfb/api/checksum?path=/...` | Auth, Browse | On-demand SHA-256 hex digest and 7-colon content-bound `rev` |
 | `GET` | `/_tfb/api/exif?path=/...` | Auth, Browse | Lazy pure-stdlib EXIF metadata & image dimensions |
 | `GET` | `/_tfb/api/thumb?path=/...` | Auth, Browse | Lazy IFD1 JPEG thumbnail (`200 image/jpeg` + `ETag`/`304`, `nosniff`, `CSP: default-src 'none'`; `204` if absent) |
 | `GET` | `/_tfb/api/diff?a=/...&b=/...` | Auth, Browse (both sides) | Pure-stdlib diff (`text`/`binary`/`image`, single-fd stability checks, `verdict`, `patch_exportable`, `trailing_nl_hunk`, `rev_a`/`rev_b` gap-slice `409 file_changed`) |
-| `GET` | `/_tfb/api/text?path=/...&tail=0\|1&snippet=0\|1&mode=edit` | Auth, Browse | Safe UTF-8 preview (`snippet=1` caps `<= 1,024 B`, `<= 10` lines) or full-file strict UTF-8 `mode=edit` (`<= 2 MiB`, content-hashed `rev`, blocks leaf symlinks) |
-| `POST` | `/_tfb/api/save` | Auth, CSRF, Writable, Entry | Atomic UTF-8 text save with strict `428`/`409` `expected_rev` precondition, `O_NOFOLLOW`, and ancestor `(st_dev, st_ino)` checks |
-| `POST` | `/_tfb/api/mkdir` | Auth, CSRF, Writable, Entry | Create folder (`{"path", "name"}`) |
-| `POST` | `/_tfb/api/rename` | Auth, CSRF, Writable, Entry | Symlink-safe rename with strict `428`/`409` preconditions and hard-link sibling conflict detection |
-| `POST` | `/_tfb/api/move` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated move with strict `428`/`409` `expected` preconditions and no-clobber publication |
-| `POST` | `/_tfb/api/copy` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated copy (Pass-1 nested-FIFO scan, staging auto-rename) |
-| `POST` | `/_tfb/api/delete` | Auth, CSRF, Writable, Entry | Batch symlink-safe delete with strict `428`/`409` `expected` preconditions |
-| `POST` | `/_tfb/api/upload?path=/...&conflict=rename\|overwrite\|skip` | Auth, CSRF, Writable, Entry | Atomic raw single-file (`X-TFB-Filename`) or multipart upload (incl. `empty_dirs`); strict POSIX `/` separator rejecting literal `\` with `400` |
+| `GET` | `/_tfb/api/text?path=/...&tail=0\|1&snippet=0\|1&mode=edit` | Auth, Browse | Safe UTF-8 preview (`snippet=1` caps `<= 1,024 B`, `<= 10` lines; `can_load_full_edit` signals eligibility to attempt `mode=edit`, not guaranteed UTF-8 validity; 7-colon content `rev` emitted only when `editable=true`) or full-file strict UTF-8 `mode=edit` (`<= 2 MiB`, content-hashed `rev`, blocks leaf symlinks) |
+| `POST` | `/_tfb/api/save` | Auth, CSRF, Writable, Entry | Atomic UTF-8 text save with `428`/`409` `expected_rev` precondition (rejecting quoted ETags with `409 etag_not_revision` and metadata tokens on `> max_preview_bytes` or coarse-timestamp volumes), `O_NOFOLLOW`, ancestor `(st_dev, st_ino)` checks, best-effort `fcntl.flock`, and final pre-`os.replace()` full `stat` + SHA-256 re-verification |
+| `POST` | `/_tfb/api/mkdir` | Auth, CSRF, Writable, Entry | Create folder (`{"path", "name"}`); rejects leading/trailing whitespace with `400` |
+| `POST` | `/_tfb/api/rename` | Auth, CSRF, Writable, Entry | Symlink-safe rename with `428`/`409` preconditions (content-bound on coarse-timestamp volumes `<= 2 MiB`, `409 coarse_timestamp_unverifiable` above cutoff without content `rev`), rejects leading/trailing whitespace (`400`) and quoted ETags (`409 etag_not_revision`) |
+| `POST` | `/_tfb/api/move` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated move with independent case-folding & Unicode-normalization checks, `expected_dest_id` (`409 dest_changed`), locked per-item Pass-2 source/dest revalidation (`completed` / `conflict` / `unattempted`), and no-clobber publication |
+| `POST` | `/_tfb/api/copy` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated copy (Pass-1 nested-FIFO scan, staging auto-rename), verifying source `expected` preconditions before tree scan and `expected_dest_id` before each item and publication |
+| `POST` | `/_tfb/api/delete` | Auth, CSRF, Writable, Entry | Batch symlink-safe delete with `428`/`409` preconditions (coarse-timestamp aware). Folder deletion verifies root identity and removes all descendants present at execution time (including items added after listing; disclosed in UI) |
+| `POST` | `/_tfb/api/upload?path=/...&conflict=rename\|overwrite\|skip` | Auth, CSRF, Writable, Entry | Atomic raw single-file (`X-TFB-Filename`) or multipart upload (incl. `empty_dirs`) with `X-TFB-Dest-Id` directory identity check (`409 dest_changed`); strict POSIX `/` separator rejecting literal `\` and leading/trailing segment whitespace with `400` |
 | `POST` | `/_tfb/api/archive` | **Auth, CSRF** *(read-only-safe exception)* | Zero-temp-disk streaming archive for multi-selected `paths` using `build_archive_basename()` and dual `Content-Disposition` headers |
-| `GET`/`HEAD` | `/_tfb/download/<path>` | Auth, Browse | Attachment download with `Accept-Ranges`, `206`/`416`, `ETag`/`304`, strong `If-Match` (`412`), `If-Range`, and POSIX `os.sendfile()` |
-| `GET`/`HEAD` | `/_tfb/raw/<path>` | Auth, Browse | Inline preview with `Range`, strong `If-Match` (`412`), and strict CSP sandbox |
+| `GET`/`HEAD` | `/_tfb/download/<path>` | Auth, Browse | Attachment download with `Accept-Ranges`, `206`/`416`, strong content-hashed `ETag` (`<= 2 MiB`) / weak `W/` `ETag` (`> 2 MiB`, blocking `304`/`If-Match` `412`/`If-Range` `206` metadata-only reuse), and POSIX `os.sendfile()` |
+| `GET`/`HEAD` | `/_tfb/raw/<path>` | Auth, Browse | Inline preview with `Range`, strong `If-Match` (`412`), weak `W/` `ETag` (`> 2 MiB`), and strict CSP sandbox |
 | `GET`/`HEAD` | `/_tfb/archive/<path>?format=zip\|tar&compress=0\|1` | Auth, Browse | Chunked streaming archive with dual `Content-Disposition` (`filename` + RFC 5987 `filename*`) |
 | `GET` | `/_tfb/ws` | Auth | Scoped RFC 6455 live-sync WebSocket (`hello` with `watch_backend`/`watch_entry_limit`, `watch` / `watch_status`, `changed`, Ping/Pong) |
 
 > **Intentional Read-Only Exception (`POST /_tfb/api/archive`):** In `src/tfb/http_handler.py:161-166`, `_route_post()` dispatches `POST /_tfb/api/archive` after `_check_auth()` and `_check_csrf()` **before** `_check_writable()`, because creating a streaming archive does not mutate disk and multi-file downloads must stay usable under `--read-only`.
+
+> **`Copy curl command` Safety Contract (`C03`):** The UI emits a non-clobbering POSIX shell command (`curl -fL -o` to a `mktemp` file + no-clobber commit via `ln`+`rm` or guarded `mv`) instead of blind `-C -`, preventing unrelated local prefix splicing and `416` exit-`0` false success.
+
+> **Plan A Wave 1a Transition Note:** During `Wave 1a`, missing `expected_kind` (`rename`/`move`/`delete`), missing `expected` (`copy`), missing `expected_dest_id` (`move`/`copy`), missing `X-TFB-Dest-Id` (`upload`), and 6-colon metadata `rev` on fine-timestamp `api_save_text` (`<= max_preview_bytes`) remain temporarily accepted for existing test callers until `Wave 1b` upgrades them and `Wave 1c` locks strict `428`/`409`. Supplied values are always strictly enforced.
 
 ---
 
