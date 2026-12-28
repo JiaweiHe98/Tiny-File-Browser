@@ -472,6 +472,128 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                     self.assertEqual(p_dev.get("code"), exp_code, label)
                     self.assertEqual(p_bun.get("code"), exp_code, label)
 
+    def test_v224_wave3_dev_vs_bundle_parity(self) -> None:
+        import http.client
+        from tfb import config as tfb_config
+        from tfb import diff as tfb_diff
+        from tfb import fs as tfb_fs
+        from tfb import http_handler as tfb_http_handler
+        from tfb import server as tfb_server
+        from tfb import watcher as tfb_watcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hd = root / ".hidden"
+            hd.mkdir()
+            (hd / "q_hid.txt").write_text("h", encoding="utf-8")
+            (root / "q_vis.txt").write_text("v", encoding="utf-8")
+            cr_a = root / "cr_a.txt"
+            cr_b = root / "cr_b.txt"
+            cr_a.write_bytes(b"a\rb\r")
+            cr_b.write_bytes(b"a\rc\r")
+            tnl_a = root / "tnl_a.txt"
+            tnl_b = root / "tnl_b.txt"
+            tnl_a.write_bytes(b"one\ntwo\n")
+            tnl_b.write_bytes(b"one\ntwo")
+            lossy_a = root / "lossy_a.txt"
+            lossy_b = root / "lossy_b.txt"
+            lossy_a.write_bytes(b"x\n" * 4200 + b"\xff\xfe\n")
+            lossy_b.write_bytes(b"x\n" * 4200 + b"\xff\xfd\n")
+
+            for inc in (False, True):
+                d_res, d_tr = tfb_fs.search_entries(root, root, "q_", include_hidden=inc)
+                b_res, b_tr = BUNDLE.search_entries(root, root, "q_", include_hidden=inc)
+                self.assertEqual(d_tr, b_tr)
+                self.assertEqual([r["path"] for r in d_res], [r["path"] for r in b_res])
+
+            for pa, pb in ((cr_a, cr_b), (tnl_a, tnl_b), (lossy_a, lossy_b)):
+                dd = tfb_diff.compute_file_diff(root, pa, pb)
+                bd = BUNDLE.compute_file_diff(root, pa, pb)
+                for key in ("verdict", "patch_exportable", "patch_block_reason", "lossy_decode", "trailing_nl_hunk"):
+                    self.assertEqual(dd[key], bd[key], (pa.name, key))
+                self.assertEqual(dd["a"]["eol"], bd["a"]["eol"])
+                self.assertEqual(dd["a"]["rev"], bd["a"]["rev"])
+                self.assertEqual(dd["b"]["rev"], bd["b"]["rev"])
+
+            with self.assertRaises(tfb_diff.DiffFileChangedError):
+                tfb_diff.slice_diff_gap(tnl_a, tnl_b, (0, 1), (0, 1), expected_rev_a="bad")
+            with self.assertRaises(BUNDLE.DiffFileChangedError):
+                BUNDLE.slice_diff_gap(tnl_a, tnl_b, (0, 1), (0, 1), expected_rev_a="bad")
+
+            dw = tfb_watcher.DirectoryWatcher(root, lambda _a, _p: None, force_polling=True)
+            bw = BUNDLE.DirectoryWatcher(root, lambda _a, _p: None, force_polling=True)
+            dw.start()
+            bw.start()
+            try:
+                self.assertEqual(dw.set_client_watch("x", "/"), bw.set_client_watch("x", "/"))
+            finally:
+                dw.stop()
+                bw.stop()
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root_dir: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root_dir, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _get(hp: tuple[str, int], path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection(hp[0], hp[1], timeout=5)
+            try:
+                conn.request("GET", path, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            rd = Path(d_dev).resolve()
+            rb = Path(d_bun).resolve()
+            for r in (rd, rb):
+                (r / ".hid").mkdir()
+                (r / ".hid" / "s_h.txt").write_text("h", encoding="utf-8")
+                (r / "s_v.txt").write_text("hello\nworld\n", encoding="utf-8")
+                (r / "s_w.txt").write_text("hello\nworld\n", encoding="utf-8")
+            dhp = _spawn(tfb_config, tfb_server, tfb_http_handler, rd)
+            bhp = _spawn(BUNDLE, BUNDLE, BUNDLE, rb)
+
+            sd, _, bd = _get(dhp, "/_tfb/api/list?path=/")
+            sb, _, bb = _get(bhp, "/_tfb/api/list?path=/")
+            self.assertEqual((sd, sb), (200, 200))
+            jd, jb = json.loads(bd), json.loads(bb)
+            self.assertEqual(jd["watch_backend"], jb["watch_backend"])
+            self.assertEqual(jd["watch_freshness"], jb["watch_freshness"])
+
+            sd, _, bd = _get(dhp, "/_tfb/api/search?path=/&q=s_&include_hidden=0")
+            sb, _, bb = _get(bhp, "/_tfb/api/search?path=/&q=s_&include_hidden=0")
+            self.assertEqual((sd, sb), (200, 200))
+            self.assertEqual([e["path"] for e in json.loads(bd)["entries"]], [e["path"] for e in json.loads(bb)["entries"]])
+
+            sd, _, bd = _get(dhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt")
+            sb, _, bb = _get(bhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt")
+            self.assertEqual((sd, sb), (200, 200))
+            jdd, jdb = json.loads(bd), json.loads(bb)
+            self.assertEqual(jdd["verdict"], jdb["verdict"])
+            self.assertEqual(jdd["patch_exportable"], jdb["patch_exportable"])
+            self.assertEqual(bool(jdd["a"]["rev"]), bool(jdb["a"]["rev"]))
+
+            sd, _, bd = _get(dhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt&slice_a=0:1&slice_b=0:1&rev_a=stale")
+            sb, _, bb = _get(bhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt&slice_a=0:1&slice_b=0:1&rev_a=stale")
+            self.assertEqual((sd, sb), (409, 409))
+            self.assertEqual(json.loads(bd)["code"], json.loads(bb)["code"])
+
+            sd, _, _ = _get(dhp, "/_tfb/raw/s_v.txt", headers={"If-Match": '"wrong"'})
+            sb, _, _ = _get(bhp, "/_tfb/raw/s_v.txt", headers={"If-Match": '"wrong"'})
+            self.assertEqual((sd, sb), (412, 412))
+
 
 class ApiErrorAndEdgeCaseTests(ServerCase):
     def test_get_head_direct_file_empty_file_and_errors(self) -> None:
