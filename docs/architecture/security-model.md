@@ -1,6 +1,6 @@
 # Security Model & Trust Boundary
 
-> **Baseline:** `v2.2.3`  
+> **Baseline:** `v2.2.4`  
 > **Scope:** Plain-HTTP over VPN trust boundary, network binding, two-tier symlink confinement, CSRF, token auth, read-only enforcement, sandboxing, atomic writes, and zero-outbound-network guarantees.
 
 ---
@@ -29,7 +29,7 @@ Tiny File Browser intentionally serves **plain HTTP**; transport encryption is d
 4. **Optional access token (`--token`):** Constant-time `hmac.compare_digest` check supporting `?token=...` (sets `HttpOnly; SameSite=Lax; Path=/` cookie `tfb_token` and `302`-redirects to strip the query parameter), `Authorization: Bearer`, and `X-TFB-Token`. Auth checks always execute **before** shell `ETag`/`304` revalidation and before `/_tfb/api/exif`, `/_tfb/api/thumb`, `/_tfb/api/diff`, and `/_tfb/api/text?snippet=1`.
 5. **Read-only mode (`--read-only`):** Hard-blocks all mutating endpoints with `403` and hides write controls in the UI. The single intentional `POST` exception is `POST /_tfb/api/archive` (`src/tfb/http_handler.py:161-166`), which enforces `_check_auth()` and `_check_csrf()` and streams a read-only archive without touching disk.
 6. **Sandboxed inline previews (`/_tfb/raw/*`, `/_tfb/api/thumb`):** Emits `X-Content-Type-Options: nosniff` and strict `Content-Security-Policy` (`sandbox` for `.html`/`.htm`/`.svg`/`.xml`; `default-src 'none'` for thumbnails) so uploaded files cannot execute scripts in the app origin.
-7. **Atomic writes & 2-pass validated batches:** Uploads and inline text saves write to hidden `.tfb-tmp-<rand>` sibling files and commit via `os.replace()`, unlinking temp files on error or abort. Move and Copy run atomic 2-pass planning (`plan_move_operations()`, `plan_copy_operations()`) before mutating disk so partial failures never corrupt directory state.
+7. **Precondition-locked atomic writes & strict upload paths:** Mutating endpoints (`/save`, `/rename`, `/move`, `/delete`, legacy `?action=rename|delete`) require identity/revision preconditions (`428` when missing/blank, `409` on mismatch), refuse inline editing through leaf symlinks, verify `O_NOFOLLOW` + ancestor `(st_dev, st_ino)` on regular-file saves, and commit via registered `.tfb-tmp-*` sibling files with kernel no-clobber publication (`renameat2` `RENAME_NOREPLACE` / hard-link fallback). Move and Copy run order-independent 2-pass validation (`plan_move_operations()`, `plan_copy_operations()`) before mutating disk; uploads enforce `/` as the sole relative separator and reject literal `\` with `400 Bad Request` prior to disk writes.
 8. **Zero-runtime-dependency auditable backend:** Runtime Python stays 100% standard library and readable in `file_browser.py` (only docstrings and full-line comments are stripped at build time; identifiers are never mangled).
 9. **Zero external CDN / zero outbound browser calls:** Frontend assets contain zero external script, font, stylesheet, or API URLs and never initiate non-loopback network requests. Static scanners allowlist only W3C XML/SVG namespace URIs (`http://www.w3.org/2000/svg`, `http://www.w3.org/1999/xlink`, `http://www.w3.org/1999/xhtml`), which are XML identifiers rather than network calls.
 

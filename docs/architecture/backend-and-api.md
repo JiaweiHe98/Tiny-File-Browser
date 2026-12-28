@@ -1,6 +1,6 @@
 # Backend Modules & HTTP/WS API Specification
 
-> **Baseline:** `v2.2.3`  
+> **Baseline:** `v2.2.4`  
 > **Scope:** Exact 19-module backend inventory under `src/tfb/`, flat bundled namespace rules, HTTP/1.1 transport/caching, complete `/_tfb/*` endpoint contract, and WebSocket / filesystem watcher lifecycle.
 
 ---
@@ -68,14 +68,14 @@ All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confineme
 | `GET` | `/_tfb/api/exif?path=/...` | Auth, Browse | Lazy pure-stdlib EXIF metadata & image dimensions |
 | `GET` | `/_tfb/api/thumb?path=/...` | Auth, Browse | Lazy IFD1 JPEG thumbnail (`200 image/jpeg` + `ETag`/`304`, `nosniff`, `CSP: default-src 'none'`; `204` if absent) |
 | `GET` | `/_tfb/api/diff?a=/...&b=/...` | Auth, Browse (both sides) | Pure-stdlib diff (`text`/`binary`/`image`, single-fd stability checks, `verdict`, `patch_exportable`, `trailing_nl_hunk`, `rev_a`/`rev_b` gap-slice `409 file_changed`) |
-| `GET` | `/_tfb/api/text?path=/...&tail=0\|1&snippet=0\|1` | Auth, Browse | Safe UTF-8 head/tail preview (`snippet=1` caps at `<= 1,024 B`, `<= 10` lines) with binary detection |
-| `POST` | `/_tfb/api/save` | Auth, CSRF, Writable, Entry | Atomic UTF-8 text save (`{"path", "content"}`) |
+| `GET` | `/_tfb/api/text?path=/...&tail=0\|1&snippet=0\|1&mode=edit` | Auth, Browse | Safe UTF-8 preview (`snippet=1` caps `<= 1,024 B`, `<= 10` lines) or full-file strict UTF-8 `mode=edit` (`<= 2 MiB`, content-hashed `rev`, blocks leaf symlinks) |
+| `POST` | `/_tfb/api/save` | Auth, CSRF, Writable, Entry | Atomic UTF-8 text save with strict `428`/`409` `expected_rev` precondition, `O_NOFOLLOW`, and ancestor `(st_dev, st_ino)` checks |
 | `POST` | `/_tfb/api/mkdir` | Auth, CSRF, Writable, Entry | Create folder (`{"path", "name"}`) |
-| `POST` | `/_tfb/api/rename` | Auth, CSRF, Writable, Entry | Symlink-safe rename (`{"path", "new_name"}`) |
-| `POST` | `/_tfb/api/move` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated move (`{"sources": [...], "destination"}`) |
-| `POST` | `/_tfb/api/copy` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated copy (`{"sources": [...], "destination"}`) |
-| `POST` | `/_tfb/api/delete` | Auth, CSRF, Writable, Entry | Batch symlink-safe delete (`{"paths": [...]}`) |
-| `POST` | `/_tfb/api/upload?path=/...&conflict=rename\|overwrite\|skip` | Auth, CSRF, Writable, Entry | Atomic raw single-file (`X-TFB-Filename`) or multipart upload (incl. `empty_dirs`) |
+| `POST` | `/_tfb/api/rename` | Auth, CSRF, Writable, Entry | Symlink-safe rename with strict `428`/`409` preconditions and hard-link sibling conflict detection |
+| `POST` | `/_tfb/api/move` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated move with strict `428`/`409` `expected` preconditions and no-clobber publication |
+| `POST` | `/_tfb/api/copy` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated copy (Pass-1 nested-FIFO scan, staging auto-rename) |
+| `POST` | `/_tfb/api/delete` | Auth, CSRF, Writable, Entry | Batch symlink-safe delete with strict `428`/`409` `expected` preconditions |
+| `POST` | `/_tfb/api/upload?path=/...&conflict=rename\|overwrite\|skip` | Auth, CSRF, Writable, Entry | Atomic raw single-file (`X-TFB-Filename`) or multipart upload (incl. `empty_dirs`); strict POSIX `/` separator rejecting literal `\` with `400` |
 | `POST` | `/_tfb/api/archive` | **Auth, CSRF** *(read-only-safe exception)* | Zero-temp-disk streaming archive for multi-selected `paths` using `build_archive_basename()` and dual `Content-Disposition` headers |
 | `GET`/`HEAD` | `/_tfb/download/<path>` | Auth, Browse | Attachment download with `Accept-Ranges`, `206`/`416`, `ETag`/`304`, strong `If-Match` (`412`), `If-Range`, and POSIX `os.sendfile()` |
 | `GET`/`HEAD` | `/_tfb/raw/<path>` | Auth, Browse | Inline preview with `Range`, strong `If-Match` (`412`), and strict CSP sandbox |

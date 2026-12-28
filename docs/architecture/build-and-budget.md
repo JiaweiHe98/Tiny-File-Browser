@@ -1,6 +1,6 @@
 # Build Pipeline, Artifact Budgets & Waiver Policy
 
-> **Baseline:** `v2.2.3`  
+> **Baseline:** `v2.2.4`  
 > **Single Machine-Readable Source of Truth:** [budgets.json](budgets.json) and [../waivers.json](../waivers.json)
 
 ---
@@ -30,14 +30,16 @@ To prevent unit confusion across build stats, tests, and Antigravity context lim
 
 All numeric limits below mirror the canonical values in [budgets.json](budgets.json):
 
-### 2.1 Artifact Size Ceilings & Measured `v2.2.3` Baseline
+### 2.1 Artifact Size Ceilings & Measured `v2.2.4` Baseline
 
-| Metric | `budgets.json` Key | Enforced Ceiling | `v2.2.3` Measured | Headroom |
+*(Ceilings reflect Human-approved `WAIVER-v2.2.4-01` and `WAIVER-v2.2.4-02` in [../waivers.json](../waivers.json).)*
+
+| Metric | `budgets.json` Key | Enforced Ceiling | `v2.2.4` Measured | Headroom |
 | :--- | :--- | :---: | :---: | :---: |
-| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 276,480 B` (`270 KiB`) | `259,335 B` (`253.3 KiB`, `5,693 lines`) | `17,145 B` |
-| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 98,304 B` (`96 KiB`) | `96,035 B` (`93.8 KiB`) | `2,269 B` |
-| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 53,248 B` (`52 KiB`) | `52,992 B` (`51.8 KiB`) | `256 B` |
-| Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `207,658 B` (`202.8 KiB`) | — |
+| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 368,640 B` (`360 KiB`) | `359,765 B` (`351.3 KiB`, `7,875 lines`) | `8,875 B` |
+| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 126,976 B` (`124 KiB`) | `117,550 B` (`114.8 KiB`) | `9,426 B` |
+| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 65,536 B` (`64 KiB`) | `59,771 B` (`58.4 KiB`) | `5,765 B` |
+| Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `230,000 B` (`224.6 KiB`) | — |
 
 ### 2.2 Agent Context Caps & Test-Count Floors
 
