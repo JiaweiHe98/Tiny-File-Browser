@@ -77,6 +77,10 @@ def _watch_snapshot_dir(directory: Path) -> tuple[object, ...] | None:
     return tuple(items)
 
 
+def _watch_is_large_snapshot(snap: tuple[object, ...] | None) -> bool:
+    return isinstance(snap, tuple) and len(snap) >= 1 and snap[0] == "large"
+
+
 def _watch_ancestor_chain(root_resolved: Path, target: Path) -> set[Path]:
     """Return target and every ancestor directory up to and including root_resolved."""
     chain: set[Path] = set()
@@ -150,6 +154,7 @@ class DirectoryWatcher:
         self._pending_structural: dict[Path, float] = {}
         self._pending_modify: dict[Path, float] = {}
         self._last_modify_emit: dict[Path, float] = {}
+        self._internal_suppress_until: dict[Path, float] = {}
         self._pending_removed: set[Path] = set()
 
         self._libc: object | None = None
@@ -246,6 +251,7 @@ class DirectoryWatcher:
             self._known_snapshots.clear()
             self._pending_structural.clear()
             self._pending_modify.clear()
+            self._internal_suppress_until.clear()
             self._pending_removed.clear()
             self._use_inotify = False
             self._libc = None
@@ -303,19 +309,33 @@ class DirectoryWatcher:
             self._inotify_fd = -1
         self._next_poll = time.monotonic() + self._poll_interval
 
-    def set_client_watch(self, client_key: object, raw_path: str) -> None:
+    def _build_watch_status_locked(self, target: Path) -> dict[str, object]:
+        snap = self._known_snapshots.get(target)
+        large_dir = _watch_is_large_snapshot(snap)
+        backend = "inotify" if self._use_inotify else "polling"
+        freshness = "uncertain" if (not self._use_inotify and large_dir) else "live"
+        return {
+            "type": "watch_status",
+            "path": display_path_for(self._root, target),
+            "backend": backend,
+            "freshness": freshness,
+            "large_dir": large_dir,
+            "entry_limit": _WATCH_MAX_ENTRIES,
+        }
+
+    def set_client_watch(self, client_key: object, raw_path: str) -> dict[str, object] | None:
         """Update the directory (and ancestor chain) watched for a connected WebSocket client."""
         target = resolve_browse_path(self._root, raw_path, follow_symlinks=self._follow_symlinks, encoded=False)
         if target is None or not target.exists() or not target.is_dir():
-            return
+            return None
         new_chain = _watch_ancestor_chain(self._root, target)
         now = time.monotonic()
         with self._lock:
             if self._stopped:
-                return
+                return None
             old_chain = self._client_dirs.get(client_key, set())
             if old_chain == new_chain:
-                return
+                return self._build_watch_status_locked(target)
             self._client_dirs[client_key] = new_chain
 
             added = new_chain - old_chain
@@ -337,6 +357,7 @@ class DirectoryWatcher:
                     self._pending_structural.pop(d, None)
                     self._pending_modify.pop(d, None)
                     self._last_modify_emit.pop(d, None)
+                    self._internal_suppress_until.pop(d, None)
                     self._pending_removed.discard(d)
                     self._remove_kernel_watch_locked(d)
                 else:
@@ -345,6 +366,7 @@ class DirectoryWatcher:
             if not self._use_inotify and self._refcounts:
                 self._next_poll = now + self._poll_interval
             self._wake()
+            return self._build_watch_status_locked(target)
 
     def remove_client(self, client_key: object) -> None:
         """Drop all watches held by client_key, releasing idle kernel descriptors."""
@@ -360,6 +382,7 @@ class DirectoryWatcher:
                     self._pending_structural.pop(d, None)
                     self._pending_modify.pop(d, None)
                     self._last_modify_emit.pop(d, None)
+                    self._internal_suppress_until.pop(d, None)
                     self._pending_removed.discard(d)
                     self._remove_kernel_watch_locked(d)
                 else:
@@ -373,9 +396,11 @@ class DirectoryWatcher:
         except OSError:
             return
         fresh = _watch_snapshot_dir(resolved)
+        suppress_until = time.monotonic() + max(0.25, self._debounce_s + 0.15)
         with self._lock:
             if resolved in self._refcounts:
                 self._known_snapshots[resolved] = fresh
+                self._internal_suppress_until[resolved] = suppress_until
             self._pending_structural.pop(resolved, None)
             self._pending_modify.pop(resolved, None)
             self._pending_removed.discard(resolved)
@@ -469,23 +494,23 @@ class DirectoryWatcher:
                 rel = display_path_for(self._root, d)
                 events.append(("external_removed", rel))
 
-            due_dirs: list[tuple[Path, bool]] = []
+            due_dirs: list[tuple[Path, bool, bool]] = []
             for d, due in list(self._pending_structural.items()):
                 if now >= due:
                     self._pending_structural.pop(d, None)
-                    due_dirs.append((d, False))
+                    due_dirs.append((d, False, True))
             for d, due in list(self._pending_modify.items()):
                 if now >= due:
                     self._pending_modify.pop(d, None)
-                    due_dirs.append((d, True))
+                    due_dirs.append((d, True, True))
 
             if not self._use_inotify and self._refcounts and now >= self._next_poll:
                 self._next_poll = now + self._poll_interval
                 for d in list(self._refcounts.keys()):
-                    due_dirs.append((d, False))
+                    due_dirs.append((d, False, False))
 
             seen: set[Path] = set()
-            for d, is_modify in due_dirs:
+            for d, is_modify, from_inotify in due_dirs:
                 if d in seen or d not in self._refcounts:
                     continue
                 seen.add(d)
@@ -498,7 +523,12 @@ class DirectoryWatcher:
                     continue
                 prev = self._known_snapshots.get(d)
                 if prev == fresh:
-                    continue
+                    if (
+                        not from_inotify
+                        or not (_watch_is_large_snapshot(fresh) or _watch_is_large_snapshot(prev))
+                        or now < self._internal_suppress_until.get(d, 0.0)
+                    ):
+                        continue
                 self._known_snapshots[d] = fresh
                 if is_modify:
                     self._last_modify_emit[d] = now

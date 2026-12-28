@@ -9,7 +9,7 @@ import socket
 import stat as _stat
 
 from .config import APP_NAME, __version__
-from .diff import compute_file_diff, slice_diff_gap
+from .diff import DiffFileChangedError, compute_file_diff, slice_diff_gap
 from .exif import extract_image_exif, extract_jpeg_thumbnail
 from .fs import (
     _FS_ETAG_HASH_MAX_BYTES,
@@ -29,6 +29,7 @@ from .fs import (
     web_path_for,
 )
 from .http_base import _etag_matches
+from .watcher import _WATCH_MAX_ENTRIES
 
 
 class _HttpReadApiMixin:
@@ -71,6 +72,9 @@ class _HttpReadApiMixin:
 
         parent = target.parent if target != self.root else None
         disk = disk_usage_info(self.root)
+        watcher = getattr(self.server, "fs_watcher", None)
+        watch_backend = watcher.backend if watcher is not None else "none"
+        watch_freshness = "uncertain" if (watch_backend == "polling" and len(entries) > _WATCH_MAX_ENTRIES) else "live"
         payload: dict[str, object] = {
             "ok": True,
             "path": display_path_for(self.root, target),
@@ -80,6 +84,8 @@ class _HttpReadApiMixin:
             "breadcrumbs": breadcrumbs_for(self.root, target),
             "entries": entries,
             "disk": disk,
+            "watch_backend": watch_backend,
+            "watch_freshness": watch_freshness,
         }
         include_info = query.get("include_info", ["0"])[0].lower() in ("1", "true", "yes")
         if include_info:
@@ -89,6 +95,9 @@ class _HttpReadApiMixin:
     def api_search(self, query: dict[str, list[str]], head_only: bool = False) -> None:
         raw_path = query.get("path", ["/"])[0]
         needle = query.get("q", [""])[0]
+        include_hidden = True
+        if "include_hidden" in query:
+            include_hidden = query["include_hidden"][0].strip().lower() not in ("0", "false", "no")
         target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
         if target is None:
             self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
@@ -101,6 +110,7 @@ class _HttpReadApiMixin:
             target,
             needle,
             follow_symlinks=self.cfg.follow_symlinks,
+            include_hidden=include_hidden,
         )
         self.send_json(
             {
@@ -109,6 +119,7 @@ class _HttpReadApiMixin:
                 "path": display_path_for(self.root, target),
                 "entries": results,
                 "truncated": truncated,
+                "include_hidden": include_hidden,
             },
             head_only=head_only,
         )
@@ -481,8 +492,21 @@ class _HttpReadApiMixin:
             except ValueError:
                 self.send_json({"ok": False, "error": "invalid slice parameters"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
                 return
+            rev_a = query.get("rev_a", [""])[0].strip()
+            rev_b = query.get("rev_b", [""])[0].strip()
             try:
-                res, err = slice_diff_gap(path_a, path_b, (sa1, sa2), (sb1, sb2), tail=tail_mode)
+                res, err = slice_diff_gap(
+                    path_a,
+                    path_b,
+                    (sa1, sa2),
+                    (sb1, sb2),
+                    tail=tail_mode,
+                    expected_rev_a=rev_a,
+                    expected_rev_b=rev_b,
+                )
+            except DiffFileChangedError as exc:
+                self.send_json({"ok": False, "code": "file_changed", "error": str(exc)}, HTTPStatus.CONFLICT, head_only=head_only)
+                return
             except OSError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
                 return
@@ -509,6 +533,9 @@ class _HttpReadApiMixin:
                 ignore_ws=ignore_ws,
                 tail=tail_mode,
             )
+        except DiffFileChangedError as exc:
+            self.send_json({"ok": False, "code": "file_changed", "error": str(exc)}, HTTPStatus.CONFLICT, head_only=head_only)
+            return
         except OSError as exc:
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
             return

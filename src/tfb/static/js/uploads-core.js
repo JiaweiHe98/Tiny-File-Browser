@@ -116,6 +116,11 @@ async function deleteEntries(paths, entryOrLabel) {
             hint = "Folders will be deleted recursively. This action cannot be undone.";
         }
     }
+    const visibleSet = new Set(getVisibleEntries().map((e) => e.path));
+    const hiddenCount = paths.filter((p) => !visibleSet.has(p)).length;
+    if (hiddenCount > 0) {
+        hint += ` Includes ${hiddenCount} item${hiddenCount === 1 ? "" : "s"} currently hidden by active filters or search.`;
+    }
     const confirmed = await openConfirm({
         title,
         message,

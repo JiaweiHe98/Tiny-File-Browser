@@ -111,7 +111,10 @@
 
         <div class="table-shell" id="table-shell">
             <div id="bulk-bar" class="bulk-bar" hidden>
-                <span id="bulk-summary" class="bulk-summary">0 selected</span>
+                <div class="bulk-summary-group">
+                    <span id="bulk-summary" class="bulk-summary">0 selected</span>
+                    <span id="bulk-hidden-badge" class="tag-pill warn bulk-hidden-badge" hidden></span>
+                </div>
                 <div class="bulk-actions">
                     <button class="button compact-btn" id="bulk-zip-btn" type="button"><span><span class="bulk-zip-prefix">Download </span>ZIP</span></button>
                     <button class="button compact-btn" id="bulk-diff-btn" type="button" hidden>Diff</button>

@@ -14,6 +14,8 @@ const diffState = {
     ignoreWs: false,
     tail: false,
     fullscreen: false,
+    loading: false,
+    stale: false,
     data: null,
     flatItems: [],
     renderedCount: 0,
@@ -24,6 +26,19 @@ const diffState = {
     loadMoreEl: null,
 };
 
+
+function _getPatchUiBlockReason(data) {
+    if (!data || data.mode !== "text") return "Patch export is only available for text comparisons";
+    if (diffState.loading) return "Diff is still loading";
+    if (diffState.stale) return "Files changed on disk \u2014 reload diff before exporting patch";
+    if (data.truncated || data.tail) return "Patch export disabled for truncated/windowed comparisons";
+    if (data.lossy_decode) return "Patch export disabled for invalid UTF-8 (lossy) files";
+    if (data.bom_differs) return "Patch export disabled when BOM differs";
+    if (data.text_identical && !data.trailing_nl_differs && data.identical === false) {
+        return "Metadata-only differences cannot round-trip in a unified patch";
+    }
+    return "";
+}
 
 function _setDiffToggle(btn, active) {
     if (!btn) return;
@@ -67,6 +82,15 @@ function _syncDiffToolbar() {
         el.diffWrapBtn.textContent = diffState.wrap ? "Wrap: On" : "Wrap: Off";
     }
     _setDiffToggle(el.diffWsBtn, diffState.ignoreWs);
+    const patchReason = _getPatchUiBlockReason(diffState.data);
+    if (el.diffCopyPatchBtn) {
+        el.diffCopyPatchBtn.disabled = Boolean(patchReason);
+        el.diffCopyPatchBtn.title = patchReason || "Copy unified patch to clipboard";
+    }
+    if (el.diffDlPatchBtn) {
+        el.diffDlPatchBtn.disabled = Boolean(patchReason);
+        el.diffDlPatchBtn.title = patchReason || "Download unified patch (.patch)";
+    }
     if (diffState.tableEl) diffState.tableEl.classList.toggle("is-wrap", diffState.wrap);
 }
 
@@ -99,10 +123,14 @@ function _renderDiffSummaryBar(data) {
         }
         el.diffSummaryBar.appendChild(bars);
 
-        if (data.identical) {
+        if (data.identical === true) {
             _appendDiffPill(el.diffSummaryBar, "\u2713 Identical");
+        } else if (data.identical === null) {
+            _appendDiffPill(el.diffSummaryBar, "Full equality unknown (>100 MB)", "warn");
+        } else if (data.text_identical && data.ignore_ws) {
+            _appendDiffPill(el.diffSummaryBar, "Equivalent (whitespace ignored)", "warn");
         } else if (data.text_identical) {
-            _appendDiffPill(el.diffSummaryBar, "Text identical");
+            _appendDiffPill(el.diffSummaryBar, "Text identical (bytes differ)", "warn");
         } else {
             _appendDiffPill(
                 el.diffSummaryBar,
@@ -110,6 +138,9 @@ function _renderDiffSummaryBar(data) {
             );
         }
 
+        if (data.lossy_decode) {
+            _appendDiffPill(el.diffSummaryBar, "Invalid UTF-8 (lossy)", "warn");
+        }
         if (data.line_endings_differ) {
             _appendDiffPill(el.diffSummaryBar, `${data.a.eol} \u2194 ${data.b.eol}`, "warn");
         }
@@ -139,15 +170,16 @@ function _appendMarkedText(parent, text, marks, markClass) {
         parent.appendChild(document.createTextNode(str));
         return;
     }
+    const cps = Array.from(str);
     let cursor = 0;
     for (const span of marks) {
-        const start = Math.max(cursor, Math.min(str.length, Number(span[0] || 0)));
-        const end = Math.max(start, Math.min(str.length, Number(span[1] || 0)));
-        if (start > cursor) parent.appendChild(document.createTextNode(str.slice(cursor, start)));
-        if (end > start) parent.appendChild(mkEl("span", markClass, str.slice(start, end)));
+        const start = Math.max(cursor, Math.min(cps.length, Number(span[0] || 0)));
+        const end = Math.max(start, Math.min(cps.length, Number(span[1] || 0)));
+        if (start > cursor) parent.appendChild(document.createTextNode(cps.slice(cursor, start).join("")));
+        if (end > start) parent.appendChild(mkEl("span", markClass, cps.slice(start, end).join("")));
         cursor = end;
     }
-    if (cursor < str.length) parent.appendChild(document.createTextNode(str.slice(cursor)));
+    if (cursor < cps.length) parent.appendChild(document.createTextNode(cps.slice(cursor).join("")));
 }
 
 function _buildDiffRowEl(row, layout) {
@@ -242,11 +274,15 @@ async function _expandDiffGap(gapTr, gap, fromEnd, colSpan) {
         sbEnd = Math.min(gap.b_end, sbStart + take);
     }
 
+    const revA = diffState.data && diffState.data.a && diffState.data.a.rev ? diffState.data.a.rev : "";
+    const revB = diffState.data && diffState.data.b && diffState.data.b.rev ? diffState.data.b.rev : "";
     const qs =
         "/_tfb/api/diff?a=" + encodeURIComponent(diffState.pathA) +
         "&b=" + encodeURIComponent(diffState.pathB) +
         `&slice_a=${saStart}:${saEnd}&slice_b=${sbStart}:${sbEnd}` +
-        "&tail=" + (diffState.tail ? "1" : "0");
+        "&tail=" + (diffState.tail ? "1" : "0") +
+        (revA ? "&rev_a=" + encodeURIComponent(revA) : "") +
+        (revB ? "&rev_b=" + encodeURIComponent(revB) : "");
     try {
         const res = await apiGet(qs);
         if (reqId !== diffReqId || !gapTr.isConnected) return;
@@ -284,6 +320,12 @@ async function _expandDiffGap(gapTr, gap, fromEnd, colSpan) {
         }
         gapTr.remove();
     } catch (err) {
+        if (reqId !== diffReqId || !gapTr.isConnected) return;
+        if (err && err.status === 409) {
+            diffState.stale = true;
+            if (el.diffStaleBanner) el.diffStaleBanner.hidden = false;
+            _syncDiffToolbar();
+        }
         toast(err.message || "Failed to expand context", "error");
     }
 }
@@ -390,7 +432,12 @@ function _renderTextDiff(data) {
     diffState.activeHunkIdx = -1;
     const hunks = data.hunks || [];
     if (!hunks.length) {
-        el.diffBody.append(mkEl("div", "card-empty", data.identical ? "Files are identical." : "No text differences found in the compared window."));
+        let emptyMsg = "No text differences found in the compared window.";
+        if (data.identical === true) emptyMsg = "Files are identical.";
+        else if (data.identical === null) emptyMsg = "No line differences in the compared window (full file equality unknown).";
+        else if (data.text_identical && data.ignore_ws) emptyMsg = "No differences when ignoring whitespace (bytes differ).";
+        else if (data.text_identical) emptyMsg = "Text lines match, but file bytes differ (see badges above).";
+        el.diffBody.append(mkEl("div", "card-empty", emptyMsg));
         diffState.tableEl = diffState.tbodyEl = diffState.loadMoreEl = null;
         if (el.diffMinimap) el.diffMinimap.hidden = true;
         _updateHunkPosLabel();
@@ -565,22 +612,58 @@ function _renderNonTextDiff(data) {
 }
 
 function _buildUnifiedPatch(data) {
+    const fmtHdr = (prefix, p) => prefix + p + (/\s/.test(p) ? "\t" : "");
+    const eol = (data.a.eol === "CRLF" && data.b.eol === "CRLF") ? "\r\n" : "\n";
+    const totalA = Number(data.a.lines || 0);
+    const totalB = Number(data.b.lines || 0);
+    const aTrailing = Boolean(data.a.trailing_nl);
+    const bTrailing = Boolean(data.b.trailing_nl);
+    const hunks = (data.hunks && data.hunks.length)
+        ? data.hunks
+        : (data.trailing_nl_hunk ? [data.trailing_nl_hunk] : []);
     const lines = [
-        `--- a${data.a.path}`,
-        `+++ b${data.b.path}`,
+        fmtHdr("--- a", data.a.path),
+        fmtHdr("+++ b", data.b.path),
     ];
-    for (const h of data.hunks || []) {
+    for (const h of hunks) {
         lines.push(h.header);
+        let delRows = [];
+        let insRows = [];
+        const flush = () => {
+            for (const d of delRows) {
+                lines.push("-" + d.text);
+                if (d.ln === totalA && !aTrailing) lines.push("\\ No newline at end of file");
+            }
+            for (const i of insRows) {
+                lines.push("+" + i.text);
+                if (i.ln === totalB && !bTrailing) lines.push("\\ No newline at end of file");
+            }
+            delRows = [];
+            insRows = [];
+        };
         for (const r of h.rows || []) {
-            if (r.type === "eq") lines.push(" " + r.text_a);
-            else if (r.type === "del") lines.push("-" + r.text_a);
-            else if (r.type === "ins") lines.push("+" + r.text_b);
-            else {
-                lines.push("-" + r.text_a);
-                lines.push("+" + r.text_b);
+            if (r.type === "eq") {
+                const aNoNl = r.ln_a === totalA && !aTrailing;
+                const bNoNl = r.ln_b === totalB && !bTrailing;
+                if (aNoNl !== bNoNl) {
+                    delRows.push({ ln: r.ln_a, text: r.text_a });
+                    insRows.push({ ln: r.ln_b, text: r.text_b });
+                } else {
+                    flush();
+                    lines.push(" " + r.text_a);
+                    if (aNoNl && bNoNl) lines.push("\\ No newline at end of file");
+                }
+            } else if (r.type === "del") {
+                delRows.push({ ln: r.ln_a, text: r.text_a });
+            } else if (r.type === "ins") {
+                insRows.push({ ln: r.ln_b, text: r.text_b });
+            } else {
+                delRows.push({ ln: r.ln_a, text: r.text_a });
+                insRows.push({ ln: r.ln_b, text: r.text_b });
             }
         }
+        flush();
     }
-    return lines.join("\n") + "\n";
+    return lines.join(eol) + eol;
 }
 

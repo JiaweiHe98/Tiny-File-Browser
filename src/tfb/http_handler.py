@@ -15,6 +15,7 @@ from .http_api_write import _HttpWriteApiMixin
 from .http_base import _HttpBaseMixin
 from .http_transfer import _HttpTransferMixin
 from .http_upload import _HttpUploadMixin
+from .watcher import _WATCH_MAX_ENTRIES
 from .ws import WebSocketClient, read_ws_frame, ws_accept_key
 
 
@@ -283,7 +284,12 @@ class FileBrowserHandler(
         client = WebSocketClient(self.request)
         if hub is not None:
             hub.add(client)
-        client.send_json({"type": "hello", "version": __version__})
+        client.send_json({
+            "type": "hello",
+            "version": __version__,
+            "watch_backend": watcher.backend if watcher is not None else "none",
+            "watch_entry_limit": _WATCH_MAX_ENTRIES,
+        })
 
         try:
             while not client.closed:
@@ -302,7 +308,9 @@ class FileBrowserHandler(
                     except (ValueError, UnicodeDecodeError):
                         continue
                     if isinstance(msg, dict) and msg.get("type") == "watch":
-                        watcher.set_client_watch(client, str(msg.get("path", "/")))
+                        status = watcher.set_client_watch(client, str(msg.get("path", "/")))
+                        if status is not None and (status.get("freshness") == "uncertain" or bool(msg.get("report_status"))):
+                            client.send_json(status)
         except (OSError, ValueError):
             pass
         finally:

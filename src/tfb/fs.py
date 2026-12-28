@@ -1019,8 +1019,12 @@ def search_entries(
     limit: int = 200,
     max_seconds: float = 2.0,
     follow_symlinks: bool = False,
+    include_hidden: bool = True,
 ) -> tuple[list[dict[str, object]], bool]:
-    """Recursively search for entries matching query under start_dir within time/count bounds."""
+    """Recursively search for entries matching query under start_dir within cooperative time/count bounds.
+
+    Note: Individual blocking OS syscalls (os.scandir/stat) may exceed the soft deadline.
+    """
     needle = query.strip().lower()
     if not needle:
         return [], False
@@ -1047,33 +1051,35 @@ def search_entries(
 
         try:
             with os.scandir(current) as scanner:
-                children = list(scanner)
-        except OSError:
-            continue
-
-        for dirent in children:
-            if is_active_staging_path(Path(dirent.path)):
-                continue
-            child_path = Path(dirent.path)
-            if needle in dirent.name.lower():
-                info = inspect_entry(root_resolved, child_path, follow_symlinks=follow_symlinks)
-                if info is not None:
-                    results.append(info)
-                    if len(results) >= limit:
+                for dirent in scanner:
+                    if time.monotonic() >= deadline:
                         truncated = True
                         break
-            try:
-                is_symlink = dirent.is_symlink()
-                if is_symlink and not follow_symlinks:
-                    continue
-                if dirent.is_dir(follow_symlinks=follow_symlinks):
-                    if follow_symlinks:
-                        stack.append(child_path)
-                    else:
-                        if _is_within_root(root_resolved, child_path.resolve()):
-                            stack.append(child_path)
-            except OSError:
-                continue
+                    if not include_hidden and dirent.name.startswith("."):
+                        continue
+                    child_path = Path(dirent.path)
+                    if is_active_staging_path(child_path):
+                        continue
+                    if needle in dirent.name.lower():
+                        info = inspect_entry(root_resolved, child_path, follow_symlinks=follow_symlinks)
+                        if info is not None:
+                            results.append(info)
+                            if len(results) >= limit:
+                                truncated = True
+                                break
+                    try:
+                        is_symlink = dirent.is_symlink()
+                        if is_symlink and not follow_symlinks:
+                            continue
+                        if dirent.is_dir(follow_symlinks=follow_symlinks):
+                            if follow_symlinks:
+                                stack.append(child_path)
+                            elif _is_within_root(root_resolved, child_path.resolve()):
+                                stack.append(child_path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
         if truncated:
             break
 

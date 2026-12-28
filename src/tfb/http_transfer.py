@@ -61,6 +61,17 @@ class _HttpTransferMixin:
 
         last_modified = formatdate(st.st_mtime, usegmt=True)
         content_type = guess_mime(target)
+        if_match = self.headers.get("If-Match", "").strip()
+        if if_match and if_match != "*":
+            strong_etag = etag.startswith('"') and etag.endswith('"')
+            matched = strong_etag and any(part.strip() == etag for part in if_match.split(","))
+            if not matched:
+                file_obj.close()
+                self.send_response(HTTPStatus.PRECONDITION_FAILED)
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         range_header = self.headers.get("Range", "")
         if_range = self.headers.get("If-Range", "").strip()
         if_none_match = self.headers.get("If-None-Match", "").strip()

@@ -460,7 +460,10 @@ async function moveOrCopyEntries(paths, op) {
     pickerState.submitting = false;
 
     el.pickerTitle.textContent = `${verb} ${paths.length} item${paths.length === 1 ? "" : "s"}`;
-    const namesPreview = paths.length === 1 ? _pickerBaseName(paths[0]) : `${paths.length} selected items`;
+    const visibleSet = new Set(getVisibleEntries().map((e) => e.path));
+    const hiddenCount = paths.filter((p) => !visibleSet.has(p)).length;
+    let namesPreview = paths.length === 1 ? _pickerBaseName(paths[0]) : `${paths.length} selected items`;
+    if (hiddenCount > 0) namesPreview += ` (${hiddenCount} hidden by filter)`;
     el.pickerSubtitle.textContent = namesPreview;
     el.pickerSubtitle.title = namesPreview;
     el.pickerMkdirBtn.hidden = false;

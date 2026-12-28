@@ -16,7 +16,16 @@
     animation: bulkBarIn 0.12s ease-out;
 }
 .bulk-bar[hidden] { display: none; }
+.bulk-summary-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+}
 .bulk-summary {
+    flex: 0 1 auto;
     font-size: 13px;
     font-weight: 600;
     color: var(--accent);
@@ -25,6 +34,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.bulk-hidden-badge { white-space: nowrap; }
 .bulk-actions {
     display: flex;
     align-items: center;
