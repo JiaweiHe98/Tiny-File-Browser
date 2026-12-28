@@ -263,7 +263,7 @@ def safe_upload_target(
     directory: Path,
     raw_name: str,
     follow_symlinks: bool = False,
-    reject_backslash: bool = False,
+    reject_backslash: bool = True,
 ) -> Path | None:
     """Resolve an uploaded filename (allowing nested folders) strictly within root."""
     if "\x00" in raw_name:

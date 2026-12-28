@@ -96,6 +96,12 @@ class _HttpWriteApiMixin:
             return
 
         expected_rev = str(payload.get("expected_rev") or "").strip() or self.headers.get("If-Match", "").strip()
+        if not expected_rev:
+            self.send_json(
+                {"ok": False, "code": "precondition_required", "error": "expected_rev or If-Match precondition is required"},
+                HTTPStatus.PRECONDITION_REQUIRED,
+            )
+            return
         break_hard_links = bool(payload.get("break_hard_links", False))
         tmp_path: Path | None = None
 
@@ -115,7 +121,7 @@ class _HttpWriteApiMixin:
                     self.send_json({"ok": False, "code": "file_changed", "error": "file changed during validation; please retry"}, HTTPStatus.CONFLICT)
                     return
                 cur_rev = make_content_rev(st_cur, cur_sha)
-                if expected_rev and not rev_matches_entry(expected_rev, entry, st_cur, cur_sha):
+                if not rev_matches_entry(expected_rev, entry, st_cur, cur_sha):
                     self.send_json(
                         {
                             "ok": False,
@@ -288,6 +294,12 @@ class _HttpWriteApiMixin:
                     HTTPStatus.CONFLICT,
                 )
                 return
+            if not expected_rev:
+                self.send_json(
+                    {"ok": False, "code": "precondition_required", "error": "expected_rev or If-Match precondition is required"},
+                    HTTPStatus.PRECONDITION_REQUIRED,
+                )
+                return
 
             case_only = False
             try:
@@ -396,37 +408,40 @@ class _HttpWriteApiMixin:
             if ent is not None:
                 raw_key_by_display[display_path_for(self.root, ent)] = raw_str
 
-        if isinstance(expected_map, dict):
-            for entry, _target in operations:
-                rel_key = display_path_for(self.root, entry)
-                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
-                if not exp_kind and not exp_rev:
-                    raw_key = raw_key_by_display.get(rel_key, "")
-                    if raw_key:
-                        exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_key)
-                if not exp_kind and not exp_rev:
-                    exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
-                if not exp_kind and not exp_rev:
-                    continue
-                try:
-                    cur_lstat = entry.lstat()
-                except FileNotFoundError:
-                    self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
-                    return
-                cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-                cur_rev = make_entry_rev(entry, cur_lstat)
-                if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
-                    self.send_json(
-                        {
-                            "ok": False,
-                            "code": "conflict",
-                            "error": f"'{entry.name}' changed on disk before move; please refresh",
-                            "current_kind": cur_kind,
-                            "current_rev": cur_rev,
-                        },
-                        HTTPStatus.CONFLICT,
-                    )
-                    return
+        for entry, _target in operations:
+            rel_key = display_path_for(self.root, entry)
+            exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
+            if not exp_kind and not exp_rev:
+                raw_key = raw_key_by_display.get(rel_key, "")
+                if raw_key:
+                    exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_key)
+            if not exp_kind and not exp_rev:
+                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
+            try:
+                cur_lstat = entry.lstat()
+            except FileNotFoundError:
+                self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
+                return
+            cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
+            cur_rev = make_entry_rev(entry, cur_lstat)
+            if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "code": "conflict",
+                        "error": f"'{entry.name}' changed on disk before move; please refresh",
+                        "current_kind": cur_kind,
+                        "current_rev": cur_rev,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return
+            if not exp_rev:
+                self.send_json(
+                    {"ok": False, "code": "precondition_required", "error": f"expected rev precondition is required for '{entry.name}'"},
+                    HTTPStatus.PRECONDITION_REQUIRED,
+                )
+                return
 
         moved: list[str] = []
         touched_parents: set[Path] = set()
@@ -565,9 +580,12 @@ class _HttpWriteApiMixin:
                 self.send_json({"ok": False, "error": f"path does not exist: {raw}"}, HTTPStatus.NOT_FOUND)
                 return
             entries.append(entry)
-            exp_kind, exp_rev = _http_extract_expected_spec(expected_map, display_path_for(self.root, entry))
+            rel_key = display_path_for(self.root, entry)
+            exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
             if not exp_kind and not exp_rev:
                 exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_str)
+            if not exp_kind and not exp_rev:
+                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
             expected_specs.append((exp_kind, exp_rev))
         self._perform_delete(entries, expected_specs=expected_specs)
 
@@ -577,31 +595,36 @@ class _HttpWriteApiMixin:
         expected_specs: list[tuple[str, str]] | None = None,
     ) -> None:
         specs = expected_specs if (expected_specs is not None and len(expected_specs) == len(entries)) else [("", "")] * len(entries)
-        # Pass-1: validate root protection and any supplied preconditions before removing anything.
+        # Pass-1: validate root protection and mandatory preconditions before removing anything.
         for entry, (exp_kind, exp_rev) in zip(entries, specs):
             if entry == self.root:
                 self.send_json({"ok": False, "error": "cannot delete the browse root"}, HTTPStatus.BAD_REQUEST)
                 return
-            if exp_kind or exp_rev:
-                try:
-                    cur_lstat = entry.lstat()
-                except FileNotFoundError:
-                    self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
-                    return
-                cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-                cur_rev = make_entry_rev(entry, cur_lstat)
-                if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
-                    self.send_json(
-                        {
-                            "ok": False,
-                            "code": "conflict",
-                            "error": f"'{entry.name}' changed on disk since confirmation was opened; please refresh",
-                            "current_kind": cur_kind,
-                            "current_rev": cur_rev,
-                        },
-                        HTTPStatus.CONFLICT,
-                    )
-                    return
+            try:
+                cur_lstat = entry.lstat()
+            except FileNotFoundError:
+                self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
+                return
+            cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
+            cur_rev = make_entry_rev(entry, cur_lstat)
+            if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
+                self.send_json(
+                    {
+                        "ok": False,
+                        "code": "conflict",
+                        "error": f"'{entry.name}' changed on disk since confirmation was opened; please refresh",
+                        "current_kind": cur_kind,
+                        "current_rev": cur_rev,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return
+            if not exp_rev:
+                self.send_json(
+                    {"ok": False, "code": "precondition_required", "error": f"expected rev precondition is required for '{entry.name}'"},
+                    HTTPStatus.PRECONDITION_REQUIRED,
+                )
+                return
 
         touched_parents: set[Path] = set()
         deleted = 0
@@ -628,7 +651,11 @@ class _HttpWriteApiMixin:
                         return
                     parent = entry.parent
                     # Never escalate a file/symlink confirmation into recursive directory deletion.
-                    if exp_kind in ("file", "symlink") or cur_kind in ("symlink", "file"):
+                    if (
+                        exp_kind in ("file", "symlink")
+                        or exp_rev.startswith(("v1:file:", "v1:symlink:"))
+                        or cur_kind in ("symlink", "file")
+                    ):
                         entry.unlink()
                     elif cur_kind == "dir":
                         shutil.rmtree(entry)

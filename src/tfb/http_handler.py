@@ -234,8 +234,7 @@ class FileBrowserHandler(
         if action == "delete":
             exp_rev = query.get("expected_rev", [self.headers.get("If-Match", "").strip()])[0]
             exp_kind = query.get("expected_kind", [""])[0]
-            expected_list = [(exp_kind, exp_rev)] if (exp_rev or exp_kind) else None
-            self._perform_delete([entry], expected_specs=expected_list)
+            self._perform_delete([entry], expected_specs=[(exp_kind, exp_rev)])
             return
 
         self.send_json({"ok": False, "error": f"unknown action: {action}"}, HTTPStatus.BAD_REQUEST)

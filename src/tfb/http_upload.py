@@ -132,20 +132,28 @@ class _HttpUploadMixin:
                         done = reader.stream_part_to(_BytesCollector())
                         try:
                             dir_list = json.loads(buf.decode("utf-8", "replace"))
-                            if isinstance(dir_list, list):
-                                for rel_dir in dir_list:
-                                    dir_target = safe_upload_target(
-                                        self.root, target, str(rel_dir), follow_symlinks=self.cfg.follow_symlinks
-                                    )
-                                    if dir_target is not None:
+                        except ValueError:
+                            dir_list = None
+                        if isinstance(dir_list, list):
+                            for rel_dir in dir_list:
+                                rel_dir_str = str(rel_dir)
+                                if "\\" in rel_dir_str:
+                                    raise ValueError("backslashes are not allowed in upload paths")
+                                dir_target = safe_upload_target(
+                                    self.root, target, rel_dir_str, follow_symlinks=self.cfg.follow_symlinks
+                                )
+                                if dir_target is not None:
+                                    try:
                                         dir_target.mkdir(parents=True, exist_ok=True)
                                         created_dirs.append(display_path_for(self.root, dir_target))
-                        except (ValueError, OSError):
-                            pass
+                                    except OSError:
+                                        pass
                     else:
                         done = reader.stream_part_to(NullWriter())
                     continue
 
+                if "\\" in filename:
+                    raise ValueError("backslashes are not allowed in upload paths")
                 destination = safe_upload_target(self.root, target, filename, follow_symlinks=self.cfg.follow_symlinks)
                 if destination is None:
                     done = reader.stream_part_to(NullWriter())
@@ -203,6 +211,7 @@ class _HttpUploadMixin:
             )
             return
         except ValueError as exc:
+            self.close_connection = True
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
         except OSError as exc:
@@ -232,8 +241,13 @@ class _HttpUploadMixin:
         length = self._parse_content_length()
         if length is None:
             return
+        if "\\" in raw_filename:
+            self.close_connection = True
+            self.send_json({"ok": False, "error": "backslashes are not allowed in upload paths"}, HTTPStatus.BAD_REQUEST)
+            return
         destination = safe_upload_target(self.root, target, raw_filename, follow_symlinks=self.cfg.follow_symlinks)
         if destination is None:
+            self.close_connection = True
             self.send_json({"ok": False, "error": "invalid upload filename"}, HTTPStatus.BAD_REQUEST)
             return
 

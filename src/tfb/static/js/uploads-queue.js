@@ -1,7 +1,7 @@
 // ---- Queued Atomic Uploads & Folder Drop Traversal ----
 
 function cleanRelativePath(path, fallback) {
-    const raw = (path || fallback || "upload").replace(/\\/g, "/");
+    const raw = path || fallback || "upload";
     const parts = raw.split("/").filter((part) => part && part !== "." && part !== "..");
     return parts.join("/") || fallback || "upload";
 }
