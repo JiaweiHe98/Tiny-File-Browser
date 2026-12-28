@@ -227,13 +227,23 @@ class FileBrowserHandler(
             form = self.read_urlencoded_form()
             if form is None:
                 return
-            exp_rev = (form.get("expected_rev") or query.get("expected_rev") or [self.headers.get("If-Match", "").strip()])[0]
-            exp_kind = (form.get("expected_kind") or query.get("expected_kind") or [""])[0]
+            exp_rev = (
+                (form.get("expected_rev", [""])[0] or "").strip()
+                or (query.get("expected_rev", [""])[0] or "").strip()
+                or self.headers.get("If-Match", "").strip()
+            )
+            exp_kind = (
+                (form.get("expected_kind", [""])[0] or "").strip()
+                or (query.get("expected_kind", [""])[0] or "").strip()
+            )
             self._perform_rename(entry, form.get("name", [""])[0], expected_rev=exp_rev, expected_kind=exp_kind)
             return
         if action == "delete":
-            exp_rev = query.get("expected_rev", [self.headers.get("If-Match", "").strip()])[0]
-            exp_kind = query.get("expected_kind", [""])[0]
+            exp_rev = (
+                (query.get("expected_rev", [""])[0] or "").strip()
+                or self.headers.get("If-Match", "").strip()
+            )
+            exp_kind = (query.get("expected_kind", [""])[0] or "").strip()
             self._perform_delete([entry], expected_specs=[(exp_kind, exp_rev)])
             return
 

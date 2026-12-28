@@ -39,9 +39,9 @@ def _http_extract_expected_spec(expected_map: object, key: str) -> tuple[str, st
         return "", ""
     item = expected_map.get(key)
     if isinstance(item, dict):
-        return str(item.get("kind") or ""), str(item.get("rev") or "")
+        return str(item.get("kind") or "").strip(), str(item.get("rev") or "").strip()
     if isinstance(item, str):
-        return "", item
+        return "", item.strip()
     return "", ""
 
 
