@@ -724,8 +724,20 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         (self.root / "plain.txt").write_text("p", encoding="utf-8")
 
         # Copy directory tree + symlink into dest
+        src_tree_spec = self._entry_spec("/src_tree")
+        my_link_spec = self._entry_spec("/my_link")
+        plain_spec = self._entry_spec("/plain.txt")
+        dest_dir_id = self._dir_id("/dest")
+        root_dir_id = self._dir_id("/")
         s_cp, _h, p_cp = self.json_request(
-            "POST", "/_tfb/api/copy", {"sources": ["/src_tree", "/my_link"], "destination": "/dest"}
+            "POST",
+            "/_tfb/api/copy",
+            {
+                "sources": ["/src_tree", "/my_link"],
+                "destination": "/dest",
+                "expected": {"/src_tree": src_tree_spec, "/my_link": my_link_spec},
+                "expected_dest_id": dest_dir_id,
+            },
         )
         self.assertEqual(s_cp, 200)
         self.assertEqual(p_cp["count"], 2)
@@ -734,7 +746,14 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
 
         # Copying again deduplicates automatically
         s_cp2, _h, p_cp2 = self.json_request(
-            "POST", "/_tfb/api/copy", {"sources": ["/plain.txt"], "destination": "/"}
+            "POST",
+            "/_tfb/api/copy",
+            {
+                "sources": ["/plain.txt"],
+                "destination": "/",
+                "expected": {"/plain.txt": plain_spec},
+                "expected_dest_id": root_dir_id,
+            },
         )
         self.assertEqual(s_cp2, 200)
         self.assertIn("/plain (1).txt", p_cp2["copied"])
@@ -757,7 +776,12 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         s_noop, _h, p_noop = self.json_request(
             "POST",
             "/_tfb/api/move",
-            {"sources": ["/plain.txt"], "destination": "/", "expected": {"/plain.txt": mv_by_name["plain.txt"]}},
+            {
+                "sources": ["/plain.txt"],
+                "destination": "/",
+                "expected": {"/plain.txt": mv_by_name["plain.txt"]},
+                "expected_dest_id": root_dir_id,
+            },
         )
         self.assertEqual((s_noop, p_noop["count"]), (200, 0))
         # Conflict move
@@ -765,7 +789,12 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
             self.json_request(
                 "POST",
                 "/_tfb/api/move",
-                {"sources": ["/src_tree"], "destination": "/dest", "expected": {"/src_tree": mv_by_name["src_tree"]}},
+                {
+                    "sources": ["/src_tree"],
+                    "destination": "/dest",
+                    "expected": {"/src_tree": mv_by_name["src_tree"]},
+                    "expected_dest_id": dest_dir_id,
+                },
             )[0],
             409,
         )
@@ -781,12 +810,13 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("POST", "/_tfb/api/upload?path=/", b"garbage\r\n", {"Content-Type": "multipart/form-data; boundary=B"})[0], 400)
 
         # Raw upload with invalid filename & overwrite-a-directory error (no temp residue!)
+        root_id = self._dir_id("/")
         self.assertEqual(
-            self.json_request("POST", "/_tfb/api/upload?path=/", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": ".."})[0],
+            self.json_request("POST", "/_tfb/api/upload?path=/", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "..", "X-TFB-Dest-Id": root_id})[0],
             400,
         )
         self.assertEqual(
-            self.json_request("POST", "/_tfb/api/upload?path=/&conflict=overwrite", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "existing_dir"})[0],
+            self.json_request("POST", "/_tfb/api/upload?path=/&conflict=overwrite", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "existing_dir", "X-TFB-Dest-Id": root_id})[0],
             403,
         )
         self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()))
@@ -796,7 +826,7 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
             ("note", None, b"ignored field"),
             ("files", "report;v2.txt", b"semi-ok"),
         ])
-        s_leg, _h, p_leg = self.json_request("POST", "/?action=upload", body, hdrs)
+        s_leg, _h, p_leg = self.json_request("POST", "/?action=upload", body, {**hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(s_leg, 200)
         self.assertEqual(p_leg["saved"], ["/report;v2.txt"])
         self.assertEqual((self.root / "report;v2.txt").read_bytes(), b"semi-ok")

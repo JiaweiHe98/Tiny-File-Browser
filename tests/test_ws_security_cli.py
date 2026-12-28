@@ -253,11 +253,13 @@ class NetworkCliAndBundleTests(unittest.TestCase):
                 # 1. Raw conflict=skip body drain held > idle timeout
                 sock = socket.create_connection((host, port), timeout=5)
                 try:
+                    root_dir_id = BUNDLE.make_dir_id(root)
                     hdr = (
                         "POST /_tfb/api/upload?path=/&conflict=skip HTTP/1.1\r\n"
                         f"Host: {host}:{port}\r\n"
                         "Content-Type: application/octet-stream\r\n"
                         "X-TFB-Filename: existing.txt\r\n"
+                        f"X-TFB-Dest-Id: {root_dir_id}\r\n"
                         "Content-Length: 2048\r\n"
                         "Connection: close\r\n\r\n"
                     ).encode("ascii")
@@ -330,10 +332,23 @@ class NetworkCliAndBundleTests(unittest.TestCase):
                 def _run_copy() -> None:
                     conn = http.client.HTTPConnection(host, port, timeout=5)
                     try:
+                        src_p = root / "copy_src.txt"
+                        src_st = src_p.lstat()
+                        cp_body = {
+                            "sources": ["/copy_src.txt"],
+                            "destination": "/dest",
+                            "expected": {
+                                "/copy_src.txt": {
+                                    "kind": "file",
+                                    "rev": BUNDLE.make_entry_rev(src_p, src_st),
+                                }
+                            },
+                            "expected_dest_id": BUNDLE.make_dir_id(root / "dest"),
+                        }
                         conn.request(
                             "POST",
                             "/_tfb/api/copy",
-                            body=json.dumps({"sources": ["/copy_src.txt"], "destination": "/dest"}).encode("utf-8"),
+                            body=json.dumps(cp_body).encode("utf-8"),
                             headers={"Content-Type": "application/json"},
                         )
                         r = conn.getresponse()

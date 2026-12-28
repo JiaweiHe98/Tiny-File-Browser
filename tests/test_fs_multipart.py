@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -361,23 +362,45 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertEqual(src2.read_bytes(), b"keep-src")
             self.assertEqual(dst_ok.read_bytes(), b"from")
 
-            # plan_move_operations case/Unicode alias collision detection (Witness 37 & R5)
+            # plan_move_operations case/Unicode alias collision detection (Witness 37, C06, A18 & R5)
             m1 = root / "m1"
             m2 = root / "m2"
             dst_dir = root / "dst_dir"
             for d in (m1, m2, dst_dir):
                 d.mkdir()
+            caps = BUNDLE.get_volume_capabilities(dst_dir)
             (m1 / "Cat.txt").write_text("upper", encoding="utf-8")
-            (m2 / "cat.txt").write_text("lower", encoding="utf-8")
+            if not caps["case_insensitive"]:
+                (m2 / "cat.txt").write_text("lower", encoding="utf-8")
+            else:
+                (m2 / "CAT.txt").write_text("lower", encoding="utf-8")
             (m1 / "cafe\u0301.txt").write_text("nfd", encoding="utf-8")
             (m2 / "caf\u00e9.txt").write_text("nfc", encoding="utf-8")
+            cat_second = "/m2/cat.txt" if not caps["case_insensitive"] else "/m2/CAT.txt"
 
-            ops_cs, err_cs = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", "/m2/cat.txt"])
-            self.assertIsNone(err_cs)
-            self.assertEqual(len(ops_cs), 2)
+            with (
+                mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=False),
+                mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=False),
+            ):
+                ops_cs, err_cs = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", cat_second])
+                self.assertIsNone(err_cs)
+                self.assertEqual(len(ops_cs), 2)
 
-            with mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=True):
-                ops_ci, err_ci = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", "/m2/cat.txt"])
+            if not caps["case_insensitive"]:
+                ops_native, err_native = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", "/m2/cat.txt"])
+                self.assertIsNone(err_native)
+                self.assertEqual(len(ops_native), 2)
+            else:
+                ops_native, err_native = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", cat_second])
+                self.assertEqual(ops_native, [])
+                self.assertIsNotNone(err_native)
+                self.assertEqual(err_native[0], 409)
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=True),
+                mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=True),
+            ):
+                ops_ci, err_ci = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", cat_second])
                 self.assertEqual(ops_ci, [])
                 self.assertIsNotNone(err_ci)
                 self.assertEqual(err_ci[0], 409)
@@ -912,6 +935,218 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             pa.write_text("changed\n" + "".join(f"line {i}\n" for i in range(19)), encoding="utf-8")
             with self.assertRaises(BUNDLE.DiffFileChangedError):
                 BUNDLE.slice_diff_gap(pa, pb, (0, 3), (0, 3), expected_rev_a=rev_a, expected_rev_b=rev_b)
+
+    def test_v225_wave1b_safe_child_upload_whitespace_and_dir_id(self) -> None:
+        from tfb import fs as tfb_fs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "sub"
+            sub.mkdir()
+
+            bad_children = (" a", "a ", " a ", "\ta", "a\n", "   ", "a/b", "a\\b")
+            for name in bad_children:
+                self.assertIsNone(BUNDLE.safe_child(root, name), f"bundle safe_child accepted {name!r}")
+                self.assertIsNone(tfb_fs.safe_child(root, name), f"dev safe_child accepted {name!r}")
+
+            self.assertEqual(BUNDLE.safe_child(root, "hello world.txt"), root / "hello world.txt")
+            self.assertEqual(tfb_fs.safe_child(root, "hello world.txt"), root / "hello world.txt")
+
+            bad_uploads = (" spaced.txt", "spaced.txt ", " spaced.txt ", "\ta.txt", "a.txt\n", "sub /a.txt", "sub/ a.txt", "   ")
+            for name in bad_uploads:
+                self.assertIsNone(BUNDLE.safe_upload_target(root, root, name), f"bundle safe_upload_target accepted {name!r}")
+                self.assertIsNone(tfb_fs.safe_upload_target(root, root, name), f"dev safe_upload_target accepted {name!r}")
+
+            self.assertEqual(BUNDLE.safe_upload_target(root, root, "my folder/my file.txt"), root / "my folder" / "my file.txt")
+            self.assertEqual(tfb_fs.safe_upload_target(root, root, "my folder/my file.txt"), root / "my folder" / "my file.txt")
+
+            # dir_id format, stability across child additions, change on replace, ValueError on regular file
+            dir_id_1 = BUNDLE.make_dir_id(sub)
+            self.assertTrue(dir_id_1.startswith("d1:"))
+            self.assertEqual(dir_id_1.count(":"), 2)
+            self.assertEqual(tfb_fs.make_dir_id(sub), dir_id_1)
+            (sub / "added.txt").write_text("child", encoding="utf-8")
+            self.assertEqual(BUNDLE.make_dir_id(sub), dir_id_1)
+
+            f_reg = root / "reg.txt"
+            f_reg.write_text("file", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                BUNDLE.make_dir_id(f_reg)
+            with self.assertRaises(ValueError):
+                tfb_fs.make_dir_id(f_reg)
+
+            moved = root / "sub_orig"
+            sub.rename(moved)
+            sub.mkdir()
+            dir_id_2 = BUNDLE.make_dir_id(sub)
+            self.assertNotEqual(dir_id_2, dir_id_1)
+
+    def test_v225_wave1b_volume_capabilities_coarse_rev_and_advisory_lock(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dev = root.stat().st_dev
+            with BUNDLE._FS_VOL_CAPS_GUARD:
+                saved_vol = dict(BUNDLE._FS_VOL_CAPS_CACHE)
+            with BUNDLE._FS_COARSE_TS_GUARD:
+                saved_ts = dict(BUNDLE._FS_COARSE_TS_CACHE)
+            try:
+                with BUNDLE._FS_VOL_CAPS_GUARD:
+                    BUNDLE._FS_VOL_CAPS_CACHE.pop(dev, None)
+                caps = BUNDLE.get_volume_capabilities(root)
+                self.assertEqual(
+                    set(caps.keys()),
+                    {
+                        "case_insensitive",
+                        "unicode_normalizing",
+                        "coarse_timestamps",
+                        "supports_hardlink",
+                        "supports_rename_noreplace",
+                    },
+                )
+                self.assertTrue(all(isinstance(v, bool) for v in caps.values()))
+                self.assertEqual(list(root.iterdir()), [])
+                # Cached call avoids re-probing
+                with mock.patch.object(os, "open", side_effect=AssertionError("expected cache hit")):
+                    caps2 = BUNDLE.get_volume_capabilities(root)
+                self.assertEqual(caps2, caps)
+
+                # allow_probe=False creates zero probe files even when dir mtime is forced to a whole second
+                with BUNDLE._FS_COARSE_TS_GUARD:
+                    BUNDLE._FS_COARSE_TS_CACHE.pop(dev, None)
+                whole_sec = root / "whole_sec"
+                whole_sec.mkdir()
+                os.utime(whole_sec, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+                res_no_probe = BUNDLE._fs_is_coarse_timestamp_dev(whole_sec, allow_probe=False)
+                self.assertIsInstance(res_no_probe, bool)
+                self.assertEqual(list(whole_sec.iterdir()), [])
+
+                # 8-colon coarse entry rev and rev_matches_entry(require_content=...)
+                sample = root / "sample.txt"
+                sample.write_bytes(b"hello-world")
+                st = sample.lstat()
+                sha = hashlib.sha256(b"hello-world").hexdigest()
+                base_rev = BUNDLE._make_base_entry_rev(sample, st)
+                coarse_rev = BUNDLE.make_coarse_entry_rev(st, sha)
+                content_rev = BUNDLE.make_content_rev(st, sha)
+                self.assertEqual(base_rev.count(":"), 6)
+                self.assertEqual(content_rev.count(":"), 7)
+                self.assertEqual(coarse_rev.count(":"), 8)
+                self.assertIn(":h:" + sha[:16], coarse_rev)
+
+                self.assertTrue(BUNDLE.rev_matches_entry(coarse_rev, sample, st, sha))
+                self.assertFalse(BUNDLE.rev_matches_entry(coarse_rev, sample, st, "f" * 64))
+                self.assertFalse(BUNDLE.rev_matches_entry(coarse_rev, sample, st, None))
+                self.assertFalse(BUNDLE.rev_matches_entry(coarse_rev, sample, st, sha, require_content=True))
+                self.assertFalse(BUNDLE.rev_matches_entry(base_rev, sample, st, sha, require_content=True))
+                self.assertTrue(BUNDLE.rev_matches_entry(content_rev, sample, st, sha, require_content=True))
+                self.assertFalse(BUNDLE.rev_matches_entry(content_rev, sample, st, None, require_content=True))
+
+                # advisory_lock_fd acquires and releases flock cleanly
+                with open(sample, "rb") as f_lock:
+                    with BUNDLE.advisory_lock_fd(f_lock.fileno()):
+                        with open(sample, "rb") as f_probe:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(f_probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with open(sample, "rb") as f_probe2:
+                        fcntl.flock(f_probe2.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(f_probe2.fileno(), fcntl.LOCK_UN)
+            finally:
+                with BUNDLE._FS_VOL_CAPS_GUARD:
+                    BUNDLE._FS_VOL_CAPS_CACHE.clear()
+                    BUNDLE._FS_VOL_CAPS_CACHE.update(saved_vol)
+                with BUNDLE._FS_COARSE_TS_GUARD:
+                    BUNDLE._FS_COARSE_TS_CACHE.clear()
+                    BUNDLE._FS_COARSE_TS_CACHE.update(saved_ts)
+
+    def test_v225_wave1b_plan_move_independent_case_and_unicode_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            s1, s2, dst = root / "s1", root / "s2", root / "dst"
+            for d in (s1, s2, dst):
+                d.mkdir()
+            (s1 / "Kit.txt").write_text("upper", encoding="utf-8")
+            (s2 / "kit.txt").write_text("lower", encoding="utf-8")
+            (s1 / "caf\u00e9.txt").write_text("nfc", encoding="utf-8")
+            (s2 / "cafe\u0301.txt").write_text("nfd", encoding="utf-8")
+
+            matrix = (
+                (False, False, True, True),
+                (True, False, False, False),
+                (False, True, True, False),
+                (True, True, False, False),
+            )
+            for ci, uni, expect_case_ok, expect_uni_ok in matrix:
+                with (
+                    mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=ci),
+                    mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=uni),
+                ):
+                    ops_c, err_c = BUNDLE.plan_move_operations(root, dst, ["/s1/Kit.txt", "/s2/kit.txt"])
+                    if expect_case_ok:
+                        self.assertIsNone(err_c, f"ci={ci} uni={uni}")
+                        self.assertEqual(len(ops_c), 2)
+                    else:
+                        self.assertEqual(ops_c, [], f"ci={ci} uni={uni}")
+                        self.assertEqual(err_c[0], 409)
+
+                    for order in (["/s1/caf\u00e9.txt", "/s2/cafe\u0301.txt"], ["/s2/cafe\u0301.txt", "/s1/caf\u00e9.txt"]):
+                        ops_u, err_u = BUNDLE.plan_move_operations(root, dst, order)
+                        if expect_uni_ok:
+                            self.assertIsNone(err_u, f"ci={ci} uni={uni} order={order}")
+                            self.assertEqual(len(ops_u), 2)
+                        else:
+                            self.assertEqual(ops_u, [], f"ci={ci} uni={uni} order={order}")
+                            self.assertEqual(err_u[0], 409)
+
+            # Existing NFD entry in destination blocks NFC incoming item when only unicode_normalizing=True
+            (dst / "cafe\u0301.txt").write_text("existing-nfd", encoding="utf-8")
+            with (
+                mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=False),
+                mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=True),
+            ):
+                ops_ex, err_ex = BUNDLE.plan_move_operations(root, dst, ["/s1/caf\u00e9.txt"])
+                self.assertEqual(ops_ex, [])
+                self.assertEqual(err_ex[0], 409)
+
+    def test_v225_defect_02_volume_capabilities_unwritable_dir_must_not_leak_staging(self) -> None:
+        # DEF-v2.2.5-02: get_volume_capabilities() creates nfc_probe via make_staging_path()
+        # before trying to open lower_probe; if lower_probe open raises OSError (e.g., 0o555 dir),
+        # early return skips unregister_staging_path(nfc_probe), leaking into _FS_ACTIVE_STAGING.
+        with tempfile.TemporaryDirectory() as tmp:
+            ro_dir = Path(tmp).resolve() / "ro"
+            ro_dir.mkdir()
+            os.chmod(ro_dir, 0o555)
+            dev = ro_dir.stat().st_dev
+            with BUNDLE._FS_VOL_CAPS_GUARD:
+                saved_vol = dict(BUNDLE._FS_VOL_CAPS_CACHE)
+                BUNDLE._FS_VOL_CAPS_CACHE.pop(dev, None)
+            with BUNDLE._FS_STAGING_LOCK:
+                before_staging = set(BUNDLE._FS_ACTIVE_STAGING)
+            orig_open = os.open
+
+            def _deny_lower_probe(path, flags, mode=0o777, *args, **kwargs):
+                if ".tfb-tmp-ci-a-" in str(path):
+                    raise PermissionError("simulated unwritable directory")
+                return orig_open(path, flags, mode, *args, **kwargs)
+
+            try:
+                if os.geteuid() == 0:
+                    with mock.patch.object(os, "open", side_effect=_deny_lower_probe):
+                        BUNDLE.get_volume_capabilities(ro_dir)
+                else:
+                    BUNDLE.get_volume_capabilities(ro_dir)
+                with BUNDLE._FS_STAGING_LOCK:
+                    after_staging = set(BUNDLE._FS_ACTIVE_STAGING)
+                leaked = sorted(after_staging - before_staging)
+                self.assertEqual(leaked, [], f"get_volume_capabilities leaked staging registrations on unwritable dir: {leaked}")
+            finally:
+                with BUNDLE._FS_STAGING_LOCK:
+                    BUNDLE._FS_ACTIVE_STAGING.intersection_update(before_staging)
+                with BUNDLE._FS_VOL_CAPS_GUARD:
+                    BUNDLE._FS_VOL_CAPS_CACHE.clear()
+                    BUNDLE._FS_VOL_CAPS_CACHE.update(saved_vol)
+                os.chmod(ro_dir, 0o755)
 
 
 

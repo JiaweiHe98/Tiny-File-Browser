@@ -253,6 +253,46 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                     dev_assets._load_static_manifest()
                 self.assertIn("missing static manifest", str(d_ctx.exception))
 
+    def test_v225_a17_gzip_deterministic_unix_os_byte_and_html_parity(self) -> None:
+        import base64
+        import re
+
+        # Verify helper sets mtime=0 and canonical Unix OS byte 0x03 regardless of host platform.
+        sample_gz = BUILD._gzip_deterministic(b"tiny-file-browser-a17", compresslevel=9)
+        self.assertGreaterEqual(len(sample_gz), 10)
+        self.assertEqual(sample_gz[4:8], b"\x00\x00\x00\x00")
+        self.assertEqual(sample_gz[9], 0x03)
+        self.assertEqual(gzip.decompress(sample_gz), b"tiny-file-browser-a17")
+
+        # Decode embedded Base85 gzip shell from the shipped file_browser.py artifact.
+        import ast
+
+        bundle_src = (REPO_ROOT / "file_browser.py").read_text(encoding="utf-8")
+        tree = ast.parse(bundle_src)
+        b85_bytes = None
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "_EMBEDDED_SHELL_GZIP_B85" for t in node.targets)
+            ):
+                b85_bytes = ast.literal_eval(node.value)
+                break
+        self.assertIsInstance(b85_bytes, bytes, "could not locate _EMBEDDED_SHELL_GZIP_B85 bytes literal in file_browser.py")
+        self.assertEqual(b85_bytes, BUNDLE._EMBEDDED_SHELL_GZIP_B85)
+        gz_payload = base64.b85decode(b85_bytes)
+        self.assertEqual(gz_payload[:2], b"\x1f\x8b")
+        self.assertEqual(gz_payload[4:8], b"\x00\x00\x00\x00", "embedded gzip mtime must be zero")
+        self.assertEqual(gz_payload[9], 0x03, "embedded gzip OS byte (offset 9) must be 0x03 (Unix)")
+
+        # Decompressed HTML matches freshly built HTML byte-for-byte.
+        decompressed_html = gzip.decompress(gz_payload).decode("utf-8")
+        expected_html = BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
+        self.assertEqual(decompressed_html, expected_html)
+
+        rebuilt_src, stats = BUILD.build_bundle_with_stats()
+        self.assertEqual(rebuilt_src, bundle_src)
+        self.assertEqual(stats["shell_gzip"], len(gz_payload))
+
 
 class HttpNegotiationCachingAndBootTests(ServerCase):
     def test_shell_gzip_identity_q0_head_and_etag_304(self) -> None:
