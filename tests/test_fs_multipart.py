@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -393,4 +394,59 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 )
                 self.assertEqual(ops_uni, [])
                 self.assertEqual(err_uni[0], 409)
+
+    def test_v224_wave1d_safe_upload_target_default_rejects_backslashes(self) -> None:
+        from tfb import fs as tfb_fs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            uploads = root / "uploads"
+            uploads.mkdir()
+
+            bad_names = (
+                "a\\b.txt",
+                "\\evil.txt",
+                "sub/a\\b.txt",
+                "..\\escape.txt",
+                "dir\\sub\\file.txt",
+                "trail\\",
+            )
+            for name in bad_names:
+                self.assertIsNone(BUNDLE.safe_upload_target(root, uploads, name), f"bundle accepted {name!r}")
+                self.assertIsNone(tfb_fs.safe_upload_target(root, uploads, name), f"dev accepted {name!r}")
+
+            # Literal percent-encoded sequence (no raw backslash) and POSIX/Unicode nested paths remain valid.
+            self.assertEqual(BUNDLE.safe_upload_target(root, uploads, "a%5Cb.txt"), uploads / "a%5Cb.txt")
+            self.assertEqual(tfb_fs.safe_upload_target(root, uploads, "a%5Cb.txt"), uploads / "a%5Cb.txt")
+            self.assertEqual(BUNDLE.safe_upload_target(root, uploads, "a/b/c.txt"), uploads / "a" / "b" / "c.txt")
+            self.assertEqual(tfb_fs.safe_upload_target(root, uploads, "a/b/c.txt"), uploads / "a" / "b" / "c.txt")
+            self.assertEqual(BUNDLE.safe_upload_target(root, uploads, "目录/文件.txt"), uploads / "目录" / "文件.txt")
+            self.assertEqual(tfb_fs.safe_upload_target(root, uploads, "目录/文件.txt"), uploads / "目录" / "文件.txt")
+
+            # Explicit opt-out keeps backward-compatible separator rewriting when requested.
+            self.assertEqual(
+                BUNDLE.safe_upload_target(root, uploads, "a\\b.txt", reject_backslash=False),
+                uploads / "a" / "b.txt",
+            )
+
+    def test_v224_wave1d_clean_relative_path_preserves_backslashes(self) -> None:
+        src = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "uploads-queue.js").read_text(encoding="utf-8")
+        marker = "function cleanRelativePath("
+        start = src.index(marker)
+        end = src.index("\n}", start) + 2
+        fn_src = src[start:end]
+        script = (
+            fn_src
+            + "\nconst assert = require('node:assert/strict');"
+            + "\nassert.equal(cleanRelativePath('a\\\\b.txt', 'a\\\\b.txt'), 'a\\\\b.txt');"
+            + "\nassert.equal(cleanRelativePath('sub/a\\\\b.txt', 'a\\\\b.txt'), 'sub/a\\\\b.txt');"
+            + "\nassert.equal(cleanRelativePath('/a//./b/../c.txt', 'c.txt'), 'a/b/c.txt');"
+            + "\nassert.equal(cleanRelativePath('', 'fallback.txt'), 'fallback.txt');"
+            + "\nassert.equal(cleanRelativePath('../..', 'fallback.txt'), 'fallback.txt');"
+            + "\nconsole.log('OK');"
+        )
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"node failed: stdout={res.stdout!r} stderr={res.stderr!r}")
+        self.assertEqual(res.stdout.strip(), "OK")
+
 

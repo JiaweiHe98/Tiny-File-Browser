@@ -674,3 +674,54 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
     ) -> tuple[int, dict[str, str], dict[str, object]]:
         status, hdrs, data = self._req(host, port, method, path, headers=headers)
         return status, hdrs, json.loads(data.decode("utf-8"))
+
+    def test_v224_wave1d_auth_csrf_readonly_precedence_over_428_and_400(self) -> None:
+        tok = "precedence-secret-428"
+        auth_hdr = {"Authorization": f"Bearer {tok}"}
+        wrong_auth_hdr = {"Authorization": "Bearer wrong-token"}
+        cases: list[tuple[str, str, bytes | str, dict[str, str], int, str]] = [
+            ("/_tfb/api/save", "api/save", json.dumps({"path": "/hello.txt", "content": "x"}), {"Content-Type": "application/json"}, 428, "precondition_required"),
+            ("/_tfb/api/rename", "api/rename", json.dumps({"path": "/hello.txt", "new_name": "renamed.txt"}), {"Content-Type": "application/json"}, 428, "precondition_required"),
+            ("/_tfb/api/move", "api/move", json.dumps({"sources": ["/hello.txt"], "destination": "/sub"}), {"Content-Type": "application/json"}, 428, "precondition_required"),
+            ("/_tfb/api/delete", "api/delete", json.dumps({"paths": ["/hello.txt"]}), {"Content-Type": "application/json"}, 428, "precondition_required"),
+            ("/hello.txt?action=rename", "legacy rename", "name=renamed.txt", {"Content-Type": "application/x-www-form-urlencoded"}, 428, "precondition_required"),
+            ("/hello.txt?action=delete", "legacy delete", b"", {}, 428, "precondition_required"),
+            ("/_tfb/api/upload?path=/", "api/upload backslash", b"bad", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a\\b.txt"}, 400, "backslashes"),
+            ("/?action=upload", "legacy upload backslash", b"bad", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a\\b.txt"}, 400, "backslashes"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "hello.txt").write_text("keep-intact", encoding="utf-8")
+            (root / "sub").mkdir()
+
+            ro_host, ro_port = self._start_matrix_server(root, token=tok, read_only=True)
+            ro_same = {**auth_hdr, "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+            for url, label, body, base_hdrs, _exp_st, _marker in cases:
+                st_no, _, _ = self._req(ro_host, ro_port, "POST", url, body=body, headers=base_hdrs)
+                self.assertEqual(st_no, 401, f"{label} without token must return 401")
+                st_bad, _, _ = self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **wrong_auth_hdr})
+                self.assertEqual(st_bad, 401, f"{label} with wrong token must return 401")
+                st_orig, _, _ = self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **auth_hdr, "Origin": "http://evil.example"})
+                self.assertEqual(st_orig, 403, f"{label} cross-origin must return 403")
+                st_sfs, _, _ = self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **auth_hdr, "Sec-Fetch-Site": "cross-site"})
+                self.assertEqual(st_sfs, 403, f"{label} cross-site must return 403")
+                st_ro, _, data_ro = self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **ro_same})
+                self.assertEqual(st_ro, 403, f"{label} in --read-only must return 403 before 428/400")
+                self.assertIn("read-only", str(json.loads(data_ro.decode("utf-8")).get("error", "")))
+
+            w_host, w_port = self._start_matrix_server(root, token=tok, read_only=False)
+            w_same = {**auth_hdr, "Origin": f"http://{w_host}:{w_port}", "Sec-Fetch-Site": "same-origin"}
+            for url, label, body, base_hdrs, exp_st, marker in cases:
+                st, _, raw = self._req(w_host, w_port, "POST", url, body=body, headers={**base_hdrs, **w_same})
+                payload = json.loads(raw.decode("utf-8"))
+                self.assertEqual(st, exp_st, f"{label} on writable server expected {exp_st}: {payload}")
+                self.assertFalse(payload.get("ok"))
+                if exp_st == 428:
+                    self.assertEqual(payload.get("code"), marker)
+                else:
+                    self.assertIn(marker, str(payload.get("error", "")).lower())
+
+            self.assertEqual((root / "hello.txt").read_text(encoding="utf-8"), "keep-intact")
+            self.assertEqual(list((root / "sub").iterdir()), [])
+
