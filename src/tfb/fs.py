@@ -698,8 +698,6 @@ def get_volume_capabilities(directory: Path) -> dict[str, bool]:
     upper_probe = lower_probe.with_name(lower_probe.name.replace("-a-", "-A-"))
     hl_probe = make_staging_path(directory, ".tfb-tmp-hl-")
     rn_probe = make_staging_path(directory, ".tfb-tmp-rn-")
-    nfc_probe = make_staging_path(directory, ".tfb-tmp-uni-" + unicodedata.normalize("NFC", "caf\u00e9") + "-")
-    nfd_probe = nfc_probe.with_name(nfc_probe.name.replace(unicodedata.normalize("NFC", "caf\u00e9"), unicodedata.normalize("NFD", "caf\u00e9")))
 
     folded = False
     uni_norm = False
@@ -754,6 +752,8 @@ def get_volume_capabilities(directory: Path) -> dict[str, bool]:
         unregister_staging_path(hl_probe)
         unregister_staging_path(rn_probe)
 
+    nfc_probe = make_staging_path(directory, ".tfb-tmp-uni-" + unicodedata.normalize("NFC", "caf\u00e9") + "-")
+    nfd_probe = nfc_probe.with_name(nfc_probe.name.replace(unicodedata.normalize("NFC", "caf\u00e9"), unicodedata.normalize("NFD", "caf\u00e9")))
     u_fd = -1
     try:
         u_fd = os.open(str(nfc_probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
