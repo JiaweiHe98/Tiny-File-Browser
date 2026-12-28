@@ -338,6 +338,21 @@ def _validate_waivers_data(data: object, errors: list[str], label: str) -> list[
                 errors.append(f"{label}: waivers[{idx}].{key} must be a non-empty string")
         if not (isinstance(entry["approved_in_pr"], (str, int)) and str(entry["approved_in_pr"]).strip()):
             errors.append(f"{label}: waivers[{idx}].approved_in_pr must be non-empty")
+        for bound_key in ("max_values", "min_values"):
+            if bound_key not in entry:
+                continue
+            if entry["category"] != "budget-ceiling":
+                errors.append(f"{label}: waivers[{idx}].{bound_key} is only allowed for budget-ceiling waivers")
+                continue
+            bounds = entry[bound_key]
+            if not isinstance(bounds, dict) or not bounds:
+                errors.append(f"{label}: waivers[{idx}].{bound_key} must be a non-empty object")
+                continue
+            for bk, bv in bounds.items():
+                if not isinstance(bk, str) or not bk.strip():
+                    errors.append(f"{label}: waivers[{idx}].{bound_key} keys must be non-empty strings")
+                if not isinstance(bv, int) or isinstance(bv, bool) or bv <= 0:
+                    errors.append(f"{label}: waivers[{idx}].{bound_key}[{bk!r}] must be a positive int")
         valid.append(entry)
     return valid
 
@@ -809,12 +824,28 @@ def _check_version_budgets_and_waivers(repo_root: Path, base_ref: str | None, er
             except json.JSONDecodeError:
                 base_budgets = None
             if isinstance(base_budgets, dict):
-                waived_targets: set[str] = set()
-                for w in waivers:
-                    if w.get("category") == "budget-ceiling":
-                        for t in w.get("targets", []):
-                            if isinstance(t, str):
-                                waived_targets.add(t)
+                budget_waivers = [w for w in waivers if w.get("category") == "budget-ceiling"]
+
+                def _is_budget_waived(metric: str, short_key: str, cur_v: int, is_increase: bool) -> bool:
+                    bound_key = "max_values" if is_increase else "min_values"
+                    for w in budget_waivers:
+                        raw_targets = w.get("targets", [])
+                        if not isinstance(raw_targets, list):
+                            continue
+                        if metric not in raw_targets and short_key not in raw_targets:
+                            continue
+                        bounds = w.get(bound_key)
+                        if bounds is None:
+                            return True
+                        if isinstance(bounds, dict):
+                            limit = bounds.get(metric)
+                            if limit is None:
+                                limit = bounds.get(short_key)
+                            if isinstance(limit, int) and not isinstance(limit, bool):
+                                if (cur_v <= limit) if is_increase else (cur_v >= limit):
+                                    return True
+                    return False
+
                 for sec in ("artifacts", "agent_context"):
                     cur_blk = budgets.get(sec, {})
                     old_blk = base_budgets.get(sec, {})
@@ -823,7 +854,7 @@ def _check_version_budgets_and_waivers(repo_root: Path, base_ref: str | None, er
                             cur_v = cur_blk.get(k)
                             if isinstance(old_v, int) and isinstance(cur_v, int) and cur_v > old_v:
                                 metric = f"{sec}.{k}"
-                                if metric not in waived_targets and k not in waived_targets:
+                                if not _is_budget_waived(metric, k, cur_v, is_increase=True):
                                     errors.append(f"budgets.json ceiling increased without budget-ceiling waiver: {metric} ({old_v} -> {cur_v})")
                 cur_tests = budgets.get("tests", {})
                 old_tests = base_budgets.get("tests", {})
@@ -832,7 +863,7 @@ def _check_version_budgets_and_waivers(repo_root: Path, base_ref: str | None, er
                         cur_v = cur_tests.get(k)
                         if isinstance(old_v, int) and isinstance(cur_v, int) and cur_v < old_v:
                             metric = f"tests.{k}"
-                            if metric not in waived_targets and k not in waived_targets:
+                            if not _is_budget_waived(metric, k, cur_v, is_increase=False):
                                 errors.append(f"budgets.json test floor decreased without budget-ceiling waiver: {metric} ({old_v} -> {cur_v})")
 
     return budgets
