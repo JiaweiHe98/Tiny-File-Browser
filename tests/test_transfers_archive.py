@@ -1285,5 +1285,35 @@ class TransferAndArchiveTests(ServerCase):
                     mp_paths.append(str(msg.get("path")))
         self.assertIn("/sub", mp_paths, f"multipart nested empty_dirs omitted /sub WS broadcast; got {mp_paths}")
 
+        # Aborted raw nested upload after creating /sub/early_dir must still broadcast /sub in finally:
+        ab_sock = socket.create_connection((self.host, self.port), timeout=5)
+        try:
+            req = (
+                "POST /_tfb/api/upload?path=/sub&conflict=rename HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "X-TFB-Filename: early_dir/aborted.txt\r\n"
+                "Content-Length: 4096\r\n"
+                "Connection: close\r\n\r\n"
+                "partial"
+            ).encode("ascii")
+            ab_sock.sendall(req)
+        finally:
+            ab_sock.close()
+
+        ab_paths: list[str] = []
+        sock.settimeout(1.5)
+        while True:
+            try:
+                op, payload = self.recv_ws_frame(sock, buf)
+            except socket.timeout:
+                break
+            if op == 1:
+                msg = json.loads(payload.decode("utf-8"))
+                if msg.get("type") == "changed" and msg.get("action") == "upload":
+                    ab_paths.append(str(msg.get("path")))
+        self.assertTrue((self.root / "sub" / "early_dir").is_dir())
+        self.assertIn("/sub", ab_paths, f"aborted raw nested upload omitted /sub WS broadcast; got {ab_paths}")
+
 
 

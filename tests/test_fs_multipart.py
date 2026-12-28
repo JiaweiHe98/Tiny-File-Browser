@@ -685,6 +685,34 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertEqual((src / "a.txt").read_text(encoding="utf-8"), "hello")
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
 
+            copied2 = BUNDLE.copy_tree_staged(src, root, "myfolder", allow_rename=True)
+            self.assertEqual(copied2, root / "myfolder (2)")
+            self.assertEqual((copied2 / "a.txt").read_text(encoding="utf-8"), "hello")
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
+
+            # Verify fallback os.rename ENOTEMPTY advances cleanly from "myfolder (2)" to "myfolder (3)"
+            import shutil
+
+            shutil.rmtree(copied2)
+            real_rename = os.rename
+            raised_once = {"flag": False}
+
+            def _enotempty_on_2(s, d):
+                if not raised_once["flag"] and Path(d).name == "myfolder (2)":
+                    raised_once["flag"] = True
+                    raise OSError(errno.ENOTEMPTY, "directory not empty")
+                return real_rename(s, d)
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_enotempty_on_2),
+            ):
+                copied3 = BUNDLE.copy_tree_staged(src, root, "myfolder", allow_rename=True)
+            self.assertTrue(raised_once["flag"])
+            self.assertEqual(copied3, root / "myfolder (3)")
+            self.assertEqual((copied3 / "a.txt").read_text(encoding="utf-8"), "hello")
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
+
     def test_v224_defect_plan_move_overlaps_and_duplicates_order_independent(self) -> None:
         # DEF-v2.2.4-09: plan_move_operations must reject overlaps (even when parent is already in dest),
         # exact duplicates (with 400, even when already in dest), and unsupported entry types before filtering no-ops.

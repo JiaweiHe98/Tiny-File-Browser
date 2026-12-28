@@ -941,6 +941,8 @@ class E2ECrudUploadTests(E2EBaseCase):
         mob.set_input_files("#file-input", [{"name": "mob_ok.txt", "mimeType": "text/plain", "buffer": b"m"}])
         mob.wait_for_selector('#upload-status[data-state="done"]')
         self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click("#close-upload-status")
+        mob.wait_for_selector("#upload-status", state="hidden")
         mob.click('button[aria-label="Actions for dup_file.txt"]')
         mob.locator('#row-menu .menu-item:has-text("Copy...")').click()
         mob.wait_for_selector("#picker-dialog[open]")

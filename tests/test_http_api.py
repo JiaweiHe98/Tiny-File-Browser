@@ -2152,18 +2152,37 @@ class HttpApiFeatureTests(ServerCase):
         self.assertFalse((dest / "good.txt").exists(), "good.txt was copied before nested FIFO was rejected")
         self.assertEqual(list(dest.iterdir()), [])
 
+        locked_dir = self.root / "locked_sub_dir"
+        locked_dir.mkdir()
+        (locked_dir / "secret.txt").write_text("hidden", encoding="utf-8")
+        os.chmod(locked_dir, 0o000)
+        self.addCleanup(lambda: os.chmod(locked_dir, 0o755) if locked_dir.exists() else None)
+        st_l, _hl, body_l = self.json_request(
+            "POST",
+            "/_tfb/api/copy",
+            {"sources": ["/good.txt", "/locked_sub_dir"], "destination": "/dest"},
+        )
+        self.assertEqual(st_l, 403, f"expected 403 for unreadable nested dir copy: {body_l}")
+        self.assertFalse((dest / "good.txt").exists(), "good.txt was copied before unreadable dir was rejected")
+        self.assertEqual(list(dest.iterdir()), [])
+
     def test_v224_defect_batch_write_disconnect_must_not_leak_active_transfers(self) -> None:
-        # DEF-v2.2.4-11: BrokenPipeError raised from send_json() inside finally: of api_move/api_copy/_perform_delete
-        # aborts before self.broadcast_change() and self._end_transfer(), leaking active_transfers permanently.
+        # DEF-v2.2.4-11: BrokenPipeError raised from send_json() must not abort broadcast_change()
+        # or leak active_transfers across save/mkdir/rename/copy/move/delete.
         import http.client
         import json
+        import socket
         import time
 
         dest = self.root / "disc_dest"
         dest.mkdir()
+        (self.root / "disc_save.txt").write_text("old-save", encoding="utf-8")
+        (self.root / "disc_ren.txt").write_text("ren", encoding="utf-8")
         (self.root / "disc_cp.txt").write_text("copy", encoding="utf-8")
         (self.root / "disc_mv.txt").write_text("move", encoding="utf-8")
         (self.root / "disc_del.txt").write_text("del", encoding="utf-8")
+        save_spec = self._entry_spec("/disc_save.txt")
+        ren_spec = self._entry_spec("/disc_ren.txt")
         mv_spec = self._entry_spec("/disc_mv.txt")
         del_spec = self._entry_spec("/disc_del.txt")
 
@@ -2173,11 +2192,14 @@ class HttpApiFeatureTests(ServerCase):
         orig_send_json = BUNDLE._HttpBaseMixin.send_json
 
         cases = (
-            ("copy", "/_tfb/api/copy", {"sources": ["/disc_cp.txt"], "destination": "/disc_dest"}, "copied"),
-            ("move", "/_tfb/api/move", {"sources": ["/disc_mv.txt"], "destination": "/disc_dest", "expected": {"/disc_mv.txt": mv_spec}}, "moved"),
-            ("delete", "/_tfb/api/delete", {"paths": ["/disc_del.txt"], "expected": {"/disc_del.txt": del_spec}}, "deleted"),
+            ("save", "/_tfb/api/save", {"path": "/disc_save.txt", "content": "new-save", "expected_rev": save_spec["rev"]}, "etag", [("save", "/")]),
+            ("mkdir", "/_tfb/api/mkdir", {"path": "/", "name": "disc_dir"}, "href", [("mkdir", "/")]),
+            ("rename", "/_tfb/api/rename", {"path": "/disc_ren.txt", "new_name": "disc_ren2.txt", "expected_rev": ren_spec["rev"]}, "display_path", [("rename", "/")]),
+            ("copy", "/_tfb/api/copy", {"sources": ["/disc_cp.txt"], "destination": "/disc_dest"}, "copied", [("copy", "/disc_dest")]),
+            ("move", "/_tfb/api/move", {"sources": ["/disc_mv.txt"], "destination": "/disc_dest", "expected": {"/disc_mv.txt": mv_spec}}, "moved", [("move", "/"), ("move", "/disc_dest")]),
+            ("delete", "/_tfb/api/delete", {"paths": ["/disc_del.txt"], "expected": {"/disc_del.txt": del_spec}}, "deleted", [("delete", "/")]),
         )
-        for action, url, payload, key in cases:
+        for action, url, payload, key, expected_events in cases:
             fired = {"done": False}
 
             def _boom_once(handler_self, data, status=200, head_only=False, _key=key, _fired=fired):
@@ -2196,16 +2218,31 @@ class HttpApiFeatureTests(ServerCase):
                     conn.close()
 
             self.assertTrue(fired["done"], f"spy did not fire for {action}")
-            time.sleep(0.05)
+            deadline = time.monotonic() + 1.0
+            while self.server.active_transfers != 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(self.server.active_transfers, 0, f"{action} leaked active_transfers={self.server.active_transfers}")
             self.assertGreater(self.server.idle_seconds(), 0.0, f"{action} froze idle_seconds() at 0.0")
 
+            received: list[tuple[str, str]] = []
             sock.settimeout(2.0)
-            op, frame = self.recv_ws_frame(sock, buf)
-            self.assertEqual(op, 1)
-            event = json.loads(frame.decode("utf-8"))
-            self.assertEqual(event.get("type"), "changed")
-            self.assertEqual(event.get("action"), action)
+            while len(received) < len(expected_events):
+                op, frame = self.recv_ws_frame(sock, buf)
+                if op == 1:
+                    event = json.loads(frame.decode("utf-8"))
+                    if event.get("type") == "changed":
+                        received.append((str(event.get("action")), str(event.get("path"))))
+            sock.settimeout(0.15)
+            while True:
+                try:
+                    op, frame = self.recv_ws_frame(sock, buf)
+                except socket.timeout:
+                    break
+                if op == 1:
+                    event = json.loads(frame.decode("utf-8"))
+                    if event.get("type") == "changed":
+                        received.append((str(event.get("action")), str(event.get("path"))))
+            self.assertEqual(sorted(received), sorted(expected_events), f"{action} WS events mismatch")
 
 
 def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:
