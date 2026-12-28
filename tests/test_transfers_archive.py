@@ -580,3 +580,149 @@ class TransferAndArchiveTests(ServerCase):
         with zipfile.ZipFile(io.BytesIO(pct_zip), "r") as zf:
             self.assertEqual(zf.read("a%20b.txt"), b"percent-name")
 
+    def test_v224_wave1d_upload_backslash_400_and_connection_close_all_channels(self) -> None:
+        import tempfile
+
+        # 1. Raw uploads (API + legacy) reject literal/single-decoded backslashes before touching disk.
+        for endpoint, raw_hdr in (
+            ("/_tfb/api/upload?path=/", "a\\b.txt"),
+            ("/_tfb/api/upload?path=/", "sub/a%5Cb.txt"),
+            ("/_tfb/api/upload?path=/", "\\evil.txt"),
+            ("/?action=upload", "a\\b.txt"),
+        ):
+            st, hdrs, body = self.json_request(
+                "POST",
+                endpoint,
+                b"payload",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": raw_hdr},
+            )
+            self.assertEqual(st, 400, f"expected 400 for {endpoint} X-TFB-Filename={raw_hdr!r}: {body}")
+            self.assertFalse(body.get("ok"))
+            self.assertEqual(body.get("error"), "backslashes are not allowed in upload paths")
+            self.assertEqual(hdrs.get("connection", "").lower(), "close")
+            self.assertEqual(list(self.root.iterdir()), [])
+
+        # Double-encoded %255C single-decodes to literal a%5Cb.txt (no backslash) and succeeds.
+        st_pct, _h_pct, b_pct = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/",
+            b"literal-pct",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a%255Cb.txt"},
+        )
+        self.assertEqual(st_pct, 200, f"expected 200 for double-encoded filename: {b_pct}")
+        pct_path = self.root / "a%5Cb.txt"
+        self.assertEqual(pct_path.read_bytes(), b"literal-pct")
+        pct_path.unlink()
+
+        # 2. Raw TCP keep-alive framing check: server returns 400 + Connection: close and closes socket cleanly.
+        sock = socket.create_connection((self.host, self.port), timeout=5)
+        try:
+            req = (
+                "POST /_tfb/api/upload?path=/ HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Connection: keep-alive\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "X-TFB-Filename: a\\b.txt\r\n"
+                "Content-Length: 4096\r\n\r\n"
+            ).encode("ascii") + (b"x" * 4096)
+            sock.sendall(req)
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            raw_resp = b"".join(chunks).decode("latin-1")
+        finally:
+            sock.close()
+        head_part, _, json_part = raw_resp.partition("\r\n\r\n")
+        self.assertIn(" 400 ", head_part.splitlines()[0])
+        self.assertIn("connection: close", head_part.lower())
+        self.assertEqual(json.loads(json_part)["error"], "backslashes are not allowed in upload paths")
+        self.assertEqual(self.json_request("GET", "/_tfb/api/list?path=/")[0], 200)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+        # 3. Multipart file filename, RFC 5987 filename*, and empty_dirs reject backslashes across API + legacy.
+        boundary = "BSBOUNDARY"
+        rfc_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="files"; filename="safe.txt"; '
+            "filename*=UTF-8''sub%5Cevil.txt\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n"
+            "evil\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        rfc_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+        mp_file_body, mp_file_hdrs = self.multipart([("files", "a\\b.txt", b"bad")])
+        mp_dir_body, mp_dir_hdrs = self.multipart([("empty_dirs", None, json.dumps(["bad\\dir"]).encode("utf-8"))])
+        for endpoint, body, hdrs in (
+            ("/_tfb/api/upload?path=/", mp_file_body, mp_file_hdrs),
+            ("/?action=upload", mp_file_body, mp_file_hdrs),
+            ("/_tfb/api/upload?path=/", rfc_body, rfc_hdrs),
+            ("/?action=upload", rfc_body, rfc_hdrs),
+            ("/_tfb/api/upload?path=/", mp_dir_body, mp_dir_hdrs),
+            ("/?action=upload", mp_dir_body, mp_dir_hdrs),
+        ):
+            st, rh, data = self.json_request("POST", endpoint, body, hdrs)
+            self.assertEqual(st, 400, f"expected 400 for multipart {endpoint}: {data}")
+            self.assertFalse(data.get("ok"))
+            self.assertEqual(data.get("error"), "backslashes are not allowed in upload paths")
+            self.assertEqual(rh.get("connection", "").lower(), "close")
+            self.assertEqual(list(self.root.iterdir()), [])
+
+        # 4. Malformed JSON empty_dirs ValueError stays isolated from path-validation ValueError.
+        bad_json_body, bad_json_hdrs = self.multipart([
+            ("empty_dirs", None, b"{not-valid-json"),
+            ("files", "ok.txt", b"ok-data"),
+        ])
+        st_bad_json, _hb, d_bad_json = self.json_request("POST", "/_tfb/api/upload?path=/", bad_json_body, bad_json_hdrs)
+        self.assertEqual(st_bad_json, 200, f"malformed empty_dirs JSON must not abort valid file: {d_bad_json}")
+        self.assertEqual((self.root / "ok.txt").read_bytes(), b"ok-data")
+        (self.root / "ok.txt").unlink()
+
+        # 5. Invalid raw destination sets Connection: close cleanly.
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            esc = self.root / "escape_dir"
+            esc.symlink_to(outside_tmp)
+            try:
+                for bad_name in ("", "escape_dir/pwn.txt"):
+                    st_inv, h_inv, d_inv = self.json_request(
+                        "POST",
+                        "/_tfb/api/upload?path=/",
+                        b"body-bytes",
+                        {"Content-Type": "application/octet-stream", "X-TFB-Filename": bad_name},
+                    )
+                    self.assertEqual(st_inv, 400, f"expected 400 for {bad_name!r}: {d_inv}")
+                    self.assertEqual(d_inv.get("error"), "invalid upload filename")
+                    self.assertEqual(h_inv.get("connection", "").lower(), "close")
+            finally:
+                esc.unlink()
+
+    def test_v224_defect_upload_empty_dirs_backslash_must_not_mutate_disk(self) -> None:
+        # DEF-v2.2.4-06: empty_dirs must validate every entry for backslashes before mkdir().
+        for endpoint, good_name in (
+            ("/_tfb/api/upload?path=/", "created_before_bad"),
+            ("/?action=upload", "legacy_before_bad"),
+            ("/_tfb/api/upload?path=/", "nested/good_dir"),
+        ):
+            body, hdrs = self.multipart([
+                ("empty_dirs", None, json.dumps([good_name, "bad\\dir"]).encode("utf-8")),
+            ])
+            st, rh, data = self.json_request("POST", endpoint, body, hdrs)
+            self.assertEqual(st, 400, f"expected 400 for {endpoint}: {data}")
+            self.assertFalse(data.get("ok"))
+            self.assertIn("backslash", str(data.get("error", "")).lower())
+            self.assertEqual(rh.get("connection", "").lower(), "close")
+            self.assertFalse(
+                (self.root / good_name).exists(),
+                f"{endpoint} mutated disk by creating '{good_name}' before rejecting backslash entry",
+            )
+            top_name = good_name.split("/", 1)[0]
+            self.assertFalse(
+                (self.root / top_name).exists(),
+                f"{endpoint} mutated disk by creating parent '{top_name}' before rejecting backslash entry",
+            )
+            self.assertEqual(list(self.root.iterdir()), [])
+
+

@@ -311,6 +311,88 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 BUNDLE.resolve_browse_path(root, "/p.txt", encoded=False),
             )
 
+    def test_v224_wave1d_dev_vs_bundle_strict_428_and_backslash_parity(self) -> None:
+        import http.client
+        from tfb import config as tfb_config
+        from tfb import http_handler as tfb_http_handler
+        from tfb import server as tfb_server
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _post(host: str, port: int, path: str, body: bytes | str, headers: dict[str, str]) -> tuple[int, dict[str, object]]:
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                conn.request("POST", path, body=raw, headers=headers)
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                return resp.status, payload
+            finally:
+                conn.close()
+
+        boundary = "PARITYBS"
+        mp_file = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="files"; filename="a\\b.txt"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+            "data\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_dir = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="empty_dirs"\r\n\r\n'
+            '["bad\\\\dir"]\r\n'
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+        requests_matrix: list[tuple[str, str, bytes | str, dict[str, str]]] = [
+            ("save", "/_tfb/api/save", json.dumps({"path": "/a.txt", "content": "x"}), {"Content-Type": "application/json"}),
+            ("rename", "/_tfb/api/rename", json.dumps({"path": "/a.txt", "new_name": "b.txt"}), {"Content-Type": "application/json"}),
+            ("move", "/_tfb/api/move", json.dumps({"sources": ["/a.txt"], "destination": "/dst"}), {"Content-Type": "application/json"}),
+            ("delete", "/_tfb/api/delete", json.dumps({"paths": ["/a.txt"]}), {"Content-Type": "application/json"}),
+            ("legacy_rename", "/a.txt?action=rename", "name=b.txt", {"Content-Type": "application/x-www-form-urlencoded"}),
+            ("legacy_delete", "/a.txt?action=delete", b"", {}),
+            ("upload_raw_bs", "/_tfb/api/upload?path=/", b"bad", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a\\b.txt"}),
+            ("upload_mp_file_bs", "/_tfb/api/upload?path=/", mp_file, mp_hdrs),
+            ("upload_mp_dir_bs", "/_tfb/api/upload?path=/", mp_dir, mp_hdrs),
+        ]
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            root_dev = Path(d_dev).resolve()
+            root_bun = Path(d_bun).resolve()
+            for r in (root_dev, root_bun):
+                (r / "a.txt").write_text("orig", encoding="utf-8")
+                (r / "dst").mkdir()
+
+            dev_hp = _spawn(tfb_config, tfb_server, tfb_http_handler, root_dev)
+            bun_hp = _spawn(BUNDLE, BUNDLE, BUNDLE, root_bun)
+
+            for label, path, body, hdrs in requests_matrix:
+                s_dev, p_dev = _post(dev_hp[0], dev_hp[1], path, body, hdrs)
+                s_bun, p_bun = _post(bun_hp[0], bun_hp[1], path, body, hdrs)
+                self.assertEqual(s_dev, s_bun, f"status drift on {label}: dev={p_dev} bundle={p_bun}")
+                self.assertEqual(p_dev, p_bun, f"payload drift on {label}: dev={p_dev} bundle={p_bun}")
+                expected_status = 400 if label.startswith("upload_") else 428
+                self.assertEqual(s_dev, expected_status, label)
+
+            for r in (root_dev, root_bun):
+                self.assertEqual((r / "a.txt").read_text(encoding="utf-8"), "orig")
+                self.assertEqual(sorted(p.name for p in r.iterdir()), ["a.txt", "dst"])
+                self.assertEqual(list((r / "dst").iterdir()), [])
 
 
 class ApiErrorAndEdgeCaseTests(ServerCase):

@@ -1070,6 +1070,333 @@ class HttpApiFeatureTests(ServerCase):
         self.assertFalse(p_sym["editable"])
         self.assertEqual(p_sym["edit_blocked_reason"], "binary")
 
+    def test_v224_wave1d_strict_428_missing_preconditions_all_six_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            outside_file = Path(outside_tmp).resolve() / "outside.txt"
+            outside_file.write_text("keep-outside", encoding="utf-8")
+
+            a = self.root / "a.txt"
+            b = self.root / "b.txt"
+            sub = self.root / "sub"
+            sub.mkdir()
+            nested = sub / "nested.txt"
+            dest = self.root / "dest"
+            dest.mkdir()
+            a.write_text("alpha", encoding="utf-8")
+            b.write_text("beta", encoding="utf-8")
+            nested.write_text("nested-body", encoding="utf-8")
+            sym = self.root / "sym.txt"
+            sym.symlink_to(a)
+            broken_sym = self.root / "broken_sym"
+            broken_sym.symlink_to(self.root / "does_not_exist")
+            esc_sym = self.root / "esc_sym"
+            esc_sym.symlink_to(outside_file)
+
+            a_ino = a.lstat().st_ino
+            a_spec = self._entry_spec("/a.txt")
+            sym_spec = self._entry_spec("/sym.txt")
+            nested_spec = self._entry_spec("/sub/nested.txt")
+            broken_spec = self._entry_spec("/broken_sym")
+            esc_spec = self._entry_spec("/esc_sym")
+
+            def _assert_428(label: str, method: str, url: str, body=None, hdrs=None) -> None:
+                st, _h, d = self.json_request(method, url, body, hdrs)
+                self.assertEqual(st, 428, f"{label} expected 428, got {st}: {d}")
+                self.assertFalse(d.get("ok"))
+                self.assertEqual(d.get("code"), "precondition_required", f"{label}: {d}")
+                self.assertTrue(str(d.get("error", "")).strip(), f"{label}: empty error")
+
+            # 1. POST /_tfb/api/save
+            save_text = self.json_request("GET", "/_tfb/api/text?path=/a.txt&mode=edit")[2]
+            for label, body, hdrs in (
+                ("save omitted", {"path": "/a.txt", "content": "bad"}, {}),
+                ("save empty str", {"path": "/a.txt", "content": "bad", "expected_rev": ""}, {}),
+                ("save none", {"path": "/a.txt", "content": "bad", "expected_rev": None}, {}),
+                ("save spaces", {"path": "/a.txt", "content": "bad", "expected_rev": "   "}, {}),
+                ("save empty If-Match", {"path": "/a.txt", "content": "bad"}, {"If-Match": ""}),
+            ):
+                _assert_428(label, "POST", "/_tfb/api/save", body, hdrs)
+            self.assertEqual(a.read_text(encoding="utf-8"), "alpha")
+            self.assertEqual(a.lstat().st_ino, a_ino)
+            st_sv, _hs, d_sv = self.json_request(
+                "POST", "/_tfb/api/save", {"path": "/a.txt", "content": "alpha2"}, {"If-Match": str(save_text["rev"])}
+            )
+            self.assertEqual(st_sv, 200, d_sv)
+            self.assertEqual(a.read_text(encoding="utf-8"), "alpha2")
+            a_spec = self._entry_spec("/a.txt")
+
+            # 2. POST /_tfb/api/rename
+            for label, body in (
+                ("rename omitted", {"path": "/a.txt", "new_name": "a2.txt"}),
+                ("rename empty", {"path": "/a.txt", "new_name": "a2.txt", "expected_rev": ""}),
+                ("rename spaces", {"path": "/a.txt", "new_name": "a2.txt", "expected_rev": "   "}),
+                ("rename matching kind only", {"path": "/a.txt", "new_name": "a2.txt", "expected_kind": "file"}),
+                ("rename symlink omitted", {"path": "/sym.txt", "new_name": "sym2.txt"}),
+            ):
+                _assert_428(label, "POST", "/_tfb/api/rename", body)
+            st_rm, _hrm, d_rm = self.json_request(
+                "POST", "/_tfb/api/rename", {"path": "/a.txt", "new_name": "a2.txt", "expected_kind": "dir"}
+            )
+            self.assertEqual(st_rm, 409)
+            self.assertEqual(d_rm.get("code"), "conflict")
+            self.assertEqual(d_rm.get("current_kind"), "file")
+            self.assertTrue(d_rm.get("current_rev"))
+            st_sr, _hsr, d_sr = self.json_request(
+                "POST", "/_tfb/api/rename", {"path": "/sym.txt", "new_name": "sym2.txt"}, {"If-Match": sym_spec["rev"]}
+            )
+            self.assertEqual(st_sr, 200, d_sr)
+            self.assertTrue((self.root / "sym2.txt").is_symlink())
+            self.assertTrue(a.exists())
+            sym_spec = self._entry_spec("/sym2.txt")
+
+            # 3. Legacy POST /<path>?action=rename
+            form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+            for label, url, body in (
+                ("legacy rename omitted", "/a.txt?action=rename", "name=a2.txt"),
+                ("legacy rename empty rev", "/a.txt?action=rename", "name=a2.txt&expected_rev="),
+                ("legacy rename matching kind only", "/a.txt?action=rename", "name=a2.txt&expected_kind=file"),
+            ):
+                _assert_428(label, "POST", url, body, form_hdr)
+            st_lrm, _hlrm, d_lrm = self.json_request("POST", "/a.txt?action=rename", "name=a2.txt&expected_kind=dir", form_hdr)
+            self.assertEqual(st_lrm, 409)
+            self.assertEqual(d_lrm.get("code"), "conflict")
+            st_lro, _hlro, d_lro = self.json_request(
+                "POST", "/sym2.txt?action=rename", "name=sym.txt", {**form_hdr, "If-Match": sym_spec["rev"]}
+            )
+            self.assertEqual(st_lro, 200, d_lro)
+            self.assertTrue(sym.is_symlink())
+            sym_spec = self._entry_spec("/sym.txt")
+
+            # 4. POST /_tfb/api/move
+            for label, body in (
+                ("move omitted", {"sources": ["/a.txt"], "destination": "/dest"}),
+                ("move none", {"sources": ["/a.txt"], "destination": "/dest", "expected": None}),
+                ("move list", {"sources": ["/a.txt"], "destination": "/dest", "expected": []}),
+                ("move str", {"sources": ["/a.txt"], "destination": "/dest", "expected": "bad"}),
+                ("move empty dict", {"sources": ["/a.txt"], "destination": "/dest", "expected": {}}),
+                ("move partial", {"sources": ["/a.txt", "/b.txt"], "destination": "/dest", "expected": {"/a.txt": a_spec}}),
+                ("move matching kind only", {"sources": ["/a.txt"], "destination": "/dest", "expected": {"/a.txt": {"kind": "file", "rev": ""}}}),
+            ):
+                _assert_428(label, "POST", "/_tfb/api/move", body)
+            self.assertTrue(a.exists())
+            self.assertTrue(b.exists())
+            self.assertEqual(list(dest.iterdir()), [])
+            st_mm, _hmm, d_mm = self.json_request(
+                "POST", "/_tfb/api/move", {"sources": ["/a.txt"], "destination": "/dest", "expected": {"/a.txt": {"kind": "dir", "rev": ""}}}
+            )
+            self.assertEqual(st_mm, 409)
+            self.assertEqual(d_mm.get("code"), "conflict")
+            st_ms, _hms, d_ms = self.json_request(
+                "POST", "/_tfb/api/move", {"sources": ["/sub/nested.txt"], "destination": "/dest", "expected": {"sub/nested.txt": nested_spec}}
+            )
+            self.assertEqual(st_ms, 200, d_ms)
+            self.assertTrue((dest / "nested.txt").exists())
+
+            # 5. POST /_tfb/api/delete
+            for label, body in (
+                ("delete omitted", {"paths": ["/a.txt"]}),
+                ("delete none", {"paths": ["/a.txt"], "expected": None}),
+                ("delete list", {"paths": ["/a.txt"], "expected": []}),
+                ("delete empty dict", {"paths": ["/a.txt"], "expected": {}}),
+                ("delete partial", {"paths": ["/a.txt", "/b.txt"], "expected": {"/a.txt": a_spec}}),
+                ("delete matching kind only", {"paths": ["/a.txt"], "expected": {"/a.txt": {"kind": "file", "rev": ""}}}),
+                ("delete broken sym omitted", {"paths": ["/broken_sym"]}),
+                ("delete escaped sym omitted", {"paths": ["/esc_sym"]}),
+            ):
+                _assert_428(label, "POST", "/_tfb/api/delete", body)
+            self.assertTrue(a.exists())
+            self.assertTrue(b.exists())
+            self.assertTrue(broken_sym.is_symlink())
+            self.assertTrue(esc_sym.is_symlink())
+            st_dm, _hdm, d_dm = self.json_request(
+                "POST", "/_tfb/api/delete", {"paths": ["/a.txt"], "expected": {"/a.txt": {"kind": "dir", "rev": ""}}}
+            )
+            self.assertEqual(st_dm, 409)
+            self.assertEqual(d_dm.get("code"), "conflict")
+            st_ds, _hds, d_ds = self.json_request(
+                "POST",
+                "/_tfb/api/delete",
+                {"paths": ["/broken_sym", "/esc_sym"], "expected": {"broken_sym": broken_spec, "esc_sym": esc_spec}},
+            )
+            self.assertEqual(st_ds, 200, d_ds)
+            self.assertFalse(broken_sym.is_symlink())
+            self.assertFalse(esc_sym.is_symlink())
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "keep-outside")
+
+            # 6. Legacy POST /<path>?action=delete
+            for label, url in (
+                ("legacy delete omitted", "/b.txt?action=delete"),
+                ("legacy delete matching kind only", "/b.txt?action=delete&expected_kind=file"),
+            ):
+                _assert_428(label, "POST", url, b"")
+            st_ldm, _hldm, d_ldm = self.json_request("POST", "/b.txt?action=delete&expected_kind=dir", b"")
+            self.assertEqual(st_ldm, 409)
+            self.assertEqual(d_ldm.get("code"), "conflict")
+            st_ldo, _hldo, d_ldo = self.json_request("POST", "/sym.txt?action=delete", b"", {"If-Match": sym_spec["rev"]})
+            self.assertEqual(st_ldo, 200, d_ldo)
+            self.assertFalse(sym.is_symlink())
+            self.assertTrue(a.exists())
+
+    def test_v224_wave1d_witness38_delete_escalation_guards_and_pass2_race(self) -> None:
+        # Case A: rev-only string spec (no kind) when file is replaced by directory
+        victim_a = self.root / "victim_a"
+        victim_a.write_text("file-a", encoding="utf-8")
+        va_rev = self._entry_spec("/victim_a")["rev"]
+        victim_a.unlink()
+        victim_a.mkdir()
+        (victim_a / "precious.txt").write_text("keep-a", encoding="utf-8")
+        sa, _ha, da = self.json_request("POST", "/_tfb/api/delete", {"paths": ["/victim_a"], "expected": {"/victim_a": va_rev}})
+        self.assertEqual(sa, 409)
+        self.assertEqual(da.get("code"), "conflict")
+        self.assertEqual(da.get("current_kind"), "dir")
+        self.assertEqual((victim_a / "precious.txt").read_text(encoding="utf-8"), "keep-a")
+
+        # Case B: legacy ?action=delete Witness 38 (query params and If-Match)
+        victim_b = self.root / "victim_b"
+        victim_b.write_text("file-b", encoding="utf-8")
+        vb_spec = self._entry_spec("/victim_b")
+        victim_b.unlink()
+        victim_b.mkdir()
+        (victim_b / "precious.txt").write_text("keep-b", encoding="utf-8")
+        for url, hdrs in (
+            (f"/victim_b?action=delete&expected_rev={quote(vb_spec['rev'], safe='')}&expected_kind=file", {}),
+            ("/victim_b?action=delete", {"If-Match": vb_spec["rev"]}),
+        ):
+            sb, _hb, db = self.json_request("POST", url, b"", hdrs)
+            self.assertEqual(sb, 409)
+            self.assertEqual(db.get("code"), "conflict")
+            self.assertEqual(db.get("current_kind"), "dir")
+        self.assertEqual((victim_b / "precious.txt").read_text(encoding="utf-8"), "keep-b")
+
+        # Case C: symlink replaced by directory before delete
+        target = self.root / "target.txt"
+        target.write_text("target", encoding="utf-8")
+        sym_v = self.root / "sym_victim"
+        sym_v.symlink_to(target)
+        sv_spec = self._entry_spec("/sym_victim")
+        sym_v.unlink()
+        sym_v.mkdir()
+        (sym_v / "precious.txt").write_text("keep-s", encoding="utf-8")
+        sc, _hc, dc = self.json_request("POST", "/_tfb/api/delete", {"paths": ["/sym_victim"], "expected": {"/sym_victim": sv_spec}})
+        self.assertEqual(sc, 409)
+        self.assertEqual(dc.get("current_kind"), "dir")
+        self.assertEqual((sym_v / "precious.txt").read_text(encoding="utf-8"), "keep-s")
+
+        # Case D: deterministic Pass-1 -> Pass-2 race inside batch delete
+        first = self.root / "first.txt"
+        race_v = self.root / "race_victim"
+        first.write_text("first", encoding="utf-8")
+        race_v.write_text("file-before-race", encoding="utf-8")
+        first_spec = self._entry_spec("/first.txt")
+        race_spec = self._entry_spec("/race_victim")
+        orig_unlink = Path.unlink
+        swapped = {"done": False}
+
+        def _racing_unlink(path_obj: Path, *args, **kwargs):
+            res = orig_unlink(path_obj, *args, **kwargs)
+            if path_obj == first and not swapped["done"]:
+                swapped["done"] = True
+                orig_unlink(race_v)
+                race_v.mkdir()
+                (race_v / "precious.txt").write_text("keep-race", encoding="utf-8")
+            return res
+
+        with mock.patch.object(Path, "unlink", _racing_unlink):
+            sd, _hd, dd = self.json_request(
+                "POST",
+                "/_tfb/api/delete",
+                {"paths": ["/first.txt", "/race_victim"], "expected": {"/first.txt": first_spec, "/race_victim": race_spec}},
+            )
+        self.assertEqual(sd, 409)
+        self.assertEqual(dd.get("code"), "conflict")
+        self.assertEqual(dd.get("deleted"), 1)
+        self.assertEqual(dd.get("current_kind"), "dir")
+        self.assertFalse(first.exists())
+        self.assertEqual((race_v / "precious.txt").read_text(encoding="utf-8"), "keep-race")
+
+        # Case E: Pass-2 micro-race guard using exp_rev prefix when exp_kind is empty
+        micro_v = self.root / "micro_victim"
+        micro_v.write_text("micro-file", encoding="utf-8")
+        micro_lstat = micro_v.lstat()
+        micro_rev = self._entry_spec("/micro_victim")["rev"]
+        self.assertTrue(micro_rev.startswith("v1:file:"))
+        micro_v.unlink()
+        micro_v.mkdir()
+        (micro_v / "precious.txt").write_text("keep-micro", encoding="utf-8")
+        orig_lstat = Path.lstat
+
+        def _stale_lstat(path_obj: Path, *args, **kwargs):
+            if path_obj == micro_v:
+                return micro_lstat
+            return orig_lstat(path_obj, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "lstat", _stale_lstat),
+            mock.patch.object(BUNDLE.shutil, "rmtree", side_effect=AssertionError("rmtree must not be called for file rev")),
+        ):
+            se, _he, _de = self.json_request(
+                "POST",
+                "/_tfb/api/delete",
+                {"paths": ["/micro_victim"], "expected": {"/micro_victim": micro_rev}},
+            )
+        self.assertEqual(se, 403)
+        self.assertEqual((micro_v / "precious.txt").read_text(encoding="utf-8"), "keep-micro")
+
+    def test_v224_defect_whitespace_precondition_must_return_428_uniformly(self) -> None:
+        # DEF-v2.2.4-07: whitespace-only expected_rev must be stripped uniformly so missing/blank
+        # preconditions return 428 precondition_required (and allow If-Match fallback on legacy routes).
+        w = self.root / "w.txt"
+        w.write_text("ws-test", encoding="utf-8")
+        dst = self.root / "dst"
+        dst.mkdir()
+        spec = self._entry_spec("/w.txt")
+        form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        for label, url, body, hdrs in (
+            ("move dict ws", "/_tfb/api/move", {"sources": ["/w.txt"], "destination": "/dst", "expected": {"/w.txt": {"kind": "file", "rev": "   "}}}, {}),
+            ("move str ws", "/_tfb/api/move", {"sources": ["/w.txt"], "destination": "/dst", "expected": {"/w.txt": "   "}}, {}),
+            ("delete dict ws", "/_tfb/api/delete", {"paths": ["/w.txt"], "expected": {"/w.txt": {"kind": "file", "rev": "   "}}}, {}),
+            ("delete str ws", "/_tfb/api/delete", {"paths": ["/w.txt"], "expected": {"/w.txt": "   "}}, {}),
+            ("legacy rename ws", "/w.txt?action=rename", "name=w2.txt&expected_rev=%20%20", form_hdr),
+            ("legacy delete ws", "/w.txt?action=delete&expected_rev=%20%20", b"", {}),
+        ):
+            st, _h, d = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st, 428, f"{label} expected 428, got {st}: {d}")
+            self.assertEqual(d.get("code"), "precondition_required", f"{label}: {d}")
+
+        # Padded mismatched expected_kind with whitespace rev must strip and return 409 conflict.
+        for label, url, body, hdrs in (
+            ("move padded kind", "/_tfb/api/move", {"sources": ["/w.txt"], "destination": "/dst", "expected": {"/w.txt": {"kind": "  dir  ", "rev": "   "}}}, {}),
+            ("delete padded kind", "/_tfb/api/delete", {"paths": ["/w.txt"], "expected": {"/w.txt": {"kind": "  dir  ", "rev": "   "}}}, {}),
+            ("legacy rename padded kind", "/w.txt?action=rename", "name=w2.txt&expected_rev=%20%20&expected_kind=%20dir%20", form_hdr),
+            ("legacy delete padded kind", "/w.txt?action=delete&expected_rev=%20%20&expected_kind=%20dir%20", b"", {}),
+            ("legacy rename form ws kind -> query kind", "/w.txt?action=rename&expected_kind=dir", "name=w2.txt&expected_kind=%20%20", form_hdr),
+        ):
+            st_k, _hk, d_k = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st_k, 409, f"{label} expected 409, got {st_k}: {d_k}")
+            self.assertEqual(d_k.get("code"), "conflict", f"{label}: {d_k}")
+
+        # Legacy rename with whitespace form expected_rev must fall back to query expected_rev.
+        st_q, _hq, d_q = self.json_request(
+            "POST",
+            f"/w.txt?action=rename&expected_rev={quote(spec['rev'], safe='')}",
+            "name=w_q.txt&expected_rev=%20%20",
+            form_hdr,
+        )
+        self.assertEqual(st_q, 200, f"legacy rename ws form should fall back to query expected_rev: {d_q}")
+        spec_q = self._entry_spec("/w_q.txt")
+
+        # Legacy rename/delete with whitespace expected_rev must fall back to valid If-Match.
+        st_rn, _hrn, d_rn = self.json_request(
+            "POST", "/w_q.txt?action=rename", "name=w2.txt&expected_rev=%20%20", {**form_hdr, "If-Match": spec_q["rev"]}
+        )
+        self.assertEqual(st_rn, 200, f"legacy rename ws should fall back to If-Match: {d_rn}")
+        spec2 = self._entry_spec("/w2.txt")
+        st_dl, _hdl, d_dl = self.json_request(
+            "POST", "/w2.txt?action=delete&expected_rev=%20%20", b"", {"If-Match": spec2["rev"]}
+        )
+        self.assertEqual(st_dl, 200, f"legacy delete ws should fall back to If-Match: {d_dl}")
+
     @staticmethod
     def _build_synthetic_tiff_exif(endian: str = "<") -> bytes:
         import struct

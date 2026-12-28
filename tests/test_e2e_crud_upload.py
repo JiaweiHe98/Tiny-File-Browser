@@ -565,3 +565,153 @@ class E2ECrudUploadTests(E2EBaseCase):
         t2.click("#prompt-submit-btn")
         t2.wait_for_selector('.name-link:has-text("post-copy-dir")')
         self.assertTrue((root / "post-copy-dir").is_dir())
+
+    def test_v224_wave1d_e2e_strict_428_ui_workflows_witness38_and_backslash_upload(self) -> None:
+        root = self._make_temp_dir()
+        (root / "doc.txt").write_text("initial-doc", encoding="utf-8")
+        (root / "to_rename.txt").write_text("rename-me", encoding="utf-8")
+        (root / "to_move.txt").write_text("move-me", encoding="utf-8")
+        (root / "to_del.txt").write_text("del-me", encoding="utf-8")
+        w38_desk = root / "w38_desk"
+        w38_desk.write_text("file-desk", encoding="utf-8")
+        w38_mob = root / "w38_mob"
+        w38_mob.write_text("file-mob", encoding="utf-8")
+        ren_victim = root / "ren_victim"
+        ren_victim.write_text("ren-file", encoding="utf-8")
+        (root / "dest").mkdir()
+
+        srv = self._start_bundle_server(root)
+
+        # 1. Desktop (1280x800, Light): normal CRUD succeeds under strict 428 lock, Witness 38, rename conflict, backslash upload.
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(400, 409))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+        captured_upload_names: list[str] = []
+
+        def _capture_upload(route) -> None:
+            hdr = route.request.headers.get("x-tfb-filename")
+            if hdr is not None:
+                captured_upload_names.append(hdr)
+            route.continue_()
+
+        page.route("**/_tfb/api/upload*", _capture_upload)
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Edit + Save doc.txt
+        page.locator('.name-link[title="doc.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "updated-doc")
+        page.click("#preview-save-btn")
+        page.wait_for_function("() => document.querySelector('#preview-body pre.preview-code')?.textContent === 'updated-doc'")
+        self.assertEqual((root / "doc.txt").read_text(encoding="utf-8"), "updated-doc")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Rename to_rename.txt -> renamed_ok.txt
+        page.click('button[aria-label="Actions for to_rename.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Rename")').click()
+        page.wait_for_selector("#prompt-dialog[open]")
+        page.fill("#prompt-input", "renamed_ok.txt")
+        page.click("#prompt-submit-btn")
+        page.wait_for_selector('.name-link[title="renamed_ok.txt"]')
+        self.assertTrue((root / "renamed_ok.txt").exists())
+        self.assertFalse((root / "to_rename.txt").exists())
+
+        # Move to_move.txt -> dest/ via #picker-dialog
+        page.click('button[aria-label="Actions for to_move.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        page.locator('.picker-row[data-path="/dest"]').click()
+        page.click("#picker-submit-btn")
+        page.wait_for_function("() => !document.getElementById('picker-dialog').open")
+        page.wait_for_function("() => !document.querySelector('.name-link[title=\"to_move.txt\"]')")
+        self.assertTrue((root / "dest" / "to_move.txt").exists())
+
+        # Delete to_del.txt via #confirm-dialog
+        page.click('button[aria-label="Actions for to_del.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Delete")').click()
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+        page.wait_for_function("() => !document.querySelector('.name-link[title=\"to_del.txt\"]')")
+        self.assertFalse((root / "to_del.txt").exists())
+
+        # Witness 38 on Desktop: file replaced by directory before confirm submit -> 409 preserves directory & child
+        page.click('button[aria-label="Actions for w38_desk"]')
+        page.locator('#row-menu .menu-item:has-text("Delete")').click()
+        page.wait_for_selector("#confirm-dialog[open]")
+        w38_desk.unlink()
+        w38_desk.mkdir()
+        (w38_desk / "precious.txt").write_text("keep-desk", encoding="utf-8")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+        page.wait_for_selector("#toast-container .toast:has-text('changed on disk')")
+        self.assertEqual((w38_desk / "precious.txt").read_text(encoding="utf-8"), "keep-desk")
+
+        # Rename conflict on Desktop: file replaced by directory before prompt submit -> 409 preserves directory & child
+        page.click('button[aria-label="Actions for ren_victim"]')
+        page.locator('#row-menu .menu-item:has-text("Rename")').click()
+        page.wait_for_selector("#prompt-dialog[open]")
+        ren_victim.unlink()
+        ren_victim.mkdir()
+        (ren_victim / "keep.txt").write_text("keep-ren", encoding="utf-8")
+        page.fill("#prompt-input", "ren_after.txt")
+        page.click("#prompt-submit-btn")
+        page.wait_for_function("() => !document.getElementById('prompt-dialog').open")
+        page.wait_for_selector("#toast-container .toast:has-text('changed on disk')")
+        self.assertEqual((ren_victim / "keep.txt").read_text(encoding="utf-8"), "keep-ren")
+        self.assertFalse((root / "ren_after.txt").exists())
+
+        # Backslash upload (Finding 36): synthetic drop keeps literal backslash (%5C) in X-TFB-Filename -> 400
+        page.evaluate(
+            """() => {
+                const dt = new DataTransfer();
+                dt.items.add(new File(["bad"], "bad\\\\name.txt", { type: "text/plain" }));
+                const ev = new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true });
+                document.dispatchEvent(ev);
+            }"""
+        )
+        page.wait_for_selector('#upload-status[data-state="error"]')
+        page.wait_for_selector('#upload-results:has-text("backslashes are not allowed in upload paths")')
+        self.assertTrue(
+            any("%5c" in name.lower() for name in captured_upload_names),
+            f"expected %5C in X-TFB-Filename header, got {captured_upload_names}",
+        )
+        self.assertFalse((root / "bad").exists())
+        self.assertFalse((root / "bad\\name.txt").exists())
+        page.unroute("**/_tfb/api/upload*", _capture_upload)
+
+        # 2. Mobile (360x640, Dark, reduced_motion="reduce"): Witness 38 + zero horizontal overflow
+        mob = self._open_page(
+            viewport=(360, 640),
+            color_scheme="dark",
+            reduced_motion="reduce",
+            expected_http_error_statuses=(400, 409),
+        )
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.click('button[aria-label="Actions for w38_mob"]')
+        mob.locator('#row-menu .menu-item:has-text("Delete")').click()
+        mob.wait_for_selector("#confirm-dialog[open]")
+        w38_mob.unlink()
+        w38_mob.mkdir()
+        (w38_mob / "mob_keep.txt").write_text("keep-mob", encoding="utf-8")
+        mob.click("#confirm-submit-btn")
+        mob.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+        mob.wait_for_selector("#toast-container .toast:has-text('changed on disk')")
+        self.assertEqual((w38_mob / "mob_keep.txt").read_text(encoding="utf-8"), "keep-mob")
+        self.assertLessEqual(
+            mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"),
+            1,
+        )
+
+        # 3. Read-only mode: write controls hidden and zero errors/dialogs/outbound requests
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800))
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self.assertTrue(ro_page.locator("#choose-files").is_hidden())
+        self.assertTrue(ro_page.locator("#new-folder-btn").is_hidden())
+        self.assertTrue(ro_page.locator("#bulk-delete-btn").is_hidden())
+
