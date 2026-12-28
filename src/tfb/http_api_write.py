@@ -108,6 +108,7 @@ class _HttpWriteApiMixin:
         break_hard_links = bool(payload.get("break_hard_links", False))
         tmp_path: Path | None = None
 
+        saved_ok = False
         self._begin_transfer()
         try:
             with get_dir_lock(entry.parent):
@@ -178,6 +179,7 @@ class _HttpWriteApiMixin:
                         return
 
                     os.replace(tmp_path, entry)
+                    saved_ok = True
                     new_st = entry.lstat()
                     new_sha = hashlib.sha256(encoded).hexdigest()
                 except FileNotFoundError:
@@ -214,9 +216,12 @@ class _HttpWriteApiMixin:
                 "rev": make_content_rev(new_st, new_sha),
                 "etag": make_etag(new_st, content_sha256=new_sha),
             })
-            self.broadcast_change("save", entry.parent)
         finally:
-            self._end_transfer()
+            try:
+                if saved_ok:
+                    self.broadcast_change("save", entry.parent)
+            finally:
+                self._end_transfer()
 
     def api_mkdir(self) -> None:
         payload = self.read_json_body()
@@ -238,17 +243,22 @@ class _HttpWriteApiMixin:
         if destination.exists() or destination.is_symlink():
             self.send_json({"ok": False, "error": "a file or folder with that name already exists"}, HTTPStatus.CONFLICT)
             return
+        created = False
         self._begin_transfer()
         try:
             try:
                 destination.mkdir(parents=False, exist_ok=False)
+                created = True
             except OSError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
                 return
             self.send_json({"ok": True, "path": display_path_for(self.root, destination), "href": web_path_for(self.root, destination)})
-            self.broadcast_change("mkdir", parent)
         finally:
-            self._end_transfer()
+            try:
+                if created:
+                    self.broadcast_change("mkdir", parent)
+            finally:
+                self._end_transfer()
 
     def api_rename(self) -> None:
         payload = self.read_json_body()
@@ -282,6 +292,7 @@ class _HttpWriteApiMixin:
             self.send_json({"ok": False, "error": "new name must be a plain file or folder name"}, HTTPStatus.BAD_REQUEST)
             return
 
+        renamed = False
         self._begin_transfer()
         try:
             with get_dir_lock(entry.parent):
@@ -362,6 +373,7 @@ class _HttpWriteApiMixin:
                             unregister_staging_path(mid)
                     else:
                         move_entry_no_clobber(entry, destination)
+                    renamed = True
                     new_rev = make_entry_rev(destination)
                 except FileExistsError:
                     self.send_json(
@@ -379,9 +391,12 @@ class _HttpWriteApiMixin:
                 "display_path": display_path_for(self.root, destination),
                 "rev": new_rev,
             })
-            self.broadcast_change("rename", entry.parent)
         finally:
-            self._end_transfer()
+            try:
+                if renamed:
+                    self.broadcast_change("rename", entry.parent)
+            finally:
+                self._end_transfer()
 
     def api_move(self) -> None:
         payload = self.read_json_body()
@@ -528,7 +543,6 @@ class _HttpWriteApiMixin:
                 touched_parents.add(dest_dir)
                 moved.append(dst_disp)
                 results.append({"source": src_disp, "destination": dst_disp, "status": "completed"})
-        finally:
             if error_status is not None:
                 err_body: dict[str, object] = {
                     "ok": False,
@@ -542,9 +556,12 @@ class _HttpWriteApiMixin:
                 self.send_json(err_body, error_status)
             else:
                 self.send_json({"ok": True, "moved": moved, "count": len(moved), "results": results})
-            for parent in touched_parents:
-                self.broadcast_change("move", parent)
-            self._end_transfer()
+        finally:
+            try:
+                for parent in sorted(touched_parents, key=str):
+                    self.broadcast_change("move", parent)
+            finally:
+                self._end_transfer()
 
     def api_copy(self) -> None:
         payload = self.read_json_body()
@@ -647,7 +664,6 @@ class _HttpWriteApiMixin:
                 dst_disp = display_path_for(self.root, target)
                 copied.append(dst_disp)
                 results.append({"source": src_disp, "destination": dst_disp, "status": "completed"})
-        finally:
             if error_status is not None:
                 self.send_json(
                     {"ok": False, "error": error_msg, "copied": copied, "count": len(copied), "results": results},
@@ -655,9 +671,12 @@ class _HttpWriteApiMixin:
                 )
             else:
                 self.send_json({"ok": True, "copied": copied, "count": len(copied), "results": results})
-            if copied:
-                self.broadcast_change("copy", dest_dir)
-            self._end_transfer()
+        finally:
+            try:
+                if copied:
+                    self.broadcast_change("copy", dest_dir)
+            finally:
+                self._end_transfer()
 
     def api_delete(self) -> None:
         payload = self.read_json_body()
@@ -799,11 +818,13 @@ class _HttpWriteApiMixin:
                     error_status = HTTPStatus.FORBIDDEN
                     error_payload = {"ok": False, "error": msg, "deleted": deleted, "results": results}
                     break
-        finally:
             if error_payload is not None:
                 self.send_json(error_payload, error_status)
             else:
                 self.send_json({"ok": True, "deleted": deleted, "results": results})
-            for parent in touched_parents:
-                self.broadcast_change("delete", parent)
-            self._end_transfer()
+        finally:
+            try:
+                for parent in sorted(touched_parents, key=str):
+                    self.broadcast_change("delete", parent)
+            finally:
+                self._end_transfer()

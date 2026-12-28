@@ -34,7 +34,10 @@ async function createEmptyDirs(emptyDirs, targetDir, signal) {
     );
     const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
     if (!resp.ok || !data.ok) {
-        throw new Error(data.error || ("HTTP " + resp.status));
+        const err = new Error(data.error || ("HTTP " + resp.status));
+        err.status = resp.status;
+        err.data = data;
+        throw err;
     }
     return data;
 }

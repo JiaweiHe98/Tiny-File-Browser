@@ -789,12 +789,22 @@ def copy_tree_staged(
             if allow_rename:
                 for idx in range(0, 10000):
                     cand = base if idx == 0 else base.with_name(f"{stem} ({idx}){suffix}")
-                    if _fs_try_rename_noreplace(staging, cand):
-                        return cand
+                    try:
+                        if _fs_try_rename_noreplace(staging, cand):
+                            return cand
+                    except FileExistsError:
+                        continue
                     if cand.exists() or cand.is_symlink():
                         continue
-                    os.rename(staging, cand)
-                    return cand
+                    try:
+                        os.rename(staging, cand)
+                        return cand
+                    except FileExistsError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                            continue
+                        raise
                 raise OSError(f"cannot choose a unique name for {base_name}")
             if _fs_try_rename_noreplace(staging, base):
                 return base
@@ -1177,9 +1187,7 @@ def plan_move_operations(
     except OSError:
         pass
 
-    operations: list[tuple[Path, Path]] = []
-    planned_keys: set[str] = set()
-
+    resolved_entries: list[Path] = []
     for raw in sources_raw:
         entry = resolve_entry_path(root, str(raw), follow_symlinks=follow_symlinks, encoded=encoded)
         if entry is None:
@@ -1194,6 +1202,15 @@ def plan_move_operations(
                 return [], (400, f"cannot move folder '{entry.name}' into itself")
             except ValueError:
                 pass
+        resolved_entries.append(entry)
+
+    overlap_err = _fs_check_batch_overlaps(resolved_entries, "move")
+    if overlap_err is not None:
+        return [], overlap_err
+
+    operations: list[tuple[Path, Path]] = []
+    planned_keys: set[str] = set()
+    for entry in resolved_entries:
         target = dest_dir / entry.name
         if target == entry:
             continue
@@ -1204,10 +1221,6 @@ def plan_move_operations(
             return [], (409, f"duplicate item name '{entry.name}' in selection")
         planned_keys.add(alias_key)
         operations.append((entry, target))
-
-    overlap_err = _fs_check_batch_overlaps([src for src, _dst in operations], "move")
-    if overlap_err is not None:
-        return [], overlap_err
 
     return operations, None
 
@@ -1245,6 +1258,15 @@ def plan_copy_operations(
     overlap_err = _fs_check_batch_overlaps(entries, "copy")
     if overlap_err is not None:
         return [], overlap_err
+
+    for entry in entries:
+        if not entry.is_symlink() and entry.is_dir():
+            try:
+                _fs_scan_tree_for_copy(entry)
+            except ValueError as exc:
+                return [], (400, str(exc))
+            except OSError as exc:
+                return [], (403, str(exc))
 
     return entries, None
 
