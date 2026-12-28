@@ -260,6 +260,58 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         self.assertIsNone(BUNDLE.parse_content_type_boundary(""))
         self.assertIsNone(BUNDLE.parse_content_type_boundary("multipart/form-data; charset=utf-8"))
 
+    def test_v224_wave1_dev_bundle_symbol_parity(self) -> None:
+        from tfb import config as tfb_config
+        from tfb import fs as tfb_fs
+
+        expected_save_body = 12 * 1024 * 1024 + 65536
+        self.assertEqual(tfb_config.ServerConfig(root=Path(".")).max_save_body_bytes, expected_save_body)
+        self.assertEqual(BUNDLE.ServerConfig(root=Path(".")).max_save_body_bytes, expected_save_body)
+
+        symbols = (
+            "register_staging_path",
+            "unregister_staging_path",
+            "is_active_staging_path",
+            "make_staging_path",
+            "get_dir_lock",
+            "fsync_file_and_parent",
+            "entry_kind_from_mode",
+            "make_entry_rev",
+            "make_content_rev",
+            "rev_matches_entry",
+            "inspect_text_bytes",
+            "reconstruct_text_bytes",
+            "compute_open_file_sha256",
+            "publish_file_no_clobber",
+            "move_entry_no_clobber",
+        )
+        for name in symbols:
+            self.assertTrue(callable(getattr(tfb_fs, name, None)), f"tfb.fs missing {name}")
+            self.assertTrue(callable(getattr(BUNDLE, name, None)), f"BUNDLE missing {name}")
+
+        sample = b"\xef\xbb\xbfalpha\r\nbeta\r\n"
+        self.assertEqual(tfb_fs.inspect_text_bytes(sample), BUNDLE.inspect_text_bytes(sample))
+        self.assertEqual(
+            tfb_fs.reconstruct_text_bytes("alpha\nbeta\n", eol="CRLF", bom=True),
+            BUNDLE.reconstruct_text_bytes("alpha\nbeta\n", eol="CRLF", bom=True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            f = root / "p.txt"
+            f.write_bytes(b"parity")
+            st = f.lstat()
+            self.assertEqual(tfb_fs.entry_kind_from_mode(st.st_mode), BUNDLE.entry_kind_from_mode(st.st_mode))
+            self.assertEqual(tfb_fs.make_entry_rev(f, st), BUNDLE.make_entry_rev(f, st))
+            self.assertEqual(
+                tfb_fs.make_etag(st, content_sha256="f" * 64),
+                BUNDLE.make_etag(st, content_sha256="f" * 64),
+            )
+            self.assertEqual(
+                tfb_fs.resolve_browse_path(root, "/p.txt", encoded=False),
+                BUNDLE.resolve_browse_path(root, "/p.txt", encoded=False),
+            )
+
+
 
 class ApiErrorAndEdgeCaseTests(ServerCase):
     def test_get_head_direct_file_empty_file_and_errors(self) -> None:
@@ -337,12 +389,22 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("GET", "/_tfb/api/text?path=/missing")[0], 404)
 
         # api/save errors
+        _, _, lst_err = self.json_request("GET", "/_tfb/api/list?path=/")
+        file_entry = next(e for e in lst_err["entries"] if e["name"] == "file.txt")
+        _, _, txt_err = self.json_request("GET", "/_tfb/api/text?path=/file.txt")
         self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/file.txt", "content": 123})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/missing.txt", "content": "x"})[0], 404)
         orig_edit = self.config.max_edit_bytes
         self.config.max_edit_bytes = 5
         try:
-            self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/file.txt", "content": "0123456789"})[0], 413)
+            self.assertEqual(
+                self.json_request(
+                    "POST",
+                    "/_tfb/api/save",
+                    {"path": "/file.txt", "content": "0123456789", "expected_rev": txt_err["rev"]},
+                )[0],
+                413,
+            )
         finally:
             self.config.max_edit_bytes = orig_edit
 
@@ -351,7 +413,19 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("POST", "/_tfb/api/mkdir", {"path": "/missing", "name": "x"})[0], 404)
         self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/", "new_name": "x"})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/file.txt", "new_name": "a/b"})[0], 400)
-        self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/file.txt", "new_name": "dir1"})[0], 409)
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {
+                    "path": "/file.txt",
+                    "new_name": "dir1",
+                    "expected_rev": file_entry["rev"],
+                    "expected_kind": file_entry["kind"],
+                },
+            )[0],
+            409,
+        )
         self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/missing", "new_name": "x"})[0], 404)
         self.assertEqual(self.json_request("POST", "/_tfb/api/delete", {"paths": []})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/delete", {"paths": ["/"]})[0], 400)
@@ -395,11 +469,24 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/"], "destination": "/dest"})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/missing"], "destination": "/dest"})[0], 404)
         self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/plain.txt"], "destination": "/plain.txt"})[0], 400)
+        _, _, mv_lst = self.json_request("GET", "/_tfb/api/list?path=/")
+        mv_by_name = {e["name"]: {"kind": e["kind"], "rev": e["rev"]} for e in mv_lst["entries"]}
         # Moving to same folder is clean no-op
-        s_noop, _h, p_noop = self.json_request("POST", "/_tfb/api/move", {"sources": ["/plain.txt"], "destination": "/"})
+        s_noop, _h, p_noop = self.json_request(
+            "POST",
+            "/_tfb/api/move",
+            {"sources": ["/plain.txt"], "destination": "/", "expected": {"/plain.txt": mv_by_name["plain.txt"]}},
+        )
         self.assertEqual((s_noop, p_noop["count"]), (200, 0))
         # Conflict move
-        self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/src_tree"], "destination": "/dest"})[0], 409)
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/src_tree"], "destination": "/dest", "expected": {"/src_tree": mv_by_name["src_tree"]}},
+            )[0],
+            409,
+        )
 
     def test_upload_edge_cases_and_legacy_upload(self) -> None:
         (self.root / "not_a_dir.txt").write_text("x", encoding="utf-8")

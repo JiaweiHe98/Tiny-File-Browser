@@ -562,6 +562,110 @@ class GuardrailsAuditorTests(unittest.TestCase):
                 build_mod.load_static_manifest(snap / "src" / "tfb" / "static")
             self.assertIn("missing static manifest", str(ctx.exception))
 
+    def test_budget_waiver_max_and_min_value_bounds(self) -> None:
+        real_waivers = json.loads((REPO_ROOT / "docs" / "waivers.json").read_text("utf-8"))
+        w_errs_real: list[str] = []
+        valid_real = GUARDRAILS._validate_waivers_data(real_waivers, w_errs_real, "docs/waivers.json")
+        self.assertEqual(w_errs_real, [])
+        self.assertTrue(any(w.get("id") == "WAIVER-v2.2.4-01" for w in valid_real))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_repo_snapshot(root, include_git=True)
+            base_sha = _git(root, "rev-parse", "HEAD").stdout.strip()
+            budgets_p = root / "docs" / "architecture" / "budgets.json"
+            base_budgets = json.loads(budgets_p.read_text("utf-8"))
+            waivers_p = root / "docs" / "waivers.json"
+
+            # max_values allows <= limit, rejects > limit
+            new_b = json.loads(json.dumps(base_budgets))
+            new_b["artifacts"]["shell_gzip_bytes"] = int(base_budgets["artifacts"]["shell_gzip_bytes"]) + 100
+            new_b["tests"]["min_e2e_tests"] = int(base_budgets["tests"]["min_e2e_tests"]) - 1
+            _write(budgets_p, json.dumps(new_b, indent=2))
+            _write(
+                waivers_p,
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "waivers": [
+                            {
+                                "id": "WAIVER-BOUND-OK",
+                                "category": "budget-ceiling",
+                                "targets": ["artifacts.shell_gzip_bytes", "tests.min_e2e_tests"],
+                                "max_values": {"artifacts.shell_gzip_bytes": new_b["artifacts"]["shell_gzip_bytes"]},
+                                "min_values": {"tests.min_e2e_tests": new_b["tests"]["min_e2e_tests"]},
+                                "rationale": "Exact bound test.",
+                                "replacement_coverage": "Framework self-test.",
+                                "approved_in_pr": "PR-BOUND",
+                            }
+                        ],
+                    }
+                ),
+            )
+            errs_ok: list[str] = []
+            GUARDRAILS._check_version_budgets_and_waivers(root, base_sha, errs_ok)
+            self.assertEqual(errs_ok, [])
+
+            over_b = json.loads(json.dumps(new_b))
+            over_b["artifacts"]["shell_gzip_bytes"] += 1
+            over_b["tests"]["min_e2e_tests"] -= 1
+            _write(budgets_p, json.dumps(over_b, indent=2))
+            errs_over: list[str] = []
+            GUARDRAILS._check_version_budgets_and_waivers(root, base_sha, errs_over)
+            joined_over = "\n".join(errs_over)
+            self.assertIn("artifacts.shell_gzip_bytes", joined_over)
+            self.assertIn("tests.min_e2e_tests", joined_over)
+
+            # Invalid waiver bound shapes & non-budget-ceiling categories rejected
+            bad_cases = [
+                {
+                    "id": "W-NON-BUDGET",
+                    "category": "test-deletion",
+                    "targets": ["tests/test_x.py::C.test_a"],
+                    "max_values": {"artifacts.shell_gzip_bytes": 100},
+                    "rationale": "bad cat",
+                    "replacement_coverage": "none",
+                    "approved_in_pr": "PR-X",
+                },
+                {
+                    "id": "W-EMPTY",
+                    "category": "budget-ceiling",
+                    "targets": ["artifacts.shell_gzip_bytes"],
+                    "max_values": {},
+                    "rationale": "empty",
+                    "replacement_coverage": "none",
+                    "approved_in_pr": "PR-X",
+                },
+                {
+                    "id": "W-BAD-KV",
+                    "category": "budget-ceiling",
+                    "targets": ["artifacts.shell_gzip_bytes"],
+                    "max_values": {"": 100, "a": True, "b": 0, "c": -5},
+                    "rationale": "bad kv",
+                    "replacement_coverage": "none",
+                    "approved_in_pr": "PR-X",
+                },
+                {
+                    "id": "W-BAD-MIN",
+                    "category": "budget-ceiling",
+                    "targets": ["tests.min_e2e_tests"],
+                    "min_values": {"tests.min_e2e_tests": 0},
+                    "rationale": "zero min",
+                    "replacement_coverage": "none",
+                    "approved_in_pr": "PR-X",
+                },
+            ]
+            bad_errs: list[str] = []
+            GUARDRAILS._validate_waivers_data({"schema_version": 1, "waivers": bad_cases}, bad_errs, "bad.json")
+            bj = "\n".join(bad_errs)
+            self.assertIn("only allowed for budget-ceiling waivers", bj)
+            self.assertIn("must be a non-empty object", bj)
+            self.assertIn("keys must be non-empty strings", bj)
+            self.assertIn("['a'] must be a positive int", bj)
+            self.assertIn("['b'] must be a positive int", bj)
+            self.assertIn("['c'] must be a positive int", bj)
+            self.assertIn("min_values['tests.min_e2e_tests'] must be a positive int", bj)
+
 
 class TestIntegrityAuditorTests(unittest.TestCase):
     """Comprehensive tests for all 5 modes of scripts/check_test_integrity.py."""

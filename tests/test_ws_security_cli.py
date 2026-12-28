@@ -73,10 +73,15 @@ class WebSocketAndCsrfTests(ServerCase):
         self.assertTrue((self.root / "safe.txt").exists())
 
         # Same-origin succeeds
+        _, _, lst = self.json_request("GET", "/_tfb/api/list?path=/")
+        safe_entry = next(e for e in lst["entries"] if e["name"] == "safe.txt")
         s3, _h3, p3 = self.json_request(
             "POST",
             "/_tfb/api/delete",
-            {"paths": ["/safe.txt"]},
+            {
+                "paths": ["/safe.txt"],
+                "expected": {"/safe.txt": {"kind": safe_entry["kind"], "rev": safe_entry["rev"]}},
+            },
             headers={"Origin": f"http://{self.host}:{self.port}", "Sec-Fetch-Site": "same-origin"},
         )
         self.assertEqual(s3, 200)
@@ -263,12 +268,16 @@ class DirectoryWatcherAndExifGuardsTests(unittest.TestCase):
                 watcher.set_client_watch("c1", "/watched")
                 self.assertEqual(watcher.active_watch_count, 2)  # root + /watched
 
-                # .tfb-tmp-* temp files must be ignored
+                # Active registered staging files must be ignored
                 tmp_file = sub / ".tfb-tmp-abc123"
-                tmp_file.write_text("partial", encoding="utf-8")
-                time.sleep(0.25)
-                self.assertEqual(events, [])
-                tmp_file.unlink()
+                BUNDLE.register_staging_path(tmp_file)
+                try:
+                    tmp_file.write_text("partial", encoding="utf-8")
+                    time.sleep(0.25)
+                    self.assertEqual(events, [])
+                    tmp_file.unlink()
+                finally:
+                    BUNDLE.unregister_staging_path(tmp_file)
 
                 # Internal mutation suppressed by mark_internal_change()
                 internal_f = sub / "internal.txt"
@@ -334,6 +343,47 @@ class DirectoryWatcherAndExifGuardsTests(unittest.TestCase):
             finally:
                 watcher.stop()
 
+    def test_v224_defect_watcher_detects_unregistered_tfb_tmp_user_file(self) -> None:
+        # DEF-v2.2.4-03: unregistered user files named .tfb-tmp-user.txt must emit change events
+        # on both polling and native (inotify on Linux) watcher backends.
+        modes = [True]
+        if sys.platform.startswith("linux"):
+            modes.append(False)
+        for force_polling in modes:
+            events: list[tuple[str, str]] = []
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                sub = root / "watched"
+                sub.mkdir()
+                watcher = BUNDLE.DirectoryWatcher(
+                    root,
+                    lambda action, path: events.append((action, path)),
+                    poll_interval=0.08,
+                    debounce_s=0.05,
+                    force_polling=force_polling,
+                )
+                watcher.start()
+                try:
+                    watcher.set_client_watch("u1", "/watched")
+                    active = BUNDLE.make_staging_path(sub)
+                    try:
+                        active.write_text("active-staging", encoding="utf-8")
+                        time.sleep(0.2)
+                        watched_events = [e for e in events if e[1] == "/watched"]
+                        self.assertEqual(watched_events, [], f"active staging should be ignored (polling={force_polling})")
+                        active.unlink()
+                    finally:
+                        BUNDLE.unregister_staging_path(active)
+
+                    events.clear()
+                    (sub / ".tfb-tmp-user.txt").write_text("user-owned file", encoding="utf-8")
+                    self.assertTrue(
+                        self._wait_for_event(events, lambda e: e == ("external", "/watched"), timeout=2.0),
+                        f"expected external event for unregistered .tfb-tmp-user.txt (backend={watcher.backend}, events={events})",
+                    )
+                finally:
+                    watcher.stop()
+
 
 class WsWatchAndExifReadOnlyTokenTests(ServerCase):
     def test_ws_watch_receives_external_file_creation(self) -> None:
@@ -349,6 +399,24 @@ class WsWatchAndExifReadOnlyTokenTests(ServerCase):
         self.assertEqual(ev["type"], "changed")
         self.assertEqual(ev["action"], "external")
         self.assertEqual(ev["path"], "/")
+
+    def test_v224_ws_watch_percent_named_directory_no_double_decode(self) -> None:
+        pct_dir = self.root / "dir%20one"
+        spc_dir = self.root / "dir one"
+        pct_dir.mkdir()
+        spc_dir.mkdir()
+        sock, buf = self.connect_websocket("/_tfb/ws")
+        self.addCleanup(sock.close)
+        _op, _hello = self.recv_ws_frame(sock, buf)
+        self.send_masked_ws_frame(sock, json.dumps({"type": "watch", "path": "/dir%20one"}).encode("utf-8"), opcode=1)
+        time.sleep(0.1)
+        (pct_dir / "arrive.txt").write_text("inside literal percent dir", encoding="utf-8")
+        ev_op, ev_payload = self.recv_ws_frame(sock, buf)
+        self.assertEqual(ev_op, 1)
+        ev = json.loads(ev_payload.decode("utf-8"))
+        self.assertEqual(ev["type"], "changed")
+        self.assertEqual(ev["action"], "external")
+        self.assertEqual(ev["path"], "/dir%20one")
 
 
 class EndpointSecurityMatrixTests(unittest.TestCase):
@@ -562,15 +630,31 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             self.assertEqual(outside_file.read_text(encoding="utf-8"), "top-secret")
 
             # Entry-path delete removes symlink itself without touching outside target
+            _, _, esc_lst = self._req_json(whost, wport, "GET", "/_tfb/api/list?path=/", headers=auth_hdr)
+            esc_entry = next(e for e in esc_lst["entries"] if e["name"] == "escape_file")
             st_del, _, _ = self._req(
                 whost,
                 wport,
                 "POST",
                 "/_tfb/api/delete",
-                body=json.dumps({"paths": ["/escape_file"]}),
+                body=json.dumps({
+                    "paths": ["/escape_file"],
+                    "expected": {"/escape_file": {"kind": esc_entry["kind"], "rev": esc_entry["rev"]}},
+                }),
                 headers={"Content-Type": "application/json", **w_same},
             )
             self.assertEqual(st_del, 200)
             self.assertFalse((root / "escape_file").is_symlink())
             self.assertTrue(outside_file.is_file())
             self.assertEqual(outside_file.read_text(encoding="utf-8"), "top-secret")
+
+    def _req_json(
+        self,
+        host: str,
+        port: int,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], dict[str, object]]:
+        status, hdrs, data = self._req(host, port, method, path, headers=headers)
+        return status, hdrs, json.loads(data.decode("utf-8"))
