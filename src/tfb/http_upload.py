@@ -135,6 +135,7 @@ class _HttpUploadMixin:
                         except ValueError:
                             dir_list = None
                         if isinstance(dir_list, list):
+                            validated_dirs: list[Path] = []
                             for rel_dir in dir_list:
                                 rel_dir_str = str(rel_dir)
                                 if "\\" in rel_dir_str:
@@ -143,11 +144,13 @@ class _HttpUploadMixin:
                                     self.root, target, rel_dir_str, follow_symlinks=self.cfg.follow_symlinks
                                 )
                                 if dir_target is not None:
-                                    try:
-                                        dir_target.mkdir(parents=True, exist_ok=True)
-                                        created_dirs.append(display_path_for(self.root, dir_target))
-                                    except OSError:
-                                        pass
+                                    validated_dirs.append(dir_target)
+                            for dir_target in validated_dirs:
+                                try:
+                                    dir_target.mkdir(parents=True, exist_ok=True)
+                                    created_dirs.append(display_path_for(self.root, dir_target))
+                                except OSError:
+                                    pass
                     else:
                         done = reader.stream_part_to(NullWriter())
                     continue

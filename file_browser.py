@@ -4976,9 +4976,9 @@ def _http_extract_expected_spec(expected_map: object, key: str) -> tuple[str, st
         return "", ""
     item = expected_map.get(key)
     if isinstance(item, dict):
-        return str(item.get("kind") or ""), str(item.get("rev") or "")
+        return str(item.get("kind") or "").strip(), str(item.get("rev") or "").strip()
     if isinstance(item, str):
-        return "", item
+        return "", item.strip()
     return "", ""
 
 
@@ -5967,6 +5967,7 @@ class _HttpUploadMixin:
                         except ValueError:
                             dir_list = None
                         if isinstance(dir_list, list):
+                            validated_dirs: list[Path] = []
                             for rel_dir in dir_list:
                                 rel_dir_str = str(rel_dir)
                                 if "\\" in rel_dir_str:
@@ -5975,11 +5976,13 @@ class _HttpUploadMixin:
                                     self.root, target, rel_dir_str, follow_symlinks=self.cfg.follow_symlinks
                                 )
                                 if dir_target is not None:
-                                    try:
-                                        dir_target.mkdir(parents=True, exist_ok=True)
-                                        created_dirs.append(display_path_for(self.root, dir_target))
-                                    except OSError:
-                                        pass
+                                    validated_dirs.append(dir_target)
+                            for dir_target in validated_dirs:
+                                try:
+                                    dir_target.mkdir(parents=True, exist_ok=True)
+                                    created_dirs.append(display_path_for(self.root, dir_target))
+                                except OSError:
+                                    pass
                     else:
                         done = reader.stream_part_to(NullWriter())
                     continue
@@ -6366,13 +6369,23 @@ class FileBrowserHandler(
             form = self.read_urlencoded_form()
             if form is None:
                 return
-            exp_rev = (form.get("expected_rev") or query.get("expected_rev") or [self.headers.get("If-Match", "").strip()])[0]
-            exp_kind = (form.get("expected_kind") or query.get("expected_kind") or [""])[0]
+            exp_rev = (
+                (form.get("expected_rev", [""])[0] or "").strip()
+                or (query.get("expected_rev", [""])[0] or "").strip()
+                or self.headers.get("If-Match", "").strip()
+            )
+            exp_kind = (
+                (form.get("expected_kind", [""])[0] or "").strip()
+                or (query.get("expected_kind", [""])[0] or "").strip()
+            )
             self._perform_rename(entry, form.get("name", [""])[0], expected_rev=exp_rev, expected_kind=exp_kind)
             return
         if action == "delete":
-            exp_rev = query.get("expected_rev", [self.headers.get("If-Match", "").strip()])[0]
-            exp_kind = query.get("expected_kind", [""])[0]
+            exp_rev = (
+                (query.get("expected_rev", [""])[0] or "").strip()
+                or self.headers.get("If-Match", "").strip()
+            )
+            exp_kind = (query.get("expected_kind", [""])[0] or "").strip()
             self._perform_delete([entry], expected_specs=[(exp_kind, exp_rev)])
             return
 
