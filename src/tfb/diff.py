@@ -412,6 +412,8 @@ def _diff_patch_gate(
     ignore_ws: bool,
     lossy_decode: bool,
     bom_differs: bool,
+    bom_a: bool,
+    bom_b: bool,
     line_endings_differ: bool,
     eol_a: str,
     eol_b: str,
@@ -425,8 +427,8 @@ def _diff_patch_gate(
         return False, "Disable Ignore spaces to export an exact patch"
     if lossy_decode:
         return False, "Files contain invalid UTF-8 bytes (lossy decode)"
-    if bom_differs:
-        return False, "BOM difference cannot round-trip in a unified patch"
+    if bom_differs or bom_a or bom_b:
+        return False, "UTF-8 BOM files cannot reliably round-trip in a unified patch"
     if line_endings_differ or eol_a in ("CR", "Mixed") or eol_b in ("CR", "Mixed"):
         return False, "Mixed, bare CR, or mismatched line endings cannot round-trip in a unified patch"
     if text_identical and not trailing_nl_differs and exact_identical is False:
@@ -603,6 +605,8 @@ def compute_file_diff(
         verdict = "identical"
     elif exact_identical is None:
         verdict = "unknown"
+    elif truncated:
+        verdict = "different"
     elif text_identical and ignore_ws:
         verdict = "equivalent_ignore_ws"
     elif text_identical:
@@ -610,28 +614,40 @@ def compute_file_diff(
     else:
         verdict = "different"
 
+    last_hunk_covers_eof = bool(
+        hunks and int(hunks[-1]["a_end"]) >= len(lines_a) and int(hunks[-1]["b_end"]) >= len(lines_b)
+    )
     trailing_nl_hunk: dict[str, object] | None = None
     if (
-        not hunks
-        and trailing_nl_differs
+        trailing_nl_differs
+        and not last_hunk_covers_eof
         and not truncated
         and not ignore_ws
         and not lossy_decode
         and not bom_differs
+        and not bool(info_a["bom"])
+        and not bool(info_b["bom"])
         and not line_endings_differ
+        and eol_a not in ("CR", "Mixed")
+        and eol_b not in ("CR", "Mixed")
         and lines_a
         and lines_b
     ):
-        ctx_n = max(0, context) if context >= 0 else len(lines_a)
-        ctx_start = max(0, len(lines_a) - 1 - ctx_n)
+        ctx_n = max(0, context) if context >= 0 else max(len(lines_a), len(lines_b))
+        min_a_start = int(hunks[-1]["a_end"]) if hunks else 0
+        min_b_start = int(hunks[-1]["b_end"]) if hunks else 0
+        tail_avail = min(len(lines_a) - 1 - min_a_start, len(lines_b) - 1 - min_b_start)
+        ctx_take = max(0, min(ctx_n, tail_avail))
+        a_ctx_start = len(lines_a) - 1 - ctx_take
+        b_ctx_start = len(lines_b) - 1 - ctx_take
         t_rows: list[dict[str, object]] = []
-        for idx in range(ctx_start, len(lines_a) - 1):
+        for off in range(ctx_take):
             t_rows.append({
                 "type": "eq",
-                "ln_a": idx + 1,
-                "ln_b": idx + 1,
-                "text_a": lines_a[idx],
-                "text_b": lines_b[idx],
+                "ln_a": a_ctx_start + off + 1,
+                "ln_b": b_ctx_start + off + 1,
+                "text_a": lines_a[a_ctx_start + off],
+                "text_b": lines_b[b_ctx_start + off],
             })
         t_rows.append({
             "type": "rep",
@@ -643,10 +659,10 @@ def compute_file_diff(
             "marks_b": [],
         })
         trailing_nl_hunk = {
-            "header": f"@@ -{ctx_start + 1},{len(lines_a) - ctx_start} +{ctx_start + 1},{len(lines_b) - ctx_start} @@",
-            "a_start": ctx_start,
+            "header": f"@@ -{a_ctx_start + 1},{len(lines_a) - a_ctx_start} +{b_ctx_start + 1},{len(lines_b) - b_ctx_start} @@",
+            "a_start": a_ctx_start,
             "a_end": len(lines_a),
-            "b_start": ctx_start,
+            "b_start": b_ctx_start,
             "b_end": len(lines_b),
             "gap_before": None,
             "rows": t_rows,
@@ -659,6 +675,8 @@ def compute_file_diff(
         ignore_ws=ignore_ws,
         lossy_decode=lossy_decode,
         bom_differs=bom_differs,
+        bom_a=bool(info_a["bom"]),
+        bom_b=bool(info_b["bom"]),
         line_endings_differ=line_endings_differ,
         eol_a=eol_a,
         eol_b=eol_b,
@@ -746,12 +764,12 @@ def slice_diff_gap(
     raw_a, total_a, trunc_a, st_a, sha_a = _diff_read_window(path_a, tail=tail)
     raw_b, total_b, trunc_b, st_b, sha_b = _diff_read_window(path_b, tail=tail)
     if expected_rev_a:
-        if expected_rev_a.startswith("v1:content:") and sha_a is None:
+        if expected_rev_a.startswith("v1:file:") and expected_rev_a.count(":") == 7 and sha_a is None:
             sha_a, st_a = _diff_stable_sha256(path_a, st_a)
         if not rev_matches_entry(expected_rev_a, path_a, st_a, sha_a):
             raise DiffFileChangedError("file A changed on disk; please reload diff")
     if expected_rev_b:
-        if expected_rev_b.startswith("v1:content:") and sha_b is None:
+        if expected_rev_b.startswith("v1:file:") and expected_rev_b.count(":") == 7 and sha_b is None:
             sha_b, st_b = _diff_stable_sha256(path_b, st_b)
         if not rev_matches_entry(expected_rev_b, path_b, st_b, sha_b):
             raise DiffFileChangedError("file B changed on disk; please reload diff")

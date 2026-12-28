@@ -81,6 +81,22 @@ def _watch_is_large_snapshot(snap: tuple[object, ...] | None) -> bool:
     return isinstance(snap, tuple) and len(snap) >= 1 and snap[0] == "large"
 
 
+def _watch_dir_exceeds_limit(directory: Path) -> bool:
+    """Return True if directory currently holds more than _WATCH_MAX_ENTRIES non-staging entries."""
+    count = 0
+    try:
+        with os.scandir(directory) as scanner:
+            for dirent in scanner:
+                if is_active_staging_path(Path(dirent.path)):
+                    continue
+                count += 1
+                if count > _WATCH_MAX_ENTRIES:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _watch_ancestor_chain(root_resolved: Path, target: Path) -> set[Path]:
     """Return target and every ancestor directory up to and including root_resolved."""
     chain: set[Path] = set()
@@ -309,9 +325,10 @@ class DirectoryWatcher:
             self._inotify_fd = -1
         self._next_poll = time.monotonic() + self._poll_interval
 
-    def _build_watch_status_locked(self, target: Path) -> dict[str, object]:
-        snap = self._known_snapshots.get(target)
-        large_dir = _watch_is_large_snapshot(snap)
+    def _build_watch_status_locked(self, target: Path, large_dir: bool | None = None) -> dict[str, object]:
+        if large_dir is None:
+            snap = self._known_snapshots.get(target)
+            large_dir = _watch_is_large_snapshot(snap)
         backend = "inotify" if self._use_inotify else "polling"
         freshness = "uncertain" if (not self._use_inotify and large_dir) else "live"
         return {
@@ -329,23 +346,27 @@ class DirectoryWatcher:
         if target is None or not target.exists() or not target.is_dir():
             return None
         new_chain = _watch_ancestor_chain(self._root, target)
+        live_large = _watch_dir_exceeds_limit(target)
         now = time.monotonic()
         with self._lock:
             if self._stopped:
                 return None
             old_chain = self._client_dirs.get(client_key, set())
             if old_chain == new_chain:
-                return self._build_watch_status_locked(target)
+                return self._build_watch_status_locked(target, large_dir=live_large)
             self._client_dirs[client_key] = new_chain
 
             added = new_chain - old_chain
             removed = old_chain - new_chain
+            target_just_snapshotted = False
 
             for d in added:
                 prev_refs = self._refcounts.get(d, 0)
                 self._refcounts[d] = prev_refs + 1
                 if prev_refs == 0:
                     self._known_snapshots[d] = _watch_snapshot_dir(d)
+                    if d == target:
+                        target_just_snapshotted = True
                     if self._use_inotify:
                         self._add_kernel_watch_locked(d)
 
@@ -366,7 +387,7 @@ class DirectoryWatcher:
             if not self._use_inotify and self._refcounts:
                 self._next_poll = now + self._poll_interval
             self._wake()
-            return self._build_watch_status_locked(target)
+            return self._build_watch_status_locked(target, large_dir=None if target_just_snapshotted else live_large)
 
     def remove_client(self, client_key: object) -> None:
         """Drop all watches held by client_key, releasing idle kernel descriptors."""
