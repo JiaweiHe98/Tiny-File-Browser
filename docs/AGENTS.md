@@ -13,7 +13,8 @@
 - **`docs/architecture/*.md`:** Living subsystem specs describing **current** behavior only (`overview.md`, `backend-and-api.md`, `frontend-ui.md`, `security-model.md`, `build-and-budget.md`, `dev-test-workflow.md`).
 - **`docs/architecture/budgets.json`:** Single machine-readable source of truth for artifact ceilings, Antigravity context caps, and test-count floors.
 - **`docs/waivers.json`:** Canonical Human-approved exception registry (`test-deletion`, `test-rename`, `security-assertion-change`, `budget-ceiling`).
-- **`docs/upgrade-vX.Y.Z.md`:** Active upgrade plan for the in-progress release only. Move verbatim to `docs/archive/` when the next version starts.
+- **`docs/upgrade-vX.Y.Z.md`:** Active upgrade plan for the in-progress release only. Move verbatim to `docs/archive/` when the next version starts. From `v2.2.5` onward, active upgrade plans MUST use the canonical `Prep-A/B` -> `Wave Na/Nb` -> `Release-A/B/C` lifecycle naming (no `Phase` numbering) and include a standardized single-line progress bar header (`Current Step` + `Progress` using `✓`, `▶`, `○`, `–`) as defined in [dev-test-workflow.md](architecture/dev-test-workflow.md).
+- **`docs/audits/*.md`:** Immutable independent audit and handoff reports preserved verbatim for baseline traceability (named `audit-vX.Y.Z.md`). Never rewrite historical audit records.
 - **`docs/archive/*.md`:** Immutable historical records. Never rewrite history; excluded from living-doc stale-term scans.
 - **`docs/screenshots/*.png`:** All 4 `1280×800` screenshots referenced by `README.md` and indexed in `docs/README.md`; regenerate on every version bump.
 
