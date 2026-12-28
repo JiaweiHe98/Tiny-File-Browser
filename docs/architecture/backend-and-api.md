@@ -91,7 +91,8 @@ All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confineme
 - `GET /<dir>` serves the SPA shell hydrated for that directory; `GET /<file>` streams the file directly for `curl`/`wget`.
 - Legacy v1 routes `GET /__ws` and `POST /<path>?action=upload|rename|delete` remain routed through the hardened v2 handlers.
 - Early-rejected `POST` responses emit `Connection: close` so unread request bodies never corrupt HTTP/1.1 keep-alive framing.
-- `FileBrowserHandler` tracks active transfers (`_begin_transfer()` / `_end_transfer()`) to pause the server idle-timeout watchdog during uploads, downloads, and archive streams.
+- `FileBrowserHandler` tracks active transfers (`_begin_transfer()` / `_end_transfer()`) to pause the server idle-timeout watchdog during uploads, downloads, mutations, and `conflict=skip` request-body drains.
+- **Archive preflight & capacity bounds (`GET /_tfb/archive/*`, `POST /_tfb/api/archive`):** Before sending HTTP `200`, `preflight_archive_items()` walks selected trees and probes target readability (`403`/`404` on errors); very large trees incur proportional metadata I/O latency and in-memory `(path, arcname, is_dir)` list storage before streaming starts. During streaming, mid-stream read or member-size changes abort without emitting a ZIP Central Directory, TAR EOF blocks, gzip trailer, or HTTP chunked `0\r\n\r\n` terminator (`close_connection = True`).
 
 ---
 

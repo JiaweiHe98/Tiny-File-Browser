@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from urllib.parse import quote
 
-from .archive import build_archive_basename, stream_tar_archive, stream_zip_archive
+from .archive import build_archive_basename, preflight_archive_items, stream_tar_archive, stream_zip_archive
 from .fs import (
     _FS_ETAG_HASH_MAX_BYTES,
     compute_open_file_sha256,
@@ -131,7 +131,7 @@ class _HttpTransferMixin:
         self._begin_transfer()
         try:
             self._stream_open_file(file_obj, start, send_len)
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, EOFError, OSError):
             # Headers were already sent; cleanly terminate connection instead of emitting corrupt HTML.
             self.close_connection = True
         finally:
@@ -141,32 +141,34 @@ class _HttpTransferMixin:
     def _stream_open_file(self, file_obj: object, start: int, length: int) -> None:
         """Stream length bytes from file_obj starting at start, preferring os.sendfile on POSIX."""
         self.wfile.flush()
+        offset = start
+        remaining = length
         can_sendfile = hasattr(os, "sendfile") and hasattr(self.connection, "fileno")
         if can_sendfile:
             try:
                 out_fd = self.connection.fileno()
                 in_fd = file_obj.fileno()  # type: ignore[attr-defined]
-                offset = start
-                remaining = length
                 while remaining > 0:
                     sent = os.sendfile(out_fd, in_fd, offset, min(remaining, 1024 * 1024 * 4))
                     if sent == 0:
-                        break
+                        raise EOFError("premature EOF while streaming file via sendfile")
                     offset += sent
                     remaining -= sent
                 return
+            except (BrokenPipeError, ConnectionResetError, EOFError):
+                raise
             except OSError:
-                # Fall back to standard read/write loop (e.g. non-socket test streams or unsupported FS).
+                # Fall back to standard read/write loop from the exact unsent offset.
                 pass
 
-        file_obj.seek(start)  # type: ignore[attr-defined]
-        remaining = length
+        file_obj.seek(offset)  # type: ignore[attr-defined]
         chunk_size = self.cfg.chunk_size
         while remaining > 0:
             chunk = file_obj.read(min(chunk_size, remaining))  # type: ignore[attr-defined]
             if not chunk:
-                break
+                raise EOFError("premature EOF while streaming file")
             self.wfile.write(chunk)
+            offset += len(chunk)
             remaining -= len(chunk)
         self.wfile.flush()
 
@@ -183,7 +185,7 @@ class _HttpTransferMixin:
         fmt = query.get("format", ["zip"])[0].lower()
         compress = query.get("compress", ["0"])[0] in ("1", "true", "yes")
         archive_name = build_archive_basename(self.root, [target])
-        self._send_archive([target], archive_name, fmt=fmt, compress=compress, head_only=head_only)
+        self._send_archive([target], archive_name, fmt=fmt, compress=compress, head_only=head_only, json_errors=False)
 
     def api_archive_post(self) -> None:
         payload = self.read_json_body()
@@ -206,7 +208,7 @@ class _HttpTransferMixin:
                 return
             targets.append(resolved)
         archive_name = build_archive_basename(self.root, targets)
-        self._send_archive(targets, archive_name, fmt=fmt, compress=compress, head_only=False)
+        self._send_archive(targets, archive_name, fmt=fmt, compress=compress, head_only=False, json_errors=True)
 
     def _send_archive(
         self,
@@ -215,6 +217,7 @@ class _HttpTransferMixin:
         fmt: str = "zip",
         compress: bool = False,
         head_only: bool = False,
+        json_errors: bool = False,
     ) -> None:
         if fmt not in ("zip", "tar"):
             self.send_json({"ok": False, "error": f"unsupported archive format: {fmt}"}, HTTPStatus.BAD_REQUEST)
@@ -226,45 +229,63 @@ class _HttpTransferMixin:
             ext = ".tar.gz" if compress else ".tar"
             mime = "application/gzip" if compress else "application/x-tar"
 
-        ascii_raw = "".join(
-            ch if (32 <= ord(ch) < 127 and ch not in '"\\;') else "_"
-            for ch in base_name
-        )
-        ascii_fallback = ascii_raw.strip(" ._") or "archive"
-        filename_encoded = quote(f"{base_name}{ext}")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", mime)
-        self.send_header("Transfer-Encoding", "chunked")
-        self.send_header(
-            "Content-Disposition",
-            f'attachment; filename="{ascii_fallback}{ext}"; filename*=UTF-8\'\'{filename_encoded}',
-        )
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if head_only:
-            return
-
         self._begin_transfer()
         try:
-            if fmt == "zip":
-                stream_zip_archive(
-                    self.wfile,
-                    self.root,
-                    targets,
-                    follow_symlinks=self.cfg.follow_symlinks,
-                    compress=compress,
-                    chunk_size=self.cfg.chunk_size,
-                )
-            else:
-                stream_tar_archive(
-                    self.wfile,
-                    self.root,
-                    targets,
-                    follow_symlinks=self.cfg.follow_symlinks,
-                    compress=compress,
-                    chunk_size=self.cfg.chunk_size,
-                )
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            self.close_connection = True
+            try:
+                items = preflight_archive_items(self.root, targets, follow_symlinks=self.cfg.follow_symlinks)
+            except FileNotFoundError as exc:
+                if json_errors:
+                    self.send_json({"ok": False, "error": str(exc) or "file not found"}, HTTPStatus.NOT_FOUND, head_only=head_only)
+                else:
+                    self.send_error_page(HTTPStatus.NOT_FOUND, "Not found", str(exc) or "That file or folder does not exist.", head_only=head_only)
+                return
+            except OSError as exc:
+                if json_errors:
+                    self.send_json({"ok": False, "error": str(exc) or "cannot read archive source"}, HTTPStatus.FORBIDDEN, head_only=head_only)
+                else:
+                    self.send_error_page(HTTPStatus.FORBIDDEN, "Forbidden", str(exc) or "Cannot read archive source.", head_only=head_only)
+                return
+
+            ascii_raw = "".join(
+                ch if (32 <= ord(ch) < 127 and ch not in '"\\;') else "_"
+                for ch in base_name
+            )
+            ascii_fallback = ascii_raw.strip(" ._") or "archive"
+            filename_encoded = quote(f"{base_name}{ext}")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{ascii_fallback}{ext}"; filename*=UTF-8\'\'{filename_encoded}',
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if head_only:
+                return
+
+            try:
+                if fmt == "zip":
+                    stream_zip_archive(
+                        self.wfile,
+                        self.root,
+                        targets,
+                        follow_symlinks=self.cfg.follow_symlinks,
+                        compress=compress,
+                        chunk_size=self.cfg.chunk_size,
+                        items=items,
+                    )
+                else:
+                    stream_tar_archive(
+                        self.wfile,
+                        self.root,
+                        targets,
+                        follow_symlinks=self.cfg.follow_symlinks,
+                        compress=compress,
+                        chunk_size=self.cfg.chunk_size,
+                        items=items,
+                    )
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
         finally:
             self._end_transfer()

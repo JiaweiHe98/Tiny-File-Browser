@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from http import HTTPStatus
 import json
 import os
@@ -32,6 +33,42 @@ class _HttpHardLinkSplitError(OSError):
     def __init__(self, count: int) -> None:
         super().__init__(f"file has {count} hard links; overwriting will break link sharing")
         self.hard_link_count = count
+
+
+class _HttpPathConflictError(OSError):
+    """Raised when a file or non-directory entry blocks an upload parent or empty-dir path."""
+
+
+def _http_ensure_upload_parent(parent: Path, stop_at: Path) -> None:
+    """Create missing upload parent directories, raising _HttpPathConflictError if blocked by a non-directory."""
+    try:
+        stop_resolved = stop_at.resolve()
+    except OSError:
+        stop_resolved = stop_at
+    chain: list[Path] = []
+    cur = parent
+    while True:
+        chain.append(cur)
+        if cur == stop_resolved or cur == cur.parent:
+            break
+        cur = cur.parent
+    for node in reversed(chain):
+        try:
+            st = node.lstat()
+            if _stat.S_ISLNK(st.st_mode):
+                if not node.is_dir():
+                    raise _HttpPathConflictError(f"path '{node.name}' is a non-directory symlink")
+            elif not _stat.S_ISDIR(st.st_mode):
+                raise _HttpPathConflictError(f"path '{node.name}' is not a directory")
+        except FileNotFoundError:
+            try:
+                node.mkdir(parents=False, exist_ok=True)
+            except (FileExistsError, NotADirectoryError) as exc:
+                raise _HttpPathConflictError(f"cannot create directory '{node.name}': blocked by existing entry") from exc
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTDIR):
+                    raise _HttpPathConflictError(f"cannot create directory '{node.name}': blocked by existing entry") from exc
+                raise
 
 
 class _HttpUploadMixin:
@@ -100,6 +137,8 @@ class _HttpUploadMixin:
         saved: list[str] = []
         skipped: list[str] = []
         created_dirs: list[str] = []
+        dir_results: list[dict[str, object]] = []
+        touched_dirs: set[Path] = set()
 
         self._begin_transfer()
         try:
@@ -135,7 +174,7 @@ class _HttpUploadMixin:
                         except ValueError:
                             dir_list = None
                         if isinstance(dir_list, list):
-                            validated_dirs: list[Path] = []
+                            validated_dirs: list[tuple[str, Path | None]] = []
                             for rel_dir in dir_list:
                                 rel_dir_str = str(rel_dir)
                                 if "\\" in rel_dir_str:
@@ -143,14 +182,34 @@ class _HttpUploadMixin:
                                 dir_target = safe_upload_target(
                                     self.root, target, rel_dir_str, follow_symlinks=self.cfg.follow_symlinks
                                 )
-                                if dir_target is not None:
-                                    validated_dirs.append(dir_target)
-                            for dir_target in validated_dirs:
+                                validated_dirs.append((rel_dir_str, dir_target))
+                            for idx, (rel_dir_str, dir_target) in enumerate(validated_dirs):
+                                if dir_target is None:
+                                    dir_results.append({"path": rel_dir_str, "status": "failed", "error": "invalid folder path"})
+                                    continue
+                                if dir_target.exists() or dir_target.is_symlink():
+                                    if not dir_target.is_symlink() and dir_target.is_dir():
+                                        dir_results.append({"path": display_path_for(self.root, dir_target), "status": "existing"})
+                                        continue
+                                    msg = f"cannot create directory '{dir_target.name}': blocked by existing entry"
+                                    dir_results.append({"path": rel_dir_str, "status": "failed", "error": msg})
+                                    for rem_rel, _rem_tgt in validated_dirs[idx + 1 :]:
+                                        dir_results.append({"path": rem_rel, "status": "unattempted"})
+                                    raise _HttpPathConflictError(msg)
                                 try:
-                                    dir_target.mkdir(parents=True, exist_ok=True)
-                                    created_dirs.append(display_path_for(self.root, dir_target))
-                                except OSError:
-                                    pass
+                                    _http_ensure_upload_parent(dir_target.parent, target)
+                                    dir_target.mkdir(parents=False, exist_ok=True)
+                                    disp_dir = display_path_for(self.root, dir_target)
+                                    created_dirs.append(disp_dir)
+                                    dir_results.append({"path": disp_dir, "status": "created"})
+                                    touched_dirs.add(dir_target.parent)
+                                except _HttpPathConflictError as exc:
+                                    dir_results.append({"path": rel_dir_str, "status": "failed", "error": str(exc)})
+                                    for rem_rel, _rem_tgt in validated_dirs[idx + 1 :]:
+                                        dir_results.append({"path": rem_rel, "status": "unattempted"})
+                                    raise
+                                except OSError as exc:
+                                    dir_results.append({"path": rel_dir_str, "status": "failed", "error": str(exc)})
                     else:
                         done = reader.stream_part_to(NullWriter())
                     continue
@@ -167,7 +226,7 @@ class _HttpUploadMixin:
                     skipped.append(display_path_for(self.root, destination))
                     continue
 
-                destination.parent.mkdir(parents=True, exist_ok=True)
+                _http_ensure_upload_parent(destination.parent, target)
                 tmp_path = make_staging_path(destination.parent)
                 fd = -1
                 try:
@@ -185,6 +244,7 @@ class _HttpUploadMixin:
                     )
                     if final_dest is not None:
                         saved.append(display_path_for(self.root, final_dest))
+                        touched_dirs.add(final_dest.parent)
                     else:
                         skipped.append(display_path_for(self.root, destination))
                 except BaseException:
@@ -199,6 +259,22 @@ class _HttpUploadMixin:
                         pass
                     unregister_staging_path(tmp_path)
                     raise
+        except _HttpPathConflictError as exc:
+            self.close_connection = True
+            self.send_json(
+                {
+                    "ok": False,
+                    "code": "path_conflict",
+                    "error": str(exc),
+                    "saved": saved,
+                    "skipped": skipped,
+                    "created_dirs": created_dirs,
+                    "dir_results": dir_results,
+                    "count": len(saved),
+                },
+                HTTPStatus.CONFLICT,
+            )
+            return
         except _HttpHardLinkSplitError as exc:
             self.send_json(
                 {
@@ -209,18 +285,45 @@ class _HttpUploadMixin:
                     "saved": saved,
                     "skipped": skipped,
                     "created_dirs": created_dirs,
+                    "dir_results": dir_results,
+                    "count": len(saved),
                 },
                 HTTPStatus.CONFLICT,
             )
             return
         except ValueError as exc:
             self.close_connection = True
-            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "saved": saved,
+                    "skipped": skipped,
+                    "created_dirs": created_dirs,
+                    "dir_results": dir_results,
+                    "count": len(saved),
+                },
+                HTTPStatus.BAD_REQUEST,
+            )
             return
         except OSError as exc:
-            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "saved": saved,
+                    "skipped": skipped,
+                    "created_dirs": created_dirs,
+                    "dir_results": dir_results,
+                    "count": len(saved),
+                },
+                HTTPStatus.FORBIDDEN,
+            )
             return
         finally:
+            if saved or created_dirs:
+                for p in touched_dirs or {target}:
+                    self.broadcast_change("upload", p)
             self._end_transfer()
 
         self.send_json({
@@ -228,10 +331,9 @@ class _HttpUploadMixin:
             "saved": saved,
             "skipped": skipped,
             "created_dirs": created_dirs,
+            "dir_results": dir_results,
             "count": len(saved),
         })
-        if saved or created_dirs:
-            self.broadcast_change("upload", target)
 
     def _upload_raw_single_file(
         self,
@@ -255,21 +357,26 @@ class _HttpUploadMixin:
             return
 
         if conflict == "skip" and (destination.exists() or destination.is_symlink()):
-            # Drain body cleanly so HTTP/1.1 keep-alive stays synchronized.
-            remaining = length
-            while remaining > 0:
-                chunk = self.rfile.read(min(self.cfg.chunk_size, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
+            # Drain body cleanly under transfer tracking so idle shutdown cannot fire mid-drain.
+            self._begin_transfer()
+            try:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(self.cfg.chunk_size, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            finally:
+                self._end_transfer()
             self.send_json({"ok": True, "saved": [], "skipped": [display_path_for(self.root, destination)], "count": 0})
             return
 
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = make_staging_path(destination.parent)
+        tmp_path: Path | None = None
         fd = -1
         self._begin_transfer()
         try:
+            _http_ensure_upload_parent(destination.parent, target)
+            tmp_path = make_staging_path(destination.parent)
             remaining = length
             fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as output:
@@ -288,6 +395,10 @@ class _HttpUploadMixin:
                 conflict,
                 break_hard_links=break_hard_links,
             )
+        except _HttpPathConflictError as exc:
+            self.close_connection = True
+            self.send_json({"ok": False, "code": "path_conflict", "error": str(exc)}, HTTPStatus.CONFLICT)
+            return
         except _HttpHardLinkSplitError as exc:
             self.send_json(
                 {"ok": False, "code": "hard_link_split", "error": str(exc), "hard_link_count": exc.hard_link_count},
@@ -300,7 +411,8 @@ class _HttpUploadMixin:
                     os.close(fd)
                 except OSError:
                     pass
-            tmp_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             self.close_connection = True
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
@@ -310,7 +422,8 @@ class _HttpUploadMixin:
                     os.close(fd)
                 except OSError:
                     pass
-            tmp_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             self.close_connection = True
             return
         except OSError as exc:
@@ -319,15 +432,17 @@ class _HttpUploadMixin:
                     os.close(fd)
                 except OSError:
                     pass
-            tmp_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
             return
         finally:
-            unregister_staging_path(tmp_path)
+            if tmp_path is not None:
+                unregister_staging_path(tmp_path)
             self._end_transfer()
 
         saved = [display_path_for(self.root, final_dest)] if final_dest is not None else []
         skipped = [] if final_dest is not None else [display_path_for(self.root, destination)]
         self.send_json({"ok": True, "saved": saved, "skipped": skipped, "count": len(saved)})
         if saved:
-            self.broadcast_change("upload", target)
+            self.broadcast_change("upload", final_dest.parent if final_dest is not None else target)

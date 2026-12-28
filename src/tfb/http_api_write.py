@@ -11,7 +11,10 @@ import stat as _stat
 import unicodedata
 
 from .fs import (
+    CrossDevicePartialMoveError,
+    _fs_check_batch_overlaps,
     compute_open_file_sha256,
+    copy_tree_staged,
     display_path_for,
     entry_kind_from_mode,
     fsync_file_and_parent,
@@ -105,111 +108,115 @@ class _HttpWriteApiMixin:
         break_hard_links = bool(payload.get("break_hard_links", False))
         tmp_path: Path | None = None
 
-        with get_dir_lock(entry.parent):
-            read_fd = -1
-            write_fd = -1
-            try:
-                parent_st = entry.parent.stat()
-                read_fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                with os.fdopen(read_fd, "rb") as cur_f:
-                    read_fd = -1
-                    cur_sha, st_cur, stable = compute_open_file_sha256(cur_f, chunk_size=self.cfg.chunk_size)
-                if not _stat.S_ISREG(st_cur.st_mode):
+        self._begin_transfer()
+        try:
+            with get_dir_lock(entry.parent):
+                read_fd = -1
+                write_fd = -1
+                try:
+                    parent_st = entry.parent.stat()
+                    read_fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(read_fd, "rb") as cur_f:
+                        read_fd = -1
+                        cur_sha, st_cur, stable = compute_open_file_sha256(cur_f, chunk_size=self.cfg.chunk_size)
+                    if not _stat.S_ISREG(st_cur.st_mode):
+                        self.send_json({"ok": False, "error": "target must be an existing regular file"}, HTTPStatus.NOT_FOUND)
+                        return
+                    if not stable:
+                        self.send_json({"ok": False, "code": "file_changed", "error": "file changed during validation; please retry"}, HTTPStatus.CONFLICT)
+                        return
+                    cur_rev = make_content_rev(st_cur, cur_sha)
+                    if not rev_matches_entry(expected_rev, entry, st_cur, cur_sha):
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "code": "conflict",
+                                "error": "file changed on disk since you loaded it",
+                                "current_rev": cur_rev,
+                                "current_size": st_cur.st_size,
+                            },
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
+                    if st_cur.st_nlink > 1 and not break_hard_links:
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "code": "hard_link_split",
+                                "error": f"file has {st_cur.st_nlink} hard links; saving will break link sharing",
+                                "hard_link_count": st_cur.st_nlink,
+                                "current_rev": cur_rev,
+                            },
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
+
+                    tmp_path = make_staging_path(entry.parent)
+                    write_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(write_fd, "wb") as out:
+                        write_fd = -1
+                        out.write(encoded)
+                        out.flush()
+                        if os.name == "posix":
+                            os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
+                        fsync_file_and_parent(out.fileno(), entry.parent)
+
+                    parent_after = entry.parent.stat()
+                    entry_after = entry.lstat()
+                    if (
+                        parent_after.st_dev != parent_st.st_dev
+                        or parent_after.st_ino != parent_st.st_ino
+                        or not _stat.S_ISREG(entry_after.st_mode)
+                        or entry_after.st_dev != st_cur.st_dev
+                        or entry_after.st_ino != st_cur.st_ino
+                    ):
+                        tmp_path.unlink(missing_ok=True)
+                        self.send_json(
+                            {"ok": False, "code": "conflict", "error": "file or folder changed during save; draft preserved"},
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
+
+                    os.replace(tmp_path, entry)
+                    new_st = entry.lstat()
+                    new_sha = hashlib.sha256(encoded).hexdigest()
+                except FileNotFoundError:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
                     self.send_json({"ok": False, "error": "target must be an existing regular file"}, HTTPStatus.NOT_FOUND)
                     return
-                if not stable:
-                    self.send_json({"ok": False, "code": "file_changed", "error": "file changed during validation; please retry"}, HTTPStatus.CONFLICT)
+                except OSError as exc:
+                    if read_fd >= 0:
+                        try:
+                            os.close(read_fd)
+                        except OSError:
+                            pass
+                    if write_fd >= 0:
+                        try:
+                            os.close(write_fd)
+                        except OSError:
+                            pass
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
                     return
-                cur_rev = make_content_rev(st_cur, cur_sha)
-                if not rev_matches_entry(expected_rev, entry, st_cur, cur_sha):
-                    self.send_json(
-                        {
-                            "ok": False,
-                            "code": "conflict",
-                            "error": "file changed on disk since you loaded it",
-                            "current_rev": cur_rev,
-                            "current_size": st_cur.st_size,
-                        },
-                        HTTPStatus.CONFLICT,
-                    )
-                    return
-                if st_cur.st_nlink > 1 and not break_hard_links:
-                    self.send_json(
-                        {
-                            "ok": False,
-                            "code": "hard_link_split",
-                            "error": f"file has {st_cur.st_nlink} hard links; saving will break link sharing",
-                            "hard_link_count": st_cur.st_nlink,
-                            "current_rev": cur_rev,
-                        },
-                        HTTPStatus.CONFLICT,
-                    )
-                    return
+                finally:
+                    if tmp_path is not None:
+                        unregister_staging_path(tmp_path)
 
-                tmp_path = make_staging_path(entry.parent)
-                write_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(write_fd, "wb") as out:
-                    write_fd = -1
-                    out.write(encoded)
-                    out.flush()
-                    if os.name == "posix":
-                        os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
-                    fsync_file_and_parent(out.fileno(), entry.parent)
-
-                parent_after = entry.parent.stat()
-                entry_after = entry.lstat()
-                if (
-                    parent_after.st_dev != parent_st.st_dev
-                    or parent_after.st_ino != parent_st.st_ino
-                    or not _stat.S_ISREG(entry_after.st_mode)
-                    or entry_after.st_dev != st_cur.st_dev
-                    or entry_after.st_ino != st_cur.st_ino
-                ):
-                    tmp_path.unlink(missing_ok=True)
-                    self.send_json(
-                        {"ok": False, "code": "conflict", "error": "file or folder changed during save; draft preserved"},
-                        HTTPStatus.CONFLICT,
-                    )
-                    return
-
-                os.replace(tmp_path, entry)
-                new_st = entry.lstat()
-                new_sha = hashlib.sha256(encoded).hexdigest()
-            except FileNotFoundError:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                self.send_json({"ok": False, "error": "target must be an existing regular file"}, HTTPStatus.NOT_FOUND)
-                return
-            except OSError as exc:
-                if read_fd >= 0:
-                    try:
-                        os.close(read_fd)
-                    except OSError:
-                        pass
-                if write_fd >= 0:
-                    try:
-                        os.close(write_fd)
-                    except OSError:
-                        pass
-                if tmp_path is not None:
-                    try:
-                        tmp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
-                return
-            finally:
-                if tmp_path is not None:
-                    unregister_staging_path(tmp_path)
-
-        self.send_json({
-            "ok": True,
-            "path": display_path_for(self.root, entry),
-            "size": len(encoded),
-            "rev": make_content_rev(new_st, new_sha),
-            "etag": make_etag(new_st, content_sha256=new_sha),
-        })
-        self.broadcast_change("save", entry.parent)
+            self.send_json({
+                "ok": True,
+                "path": display_path_for(self.root, entry),
+                "size": len(encoded),
+                "rev": make_content_rev(new_st, new_sha),
+                "etag": make_etag(new_st, content_sha256=new_sha),
+            })
+            self.broadcast_change("save", entry.parent)
+        finally:
+            self._end_transfer()
 
     def api_mkdir(self) -> None:
         payload = self.read_json_body()
@@ -231,13 +238,17 @@ class _HttpWriteApiMixin:
         if destination.exists() or destination.is_symlink():
             self.send_json({"ok": False, "error": "a file or folder with that name already exists"}, HTTPStatus.CONFLICT)
             return
+        self._begin_transfer()
         try:
-            destination.mkdir(parents=False, exist_ok=False)
-        except OSError as exc:
-            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
-            return
-        self.send_json({"ok": True, "path": display_path_for(self.root, destination), "href": web_path_for(self.root, destination)})
-        self.broadcast_change("mkdir", parent)
+            try:
+                destination.mkdir(parents=False, exist_ok=False)
+            except OSError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
+                return
+            self.send_json({"ok": True, "path": display_path_for(self.root, destination), "href": web_path_for(self.root, destination)})
+            self.broadcast_change("mkdir", parent)
+        finally:
+            self._end_transfer()
 
     def api_rename(self) -> None:
         payload = self.read_json_body()
@@ -271,102 +282,106 @@ class _HttpWriteApiMixin:
             self.send_json({"ok": False, "error": "new name must be a plain file or folder name"}, HTTPStatus.BAD_REQUEST)
             return
 
-        with get_dir_lock(entry.parent):
-            try:
-                cur_lstat = entry.lstat()
-            except FileNotFoundError:
-                self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
-                return
-            except OSError as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
-                return
-            cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-            cur_rev = make_entry_rev(entry, cur_lstat)
-            if (expected_kind and expected_kind != cur_kind) or (expected_rev and expected_rev != cur_rev):
-                self.send_json(
-                    {
-                        "ok": False,
-                        "code": "conflict",
-                        "error": "item changed on disk before rename; please refresh",
-                        "current_kind": cur_kind,
-                        "current_rev": cur_rev,
-                    },
-                    HTTPStatus.CONFLICT,
-                )
-                return
-            if not expected_rev:
-                self.send_json(
-                    {"ok": False, "code": "precondition_required", "error": "expected_rev or If-Match precondition is required"},
-                    HTTPStatus.PRECONDITION_REQUIRED,
-                )
-                return
-
-            case_only = False
-            try:
-                dest_lstat = destination.lstat()
-                same_inode = (
-                    entry.name != destination.name
-                    and dest_lstat.st_dev == cur_lstat.st_dev
-                    and dest_lstat.st_ino == cur_lstat.st_ino
-                )
-                if same_inode:
-                    fold_match = (
-                        unicodedata.normalize("NFC", entry.name).casefold()
-                        == unicodedata.normalize("NFC", destination.name).casefold()
+        self._begin_transfer()
+        try:
+            with get_dir_lock(entry.parent):
+                try:
+                    cur_lstat = entry.lstat()
+                except FileNotFoundError:
+                    self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
+                    return
+                except OSError as exc:
+                    self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
+                    return
+                cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
+                cur_rev = make_entry_rev(entry, cur_lstat)
+                if (expected_kind and expected_kind != cur_kind) or (expected_rev and expected_rev != cur_rev):
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "code": "conflict",
+                            "error": "item changed on disk before rename; please refresh",
+                            "current_kind": cur_kind,
+                            "current_rev": cur_rev,
+                        },
+                        HTTPStatus.CONFLICT,
                     )
-                    dest_literal_exists = True
-                    if fold_match:
+                    return
+                if not expected_rev:
+                    self.send_json(
+                        {"ok": False, "code": "precondition_required", "error": "expected_rev or If-Match precondition is required"},
+                        HTTPStatus.PRECONDITION_REQUIRED,
+                    )
+                    return
+
+                case_only = False
+                try:
+                    dest_lstat = destination.lstat()
+                    same_inode = (
+                        entry.name != destination.name
+                        and dest_lstat.st_dev == cur_lstat.st_dev
+                        and dest_lstat.st_ino == cur_lstat.st_ino
+                    )
+                    if same_inode:
+                        fold_match = (
+                            unicodedata.normalize("NFC", entry.name).casefold()
+                            == unicodedata.normalize("NFC", destination.name).casefold()
+                        )
+                        dest_literal_exists = True
+                        if fold_match:
+                            try:
+                                with os.scandir(entry.parent) as scanner:
+                                    dest_literal_exists = any(d.name == destination.name for d in scanner)
+                            except OSError:
+                                dest_literal_exists = True
+                        if fold_match and not dest_literal_exists:
+                            case_only = True
+                    if not case_only:
+                        self.send_json(
+                            {"ok": False, "code": "conflict", "error": "a file or folder with that name already exists"},
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
+                    return
+
+                try:
+                    if case_only:
+                        mid = make_staging_path(entry.parent, ".tfb-tmp-ren-")
                         try:
-                            with os.scandir(entry.parent) as scanner:
-                                dest_literal_exists = any(d.name == destination.name for d in scanner)
-                        except OSError:
-                            dest_literal_exists = True
-                    if fold_match and not dest_literal_exists:
-                        case_only = True
-                if not case_only:
+                            entry.rename(mid)
+                            try:
+                                move_entry_no_clobber(mid, destination)
+                            except OSError:
+                                mid.rename(entry)
+                                raise
+                        finally:
+                            unregister_staging_path(mid)
+                    else:
+                        move_entry_no_clobber(entry, destination)
+                    new_rev = make_entry_rev(destination)
+                except FileExistsError:
                     self.send_json(
                         {"ok": False, "code": "conflict", "error": "a file or folder with that name already exists"},
                         HTTPStatus.CONFLICT,
                     )
                     return
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
-                return
+                except OSError as exc:
+                    self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
+                    return
 
-            try:
-                if case_only:
-                    mid = make_staging_path(entry.parent, ".tfb-tmp-ren-")
-                    try:
-                        entry.rename(mid)
-                        try:
-                            move_entry_no_clobber(mid, destination)
-                        except OSError:
-                            mid.rename(entry)
-                            raise
-                    finally:
-                        unregister_staging_path(mid)
-                else:
-                    move_entry_no_clobber(entry, destination)
-                new_rev = make_entry_rev(destination)
-            except FileExistsError:
-                self.send_json(
-                    {"ok": False, "code": "conflict", "error": "a file or folder with that name already exists"},
-                    HTTPStatus.CONFLICT,
-                )
-                return
-            except OSError as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
-                return
-
-        self.send_json({
-            "ok": True,
-            "path": web_path_for(self.root, destination),
-            "display_path": display_path_for(self.root, destination),
-            "rev": new_rev,
-        })
-        self.broadcast_change("rename", entry.parent)
+            self.send_json({
+                "ok": True,
+                "path": web_path_for(self.root, destination),
+                "display_path": display_path_for(self.root, destination),
+                "rev": new_rev,
+            })
+            self.broadcast_change("rename", entry.parent)
+        finally:
+            self._end_transfer()
 
     def api_move(self) -> None:
         payload = self.read_json_body()
@@ -444,35 +459,92 @@ class _HttpWriteApiMixin:
                 return
 
         moved: list[str] = []
+        results: list[dict[str, object]] = []
         touched_parents: set[Path] = set()
         error_status: HTTPStatus | None = None
         error_code = ""
         error_msg = ""
+        self._begin_transfer()
         try:
-            for entry, target in operations:
+            for idx, (entry, target) in enumerate(operations):
+                src_disp = display_path_for(self.root, entry)
+                dst_disp = display_path_for(self.root, target)
                 src_parent = entry.parent
-                move_entry_no_clobber(entry, target)
+                try:
+                    move_entry_no_clobber(entry, target)
+                except CrossDevicePartialMoveError as exc:
+                    touched_parents.add(dest_dir)
+                    error_status = HTTPStatus.CONFLICT
+                    error_code = "partial_source_retained"
+                    error_msg = str(exc)
+                    results.append({
+                        "source": src_disp,
+                        "destination": display_path_for(self.root, exc.destination),
+                        "status": "partial_source_retained",
+                        "error": error_msg,
+                    })
+                    for rem_entry, rem_target in operations[idx + 1 :]:
+                        results.append({
+                            "source": display_path_for(self.root, rem_entry),
+                            "destination": display_path_for(self.root, rem_target),
+                            "status": "unattempted",
+                        })
+                    break
+                except FileExistsError as exc:
+                    error_status = HTTPStatus.CONFLICT
+                    error_code = "conflict"
+                    error_msg = str(exc) or "destination already exists"
+                    results.append({"source": src_disp, "destination": dst_disp, "status": "failed", "error": error_msg})
+                    for rem_entry, rem_target in operations[idx + 1 :]:
+                        results.append({
+                            "source": display_path_for(self.root, rem_entry),
+                            "destination": display_path_for(self.root, rem_target),
+                            "status": "unattempted",
+                        })
+                    break
+                except ValueError as exc:
+                    error_status = HTTPStatus.BAD_REQUEST
+                    error_msg = str(exc)
+                    results.append({"source": src_disp, "destination": dst_disp, "status": "failed", "error": error_msg})
+                    for rem_entry, rem_target in operations[idx + 1 :]:
+                        results.append({
+                            "source": display_path_for(self.root, rem_entry),
+                            "destination": display_path_for(self.root, rem_target),
+                            "status": "unattempted",
+                        })
+                    break
+                except OSError as exc:
+                    error_status = HTTPStatus.FORBIDDEN
+                    error_msg = str(exc)
+                    results.append({"source": src_disp, "destination": dst_disp, "status": "failed", "error": error_msg})
+                    for rem_entry, rem_target in operations[idx + 1 :]:
+                        results.append({
+                            "source": display_path_for(self.root, rem_entry),
+                            "destination": display_path_for(self.root, rem_target),
+                            "status": "unattempted",
+                        })
+                    break
                 touched_parents.add(src_parent)
                 touched_parents.add(dest_dir)
-                moved.append(display_path_for(self.root, target))
-        except FileExistsError as exc:
-            error_status = HTTPStatus.CONFLICT
-            error_code = "conflict"
-            error_msg = str(exc) or "destination already exists"
-        except OSError as exc:
-            error_status = HTTPStatus.FORBIDDEN
-            error_msg = str(exc)
+                moved.append(dst_disp)
+                results.append({"source": src_disp, "destination": dst_disp, "status": "completed"})
         finally:
             if error_status is not None:
-                err_body: dict[str, object] = {"ok": False, "error": error_msg, "moved": moved, "count": len(moved)}
+                err_body: dict[str, object] = {
+                    "ok": False,
+                    "error": error_msg,
+                    "moved": moved,
+                    "count": len(moved),
+                    "results": results,
+                }
                 if error_code:
                     err_body["code"] = error_code
                 self.send_json(err_body, error_status)
             else:
-                self.send_json({"ok": True, "moved": moved, "count": len(moved)})
-            if moved:
-                for parent in touched_parents:
-                    self.broadcast_change("move", parent)
+                self.send_json({"ok": True, "moved": moved, "count": len(moved), "results": results})
+            for parent in touched_parents:
+                self.broadcast_change("move", parent)
+            self._end_transfer()
 
     def api_copy(self) -> None:
         payload = self.read_json_body()
@@ -504,60 +576,88 @@ class _HttpWriteApiMixin:
             return
 
         copied: list[str] = []
-        error_exc: OSError | None = None
+        results: list[dict[str, object]] = []
+        error_status: HTTPStatus | None = None
+        error_msg = ""
+        self._begin_transfer()
         try:
-            for entry in entries:
-                if entry.is_symlink():
-                    link_target = os.readlink(entry)
-                    with get_dir_lock(dest_dir):
-                        base = dest_dir / entry.name
-                        stem, suffix = base.stem, base.suffix
-                        for idx in range(0, 10000):
-                            cand = base if idx == 0 else base.with_name(f"{stem} ({idx}){suffix}")
-                            try:
-                                os.symlink(link_target, cand)
-                                target = cand
-                                break
-                            except FileExistsError:
-                                continue
-                        else:
-                            raise OSError(f"cannot choose a unique name for {entry.name}")
-                elif entry.is_dir():
-                    with get_dir_lock(dest_dir):
-                        base = dest_dir / entry.name
-                        stem, suffix = base.stem, base.suffix
-                        target = base
-                        for idx in range(0, 10000):
-                            cand = base if idx == 0 else base.with_name(f"{stem} ({idx}){suffix}")
-                            if not cand.exists() and not cand.is_symlink():
-                                target = cand
-                                break
-                        shutil.copytree(entry, target, symlinks=True)
-                else:
-                    tmp_path = make_staging_path(dest_dir)
-                    try:
-                        shutil.copy2(entry, tmp_path)
-                        published = publish_file_no_clobber(tmp_path, dest_dir / entry.name, conflict="rename")
-                        if published is None:
-                            raise OSError(f"cannot copy {entry.name}")
-                        target = published
-                    except BaseException:
+            for idx, entry in enumerate(entries):
+                src_disp = display_path_for(self.root, entry)
+                try:
+                    if entry.is_symlink():
+                        link_target = os.readlink(entry)
+                        with get_dir_lock(dest_dir):
+                            base = dest_dir / entry.name
+                            stem, suffix = base.stem, base.suffix
+                            for cidx in range(0, 10000):
+                                cand = base if cidx == 0 else base.with_name(f"{stem} ({cidx}){suffix}")
+                                try:
+                                    os.symlink(link_target, cand)
+                                    target = cand
+                                    break
+                                except FileExistsError:
+                                    continue
+                            else:
+                                raise OSError(f"cannot choose a unique name for {entry.name}")
+                    elif entry.is_dir():
+                        target = copy_tree_staged(entry, dest_dir, entry.name, allow_rename=True)
+                    else:
+                        src_st = entry.lstat()
+                        tmp_path = make_staging_path(dest_dir)
+                        fd = -1
                         try:
-                            tmp_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        unregister_staging_path(tmp_path)
-                        raise
-                copied.append(display_path_for(self.root, target))
-        except OSError as exc:
-            error_exc = exc
+                            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            with os.fdopen(fd, "wb") as out, entry.open("rb") as inp:
+                                fd = -1
+                                shutil.copyfileobj(inp, out, length=self.cfg.chunk_size)
+                                out.flush()
+                                if os.name == "posix":
+                                    os.fchmod(out.fileno(), src_st.st_mode & 0o777)
+                                fsync_file_and_parent(out.fileno(), dest_dir)
+                            published = publish_file_no_clobber(tmp_path, dest_dir / entry.name, conflict="rename")
+                            if published is None:
+                                raise OSError(f"cannot copy {entry.name}")
+                            target = published
+                        except BaseException:
+                            if fd >= 0:
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            unregister_staging_path(tmp_path)
+                            raise
+                except ValueError as exc:
+                    error_status = HTTPStatus.BAD_REQUEST
+                    error_msg = str(exc)
+                    results.append({"source": src_disp, "status": "failed", "error": error_msg})
+                    for rem in entries[idx + 1 :]:
+                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                    break
+                except OSError as exc:
+                    error_status = HTTPStatus.FORBIDDEN
+                    error_msg = str(exc)
+                    results.append({"source": src_disp, "status": "failed", "error": error_msg})
+                    for rem in entries[idx + 1 :]:
+                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                    break
+                dst_disp = display_path_for(self.root, target)
+                copied.append(dst_disp)
+                results.append({"source": src_disp, "destination": dst_disp, "status": "completed"})
         finally:
-            if error_exc is not None:
-                self.send_json({"ok": False, "error": str(error_exc), "copied": copied, "count": len(copied)}, HTTPStatus.FORBIDDEN)
+            if error_status is not None:
+                self.send_json(
+                    {"ok": False, "error": error_msg, "copied": copied, "count": len(copied), "results": results},
+                    error_status,
+                )
             else:
-                self.send_json({"ok": True, "copied": copied, "count": len(copied)})
+                self.send_json({"ok": True, "copied": copied, "count": len(copied), "results": results})
             if copied:
                 self.broadcast_change("copy", dest_dir)
+            self._end_transfer()
 
     def api_delete(self) -> None:
         payload = self.read_json_body()
@@ -595,11 +695,17 @@ class _HttpWriteApiMixin:
         expected_specs: list[tuple[str, str]] | None = None,
     ) -> None:
         specs = expected_specs if (expected_specs is not None and len(expected_specs) == len(entries)) else [("", "")] * len(entries)
-        # Pass-1: validate root protection and mandatory preconditions before removing anything.
-        for entry, (exp_kind, exp_rev) in zip(entries, specs):
+        # Pass-1: validate root protection, overlaps/duplicates/types, and mandatory preconditions.
+        for entry in entries:
             if entry == self.root:
                 self.send_json({"ok": False, "error": "cannot delete the browse root"}, HTTPStatus.BAD_REQUEST)
                 return
+        overlap_err = _fs_check_batch_overlaps(entries, "delete")
+        if overlap_err is not None:
+            code, message = overlap_err
+            self.send_json({"ok": False, "error": message}, HTTPStatus(code))
+            return
+        for entry, (exp_kind, exp_rev) in zip(entries, specs):
             try:
                 cur_lstat = entry.lstat()
             except FileNotFoundError:
@@ -627,55 +733,77 @@ class _HttpWriteApiMixin:
                 return
 
         touched_parents: set[Path] = set()
+        results: list[dict[str, object]] = []
         deleted = 0
-        for entry, (exp_kind, exp_rev) in zip(entries, specs):
-            try:
-                with get_dir_lock(entry.parent):
-                    cur_lstat = entry.lstat()
-                    cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
-                    cur_rev = make_entry_rev(entry, cur_lstat)
-                    if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
-                        self.send_json(
-                            {
+        error_payload: dict[str, object] | None = None
+        error_status: HTTPStatus = HTTPStatus.OK
+        self._begin_transfer()
+        try:
+            for idx, (entry, (exp_kind, exp_rev)) in enumerate(zip(entries, specs)):
+                src_disp = display_path_for(self.root, entry)
+                try:
+                    with get_dir_lock(entry.parent):
+                        cur_lstat = entry.lstat()
+                        cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
+                        cur_rev = make_entry_rev(entry, cur_lstat)
+                        if (exp_kind and exp_kind != cur_kind) or (exp_rev and exp_rev != cur_rev):
+                            msg = f"'{entry.name}' changed on disk; delete aborted"
+                            results.append({"source": src_disp, "status": "failed", "error": msg})
+                            for rem in entries[idx + 1 :]:
+                                results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                            error_status = HTTPStatus.CONFLICT
+                            error_payload = {
                                 "ok": False,
                                 "code": "conflict",
-                                "error": f"'{entry.name}' changed on disk; delete aborted",
+                                "error": msg,
                                 "deleted": deleted,
                                 "current_kind": cur_kind,
                                 "current_rev": cur_rev,
-                            },
-                            HTTPStatus.CONFLICT,
-                        )
-                        for p in touched_parents:
-                            self.broadcast_change("delete", p)
-                        return
-                    parent = entry.parent
-                    # Never escalate a file/symlink confirmation into recursive directory deletion.
-                    if (
-                        exp_kind in ("file", "symlink")
-                        or exp_rev.startswith(("v1:file:", "v1:symlink:"))
-                        or cur_kind in ("symlink", "file")
-                    ):
-                        entry.unlink()
-                    elif cur_kind == "dir":
-                        shutil.rmtree(entry)
-                    else:
-                        self.send_json({"ok": False, "error": "can only delete files, symlinks, or folders"}, HTTPStatus.BAD_REQUEST)
-                        for p in touched_parents:
-                            self.broadcast_change("delete", p)
-                        return
-                    touched_parents.add(parent)
-                    deleted += 1
-            except FileNotFoundError:
-                self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists", "deleted": deleted}, HTTPStatus.CONFLICT)
-                for p in touched_parents:
-                    self.broadcast_change("delete", p)
-                return
-            except OSError as exc:
-                self.send_json({"ok": False, "error": str(exc), "deleted": deleted}, HTTPStatus.FORBIDDEN)
-                for p in touched_parents:
-                    self.broadcast_change("delete", p)
-                return
-        self.send_json({"ok": True, "deleted": deleted})
-        for parent in touched_parents:
-            self.broadcast_change("delete", parent)
+                                "results": results,
+                            }
+                            break
+                        parent = entry.parent
+                        # Never escalate a file/symlink confirmation into recursive directory deletion.
+                        if (
+                            exp_kind in ("file", "symlink")
+                            or exp_rev.startswith(("v1:file:", "v1:symlink:"))
+                            or cur_kind in ("symlink", "file")
+                        ):
+                            entry.unlink()
+                        elif cur_kind == "dir":
+                            shutil.rmtree(entry)
+                        else:
+                            msg = "can only delete files, symlinks, or folders"
+                            results.append({"source": src_disp, "status": "failed", "error": msg})
+                            for rem in entries[idx + 1 :]:
+                                results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                            error_status = HTTPStatus.BAD_REQUEST
+                            error_payload = {"ok": False, "error": msg, "deleted": deleted, "results": results}
+                            break
+                        touched_parents.add(parent)
+                        deleted += 1
+                        results.append({"source": src_disp, "status": "completed"})
+                except FileNotFoundError:
+                    msg = f"'{entry.name}' no longer exists"
+                    results.append({"source": src_disp, "status": "failed", "error": msg})
+                    for rem in entries[idx + 1 :]:
+                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                    error_status = HTTPStatus.CONFLICT
+                    error_payload = {"ok": False, "code": "conflict", "error": msg, "deleted": deleted, "results": results}
+                    break
+                except OSError as exc:
+                    msg = str(exc)
+                    results.append({"source": src_disp, "status": "failed", "error": msg})
+                    for rem in entries[idx + 1 :]:
+                        results.append({"source": display_path_for(self.root, rem), "status": "unattempted"})
+                    error_status = HTTPStatus.FORBIDDEN
+                    error_payload = {"ok": False, "error": msg, "deleted": deleted, "results": results}
+                    break
+        finally:
+            if error_payload is not None:
+                self.send_json(error_payload, error_status)
+            else:
+                self.send_json({"ok": True, "deleted": deleted, "results": results})
+            for parent in touched_parents:
+                self.broadcast_change("delete", parent)
+            self._end_transfer()

@@ -198,7 +198,9 @@ if (el.cardSelectAll) {
 }
 
 el.bulkZipBtn.addEventListener("click", () => {
-    if (state.bulkSingleFile) {
+    if (state.bulkZipController) {
+        cancelBulkZip();
+    } else if (state.bulkSingleFile) {
         downloadSingleFile(state.bulkSingleFile);
     } else {
         downloadBulkZip();
@@ -237,7 +239,7 @@ document.addEventListener("click", (ev) => {
     const dismissedMenu = _menuClosedOnOutside;
     _menuClosedOnOutside = false;
     if (dismissedMenu || hasOpenModal()) return;
-    if (!ev.target || !ev.target.closest) return;
+    if (!ev.target || !ev.target.closest || !ev.target.isConnected) return;
     if (didJustFinishMarquee()) return;
     if (ev.target.closest("tr[data-path], .folder-card, .file-card, #bulk-bar, #row-menu, #crumb-menu, .tfb-dropdown, #floating-dock, dialog, button, a, input, label, .column-resizer, .address-bar, .view-toggle, .sort-control-group")) return;
     if (state.selected.size) {

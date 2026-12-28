@@ -40,6 +40,7 @@ const state = {
     uploadInProgress: false,
     uploadCollapsed: false,
     uploadAbortController: null,
+    bulkZipController: null,
     pendingUploadBatches: [],
     previewEntry: null,
     previewRawText: "",

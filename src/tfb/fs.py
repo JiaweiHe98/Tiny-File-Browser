@@ -665,6 +665,226 @@ def publish_file_no_clobber(tmp_path: Path, destination: Path, conflict: str = "
         unregister_staging_path(tmp_path)
 
 
+class CrossDevicePartialMoveError(OSError):
+    """Raised when a cross-device move published destination completely but failed removing source."""
+
+    def __init__(self, source: Path, destination: Path, cause: OSError) -> None:
+        super().__init__(
+            cause.errno or errno.EIO,
+            f"copied '{source.name}' to destination, but failed to remove source: {cause}",
+        )
+        self.source = source
+        self.destination = destination
+
+
+def _fs_check_batch_overlaps(entries: list[Path], op_name: str) -> tuple[int, str] | None:
+    """Reject unsupported entry types, exact duplicates, and ancestor/descendant overlaps order-independently."""
+    canonical_keys: list[Path] = []
+    seen_keys: dict[Path, Path] = {}
+    dir_resolved_list: list[tuple[int, Path, Path]] = []
+
+    for idx, entry in enumerate(entries):
+        try:
+            st = entry.lstat()
+        except FileNotFoundError:
+            return (404, f"path does not exist: {entry.name}")
+        except OSError as exc:
+            return (403, str(exc))
+        mode = st.st_mode
+        if not (_stat.S_ISLNK(mode) or _stat.S_ISREG(mode) or _stat.S_ISDIR(mode)):
+            return (400, f"unsupported entry type: {entry.name}")
+        try:
+            key = entry.parent.resolve() / entry.name
+        except OSError:
+            key = entry
+        if key in seen_keys:
+            return (400, f"duplicate item '{entry.name}' in {op_name} selection")
+        seen_keys[key] = entry
+        canonical_keys.append(key)
+        if _stat.S_ISDIR(mode):
+            try:
+                dir_resolved_list.append((idx, entry, entry.resolve()))
+            except OSError as exc:
+                return (403, str(exc))
+
+    for dir_idx, dir_entry, dir_resolved in dir_resolved_list:
+        for other_idx, other_key in enumerate(canonical_keys):
+            if other_idx == dir_idx:
+                continue
+            try:
+                other_key.relative_to(dir_resolved)
+                return (400, f"overlapping paths in {op_name} selection: '{entries[other_idx].name}' is inside '{dir_entry.name}'")
+            except ValueError:
+                continue
+    return None
+
+
+def _fs_scan_tree_for_copy(src_dir: Path) -> None:
+    """Pre-scan directory tree rejecting non-regular/non-dir/non-symlink special files."""
+    with os.scandir(src_dir) as scanner:
+        for dirent in scanner:
+            child = Path(dirent.path)
+            if is_active_staging_path(child):
+                continue
+            if dirent.is_symlink():
+                continue
+            st = dirent.stat(follow_symlinks=False)
+            if _stat.S_ISDIR(st.st_mode):
+                _fs_scan_tree_for_copy(child)
+            elif not _stat.S_ISREG(st.st_mode):
+                raise ValueError(f"unsupported special file in folder: {dirent.name}")
+
+
+def _fs_copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
+    """Recursively copy regular files, symlinks, and subdirectories while skipping active staging paths."""
+    with os.scandir(src_dir) as scanner:
+        for dirent in scanner:
+            src_child = Path(dirent.path)
+            if is_active_staging_path(src_child):
+                continue
+            dst_child = dst_dir / dirent.name
+            if dirent.is_symlink():
+                os.symlink(os.readlink(src_child), dst_child)
+                continue
+            st = dirent.stat(follow_symlinks=False)
+            if _stat.S_ISDIR(st.st_mode):
+                dst_child.mkdir(mode=(st.st_mode & 0o777) or 0o755, exist_ok=False)
+                _fs_copy_tree_contents(src_child, dst_child)
+                try:
+                    os.utime(dst_child, ns=(st.st_atime_ns, st.st_mtime_ns))
+                except OSError:
+                    pass
+            elif _stat.S_ISREG(st.st_mode):
+                fd = os.open(str(dst_child), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as out, src_child.open("rb") as inp:
+                    shutil.copyfileobj(inp, out, length=512 * 1024)
+                    out.flush()
+                    if os.name == "posix":
+                        os.fchmod(out.fileno(), st.st_mode & 0o777)
+                try:
+                    os.utime(dst_child, ns=(st.st_atime_ns, st.st_mtime_ns))
+                except OSError:
+                    pass
+            else:
+                raise ValueError(f"unsupported special file in folder: {dirent.name}")
+
+
+def copy_tree_staged(
+    src_dir: Path,
+    dest_parent: Path,
+    base_name: str,
+    *,
+    allow_rename: bool = True,
+) -> Path:
+    """Copy a directory tree into an owned sibling staging directory and publish via no-clobber rename."""
+    _fs_scan_tree_for_copy(src_dir)
+    staging = make_staging_path(dest_parent, ".tfb-tmp-dir-")
+    base = dest_parent / base_name
+    stem, suffix = base.stem, base.suffix
+    try:
+        src_st = src_dir.lstat()
+        staging.mkdir(mode=(src_st.st_mode & 0o777) or 0o755, exist_ok=False)
+        _fs_copy_tree_contents(src_dir, staging)
+        with get_dir_lock(dest_parent):
+            if allow_rename:
+                for idx in range(0, 10000):
+                    cand = base if idx == 0 else base.with_name(f"{stem} ({idx}){suffix}")
+                    if _fs_try_rename_noreplace(staging, cand):
+                        return cand
+                    if cand.exists() or cand.is_symlink():
+                        continue
+                    os.rename(staging, cand)
+                    return cand
+                raise OSError(f"cannot choose a unique name for {base_name}")
+            if _fs_try_rename_noreplace(staging, base):
+                return base
+            if base.exists() or base.is_symlink():
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(base))
+            os.rename(staging, base)
+            return base
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    finally:
+        unregister_staging_path(staging)
+
+
+def _fs_move_exdev_no_clobber(src: Path, dest: Path) -> None:
+    """Safely move src to dest across filesystems: stage and publish destination before removing source."""
+    lstat_res = src.lstat()
+    if _stat.S_ISLNK(lstat_res.st_mode):
+        link_target = os.readlink(src)
+        with get_dir_lock(dest.parent):
+            if dest.exists() or dest.is_symlink():
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+            os.symlink(link_target, dest)
+        try:
+            src.unlink()
+        except OSError as exc:
+            raise CrossDevicePartialMoveError(src, dest, exc) from exc
+        return
+
+    if _stat.S_ISDIR(lstat_res.st_mode):
+        copy_tree_staged(src, dest.parent, dest.name, allow_rename=False)
+        try:
+            shutil.rmtree(src)
+        except OSError as exc:
+            raise CrossDevicePartialMoveError(src, dest, exc) from exc
+        return
+
+    if _stat.S_ISREG(lstat_res.st_mode):
+        tmp_path = make_staging_path(dest.parent)
+        fd = -1
+        published = False
+        try:
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+                fd = -1
+                shutil.copyfileobj(inp, out, length=512 * 1024)
+                out.flush()
+                if os.name == "posix":
+                    os.fchmod(out.fileno(), lstat_res.st_mode & 0o777)
+                fsync_file_and_parent(out.fileno(), dest.parent)
+            with get_dir_lock(dest.parent):
+                if _fs_try_rename_noreplace(tmp_path, dest):
+                    published = True
+                else:
+                    try:
+                        os.link(tmp_path, dest)
+                        os.unlink(tmp_path)
+                        published = True
+                    except FileExistsError:
+                        raise
+                    except OSError as link_exc:
+                        if link_exc.errno not in _FS_NO_LINK_ERRNOS:
+                            raise
+                        if dest.exists() or dest.is_symlink():
+                            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+                        os.replace(tmp_path, dest)
+                        published = True
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if not published:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        finally:
+            unregister_staging_path(tmp_path)
+        try:
+            src.unlink()
+        except OSError as exc:
+            raise CrossDevicePartialMoveError(src, dest, exc) from exc
+        return
+
+    raise ValueError(f"unsupported entry type: {src.name}")
+
+
 def move_entry_no_clobber(src: Path, dest: Path) -> None:
     """Move src to dest without overwriting an existing destination entry."""
     with get_dir_lock(dest.parent):
@@ -678,11 +898,21 @@ def move_entry_no_clobber(src: Path, dest: Path) -> None:
             except FileExistsError:
                 raise
             except OSError as exc:
+                if exc.errno == errno.EXDEV:
+                    _fs_move_exdev_no_clobber(src, dest)
+                    return
                 if exc.errno not in _FS_NO_LINK_ERRNOS:
                     raise
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
-        shutil.move(str(src), str(dest))
+        try:
+            os.rename(src, dest)
+            return
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                _fs_move_exdev_no_clobber(src, dest)
+                return
+            raise
 
 
 def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dict[str, object] | None:
@@ -975,6 +1205,10 @@ def plan_move_operations(
         planned_keys.add(alias_key)
         operations.append((entry, target))
 
+    overlap_err = _fs_check_batch_overlaps([src for src, _dst in operations], "move")
+    if overlap_err is not None:
+        return [], overlap_err
+
     return operations, None
 
 
@@ -1007,6 +1241,10 @@ def plan_copy_operations(
         if not entry.is_symlink() and not entry.is_dir() and not entry.is_file():
             return [], (400, f"unsupported entry type: {entry.name}")
         entries.append(entry)
+
+    overlap_err = _fs_check_batch_overlaps(entries, "copy")
+    if overlap_err is not None:
+        return [], overlap_err
 
     return entries, None
 

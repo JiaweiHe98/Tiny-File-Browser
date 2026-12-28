@@ -408,16 +408,37 @@ async function submitPicker() {
         const res = await apiPost("/_tfb/api/" + op, body);
         pickerState.submitting = false;
         el.pickerDialog.close();
-        clearSelection();
+        if (Array.isArray(res.results)) applyBatchResults(res.results);
+        else clearSelection();
         const past = op === "move" ? "Moved" : "Copied";
-        toast(`${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`, "ok");
+        let note = `${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`;
+        if (Array.isArray(res.results) && res.results.length === 1 && res.results[0].destination) {
+            const actualName = _pickerBaseName(res.results[0].destination);
+            const origName = _pickerBaseName(res.results[0].source);
+            if (actualName && origName && actualName !== origName) {
+                note = `${note} as "${actualName}"`;
+            }
+        }
+        toast(note, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
         pickerState.submitting = false;
-        setPickerStatus(err.message || "Operation failed", "error");
-        updatePickerFooter(true);
-        if (err && err.status === 409) {
+        const resList = err && err.data && err.data.results;
+        const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+        if (summary && (summary.completed.length || summary.partial.length)) {
+            const doneSet = new Set(summary.completed.map((r) => r.source));
+            pickerState.paths = pickerState.paths.filter((p) => !doneSet.has(p));
+            pickerState.items = pickerState.items.filter((it) => it && !doneSet.has(it.path));
+            const statusMsg = `${summary.completed.length} done${summary.partial.length ? ", " + summary.partial.length + " partial (source kept)" : ""}: ${err.message || "Operation stopped"}`;
+            setPickerStatus(statusMsg, "error");
+            updatePickerFooter(true);
             await loadDirectory(state.currentPath, { preserveScroll: true });
+        } else {
+            setPickerStatus(err.message || "Operation failed", "error");
+            updatePickerFooter(true);
+            if (err && err.status === 409) {
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+            }
         }
     }
 }
