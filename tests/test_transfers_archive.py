@@ -704,6 +704,7 @@ class TransferAndArchiveTests(ServerCase):
         for endpoint, good_name in (
             ("/_tfb/api/upload?path=/", "created_before_bad"),
             ("/?action=upload", "legacy_before_bad"),
+            ("/_tfb/api/upload?path=/", "nested/good_dir"),
         ):
             body, hdrs = self.multipart([
                 ("empty_dirs", None, json.dumps([good_name, "bad\\dir"]).encode("utf-8")),
@@ -716,6 +717,11 @@ class TransferAndArchiveTests(ServerCase):
             self.assertFalse(
                 (self.root / good_name).exists(),
                 f"{endpoint} mutated disk by creating '{good_name}' before rejecting backslash entry",
+            )
+            top_name = good_name.split("/", 1)[0]
+            self.assertFalse(
+                (self.root / top_name).exists(),
+                f"{endpoint} mutated disk by creating parent '{top_name}' before rejecting backslash entry",
             )
             self.assertEqual(list(self.root.iterdir()), [])
 

@@ -1364,9 +1364,31 @@ class HttpApiFeatureTests(ServerCase):
             self.assertEqual(st, 428, f"{label} expected 428, got {st}: {d}")
             self.assertEqual(d.get("code"), "precondition_required", f"{label}: {d}")
 
+        # Padded mismatched expected_kind with whitespace rev must strip and return 409 conflict.
+        for label, url, body, hdrs in (
+            ("move padded kind", "/_tfb/api/move", {"sources": ["/w.txt"], "destination": "/dst", "expected": {"/w.txt": {"kind": "  dir  ", "rev": "   "}}}, {}),
+            ("delete padded kind", "/_tfb/api/delete", {"paths": ["/w.txt"], "expected": {"/w.txt": {"kind": "  dir  ", "rev": "   "}}}, {}),
+            ("legacy rename padded kind", "/w.txt?action=rename", "name=w2.txt&expected_rev=%20%20&expected_kind=%20dir%20", form_hdr),
+            ("legacy delete padded kind", "/w.txt?action=delete&expected_rev=%20%20&expected_kind=%20dir%20", b"", {}),
+            ("legacy rename form ws kind -> query kind", "/w.txt?action=rename&expected_kind=dir", "name=w2.txt&expected_kind=%20%20", form_hdr),
+        ):
+            st_k, _hk, d_k = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st_k, 409, f"{label} expected 409, got {st_k}: {d_k}")
+            self.assertEqual(d_k.get("code"), "conflict", f"{label}: {d_k}")
+
+        # Legacy rename with whitespace form expected_rev must fall back to query expected_rev.
+        st_q, _hq, d_q = self.json_request(
+            "POST",
+            f"/w.txt?action=rename&expected_rev={quote(spec['rev'], safe='')}",
+            "name=w_q.txt&expected_rev=%20%20",
+            form_hdr,
+        )
+        self.assertEqual(st_q, 200, f"legacy rename ws form should fall back to query expected_rev: {d_q}")
+        spec_q = self._entry_spec("/w_q.txt")
+
         # Legacy rename/delete with whitespace expected_rev must fall back to valid If-Match.
         st_rn, _hrn, d_rn = self.json_request(
-            "POST", "/w.txt?action=rename", "name=w2.txt&expected_rev=%20%20", {**form_hdr, "If-Match": spec["rev"]}
+            "POST", "/w_q.txt?action=rename", "name=w2.txt&expected_rev=%20%20", {**form_hdr, "If-Match": spec_q["rev"]}
         )
         self.assertEqual(st_rn, 200, f"legacy rename ws should fall back to If-Match: {d_rn}")
         spec2 = self._entry_spec("/w2.txt")
