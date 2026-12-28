@@ -725,8 +725,6 @@ def get_volume_capabilities(directory: Path) -> dict[str, bool]:
     upper_probe = lower_probe.with_name(lower_probe.name.replace("-a-", "-A-"))
     hl_probe = make_staging_path(directory, ".tfb-tmp-hl-")
     rn_probe = make_staging_path(directory, ".tfb-tmp-rn-")
-    nfc_probe = make_staging_path(directory, ".tfb-tmp-uni-" + unicodedata.normalize("NFC", "caf\u00e9") + "-")
-    nfd_probe = nfc_probe.with_name(nfc_probe.name.replace(unicodedata.normalize("NFC", "caf\u00e9"), unicodedata.normalize("NFD", "caf\u00e9")))
 
     folded = False
     uni_norm = False
@@ -781,6 +779,8 @@ def get_volume_capabilities(directory: Path) -> dict[str, bool]:
         unregister_staging_path(hl_probe)
         unregister_staging_path(rn_probe)
 
+    nfc_probe = make_staging_path(directory, ".tfb-tmp-uni-" + unicodedata.normalize("NFC", "caf\u00e9") + "-")
+    nfd_probe = nfc_probe.with_name(nfc_probe.name.replace(unicodedata.normalize("NFC", "caf\u00e9"), unicodedata.normalize("NFD", "caf\u00e9")))
     u_fd = -1
     try:
         u_fd = os.open(str(nfc_probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -7542,6 +7542,10 @@ def _http_verify_dest_id(target: Path, pinned_dest_id: str) -> None:
         raise _HttpDestChangedError(cur_id)
 
 
+def _http_has_padded_segment(raw_name: str) -> bool:
+    return any(part != part.strip() for part in raw_name.strip("/").split("/") if part)
+
+
 def _http_ensure_upload_parent(
     parent: Path,
     stop_at: Path,
@@ -7729,6 +7733,8 @@ class _HttpUploadMixin:
                                     rel_dir_str = str(rel_dir)
                                     if "\\" in rel_dir_str:
                                         raise ValueError("backslashes are not allowed in upload paths")
+                                    if _http_has_padded_segment(rel_dir_str):
+                                        raise ValueError("upload paths must not contain segments with leading or trailing whitespace")
                                     dir_target = safe_upload_target(
                                         self.root, target, rel_dir_str, follow_symlinks=self.cfg.follow_symlinks
                                     )
@@ -7772,6 +7778,8 @@ class _HttpUploadMixin:
 
                     if "\\" in filename:
                         raise ValueError("backslashes are not allowed in upload paths")
+                    if _http_has_padded_segment(filename):
+                        raise ValueError("upload paths must not contain segments with leading or trailing whitespace")
                     destination = safe_upload_target(self.root, target, filename, follow_symlinks=self.cfg.follow_symlinks)
                     if destination is None:
                         done = reader.stream_part_to(NullWriter())
@@ -7927,6 +7935,13 @@ class _HttpUploadMixin:
         if "\\" in raw_filename:
             self.close_connection = True
             self.send_json({"ok": False, "error": "backslashes are not allowed in upload paths"}, HTTPStatus.BAD_REQUEST)
+            return
+        if _http_has_padded_segment(raw_filename):
+            self.close_connection = True
+            self.send_json(
+                {"ok": False, "error": "upload paths must not contain segments with leading or trailing whitespace"},
+                HTTPStatus.BAD_REQUEST,
+            )
             return
         destination = safe_upload_target(self.root, target, raw_filename, follow_symlinks=self.cfg.follow_symlinks)
         if destination is None:
