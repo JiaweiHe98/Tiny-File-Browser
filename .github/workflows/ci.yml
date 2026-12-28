@@ -151,3 +151,131 @@ jobs:
               python3 -BP scripts/check_test_integrity.py --mode governance-audit --base HEAD^1 --head HEAD^2
             fi
           fi
+
+  macos-storage:
+    name: macos-storage
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install pinned build-time esbuild
+        run: npm ci
+
+      - name: Verify macOS build determinism, guardrails, and JS syntax
+        run: |
+          python3 -BP scripts/build.py --check --stats
+          EXTRA_ARGS=""
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" = "test" ]; then
+            EXTRA_ARGS="--allow-unregistered-tests"
+          elif [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.ref }}" = "test" ]; then
+            EXTRA_ARGS="--allow-unregistered-tests"
+          fi
+          python3 -BP scripts/check_guardrails.py ${EXTRA_ARGS}
+          for f in src/tfb/static/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Mount disposable APFS, case-sensitive HFS+, and FAT32 images
+        run: |
+          set -euo pipefail
+          VOL_ROOT="/tmp/tfb-ci-volumes"
+          rm -rf "${VOL_ROOT}"
+          mkdir -p "${VOL_ROOT}/apfs" "${VOL_ROOT}/hfsx" "${VOL_ROOT}/fat32"
+          hdiutil create -size 256m -type SPARSE -ov -fs APFS -volname TFB_APFS "${VOL_ROOT}/apfs.sparseimage"
+          hdiutil create -size 256m -type SPARSE -ov -fs "Case-sensitive HFS+" -volname TFB_HFSX "${VOL_ROOT}/hfsx.sparseimage"
+          hdiutil create -size 256m -type SPARSE -ov -fs "MS-DOS FAT32" -volname TFB_FAT32 "${VOL_ROOT}/fat32.sparseimage"
+          hdiutil attach "${VOL_ROOT}/apfs.sparseimage" -mountpoint "${VOL_ROOT}/apfs" -nobrowse -noautoopen
+          hdiutil attach "${VOL_ROOT}/hfsx.sparseimage" -mountpoint "${VOL_ROOT}/hfsx" -nobrowse -noautoopen
+          hdiutil attach "${VOL_ROOT}/fat32.sparseimage" -mountpoint "${VOL_ROOT}/fat32" -nobrowse -noautoopen
+
+      - name: Probe mounted volume distinctness and capabilities
+        run: |
+          python3 -BP - <<'PY'
+          import errno
+          import os
+          from pathlib import Path
+          import unicodedata
+
+          vols = {
+              "apfs": Path("/tmp/tfb-ci-volumes/apfs"),
+              "hfsx": Path("/tmp/tfb-ci-volumes/hfsx"),
+              "fat32": Path("/tmp/tfb-ci-volumes/fat32"),
+          }
+          devs = {"tmp": Path("/tmp").stat().st_dev}
+          for name, root in vols.items():
+              assert root.is_dir(), f"missing mount {root}"
+              st = root.stat()
+              assert st.st_dev not in devs.values(), f"{name} shares st_dev={st.st_dev}"
+              devs[name] = st.st_dev
+
+              probe = root / ".tfb-cap-a"
+              probe.write_bytes(b"ok")
+              case_fold = (root / ".tfb-cap-A").exists()
+              hardlink_ok = False
+              hl = root / ".tfb-cap-hl"
+              try:
+                  os.link(probe, hl)
+                  hardlink_ok = True
+                  hl.unlink()
+              except OSError as exc:
+                  print(f"{name}: hardlink errno={exc.errno} ({errno.errorcode.get(exc.errno, '?')})")
+              probe.unlink()
+
+              nfc = root / (unicodedata.normalize("NFC", "caf\u00e9") + ".tmp")
+              nfd = root / (unicodedata.normalize("NFD", "caf\u00e9") + ".tmp")
+              nfc.write_bytes(b"1")
+              unicode_norm = nfd.exists()
+              nfc.unlink()
+
+              rsrc_ok = False
+              rf_base = root / ".tfb-cap-rsrc"
+              rf_base.write_bytes(b"data")
+              try:
+                  rf = rf_base / "..namedfork" / "rsrc"
+                  with open(rf, "wb") as f:
+                      f.write(b"fork")
+                  rsrc_ok = rf.read_bytes() == b"fork"
+              except OSError:
+                  rsrc_ok = False
+              finally:
+                  rf_base.unlink(missing_ok=True)
+
+              print(
+                  f"{name}: st_dev={st.st_dev} case_fold={case_fold} "
+                  f"unicode_norm={unicode_norm} hardlink={hardlink_ok} rsrc={rsrc_ok}"
+              )
+          PY
+
+      - name: Run macOS multi-storage test suites
+        env:
+          TFB_TEST_APFS_DIR: /tmp/tfb-ci-volumes/apfs
+          TFB_TEST_HFSX_DIR: /tmp/tfb-ci-volumes/hfsx
+          TFB_TEST_FAT32_DIR: /tmp/tfb-ci-volumes/fat32
+          TFB_REQUIRE_MULTI_STORAGE: "1"
+        run: |
+          PYTHONPATH=. python3 -BP -m unittest -v tests/test_frontend_build_and_http.py
+          if [ -f tests/test_cross_storage.py ]; then
+            PYTHONPATH=. python3 -BP -m unittest -v tests/test_fs_multipart.py tests/test_http_api.py tests/test_transfers_archive.py tests/test_edge_cases_and_cli.py tests/test_ws_security_cli.py tests/test_cross_storage.py
+          fi
+
+      - name: Detach and clean disposable disk images
+        if: always()
+        run: |
+          for mnt in apfs hfsx fat32; do
+            hdiutil detach "/tmp/tfb-ci-volumes/${mnt}" -force || true
+          done
+          rm -rf /tmp/tfb-ci-volumes

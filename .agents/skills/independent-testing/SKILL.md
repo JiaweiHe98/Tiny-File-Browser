@@ -21,7 +21,7 @@ Procedure for **Role 2 (Independent Test / QA Agent)** operating on permanent br
 
 ## 3. Pass 1 — Spec-First Opaque-Box Planning
 
-Read **only** the approved upgrade plan, living docs under `docs/architecture/`, [AGENTS.md](../../../AGENTS.md), and the Factual Dev Handoff Manifest *before* inspecting Dev's diff. Draft the [Traceability Matrix](./references/traceability-matrix.md) across all 5 coverage layers.
+Read **only** the approved upgrade plan, living docs under `docs/architecture/`, [AGENTS.md](../../../AGENTS.md), any referenced audit report under `docs/audits/` (`audit-vX.Y.Z.md`) **verbatim** (never rely only on summary tables in `docs/upgrade-vX.Y.Z.md`), and the Factual Dev Handoff Manifest *before* inspecting Dev's diff. Draft the [Traceability Matrix](./references/traceability-matrix.md) across all 5 coverage layers, recording the exact concrete harness and target storage/platform for every referenced audit ID.
 
 ## 4. Pass 2 — White-Box Adversarial Diff Audit & Test Authoring
 
@@ -32,7 +32,8 @@ Read **only** the approved upgrade plan, living docs under `docs/architecture/`,
    - Bundle Parity & CLI
    - Playwright E2E (desktop, `360px` mobile, Light/Dark, `--read-only`, `prefers-reduced-motion`, `.in-modal` geometry, zero console/page errors, zero dialogs, zero non-loopback requests)
    - Adversarial & Regression
-3. Obey anti-shortcut rules (`0 skipped`, zero arbitrary `time.sleep()` in E2E `test_*`, zero unreviewed `allow_console_errors=True`, zero security-guard mocking, zero duplicate `ClassDef`/`def test_*`, zero module-level `load_tests` inside `tests/test_*.py`). Reference [waivers.json](../../../docs/waivers.json) for any Human-approved deletion/relaxation.
+3. **Anti-mock-only adversarial rule:** `mock.patch` alone does **not** satisfy Layer 5 acceptance whenever the spec or audit report calls for unmodified-server external concurrent writers, forwarding proxies (latency or dropped ACK), real external CLI consumers (`curl`, `git apply`), or real multi-filesystem fixtures (`TFB_TEST_APFS_DIR`, `TFB_TEST_HFSX_DIR`, `TFB_TEST_FAT32_DIR` on macOS CI). Retain real end-to-end harnesses alongside deterministic barrier tests.
+4. Obey anti-shortcut rules (`0 skipped`, zero arbitrary `time.sleep()` in E2E `test_*`, zero unreviewed `allow_console_errors=True`, zero security-guard mocking, zero duplicate `ClassDef`/`def test_*`, zero module-level `load_tests` inside `tests/test_*.py`). Reference [waivers.json](../../../docs/waivers.json) for any Human-approved deletion/relaxation.
 
 ## 5. Defect Round-Trip (When Bugs Are Found)
 
@@ -47,5 +48,5 @@ Read **only** the approved upgrade plan, living docs under `docs/architecture/`,
    python3 -BP scripts/verify.py --full --mode test-diff --base origin/dev
    ```
    Confirm exit `0`, `0 skipped`, `0 failures`, `0 errors`, and JSON receipt generated.
-2. Issue the [SHA-Bound Test Evidence Report](./references/evidence-report.md).
+2. Issue the [SHA-Bound Test Evidence Report](./references/evidence-report.md), including a completed **Per-ID Audit Disposition Table** (one row per audit ID when an audit report is referenced) and a mandatory **Untested Environments & Remaining Boundaries** section (never count an unavailable OS, storage, or hardware environment as a pass).
 3. Verify dynamic Git identity and obtain **explicit user confirmation** before `git commit`, `git push origin test` (only after `origin/dev` holds `dev_sha`), and opening/merging the **Merge Commit (`--no-ff`) PR `test -> dev`** (never squash; never delete `test`).

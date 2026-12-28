@@ -353,6 +353,14 @@ def _wrap_b85_literal(encoded: bytes, width: int = 100) -> str:
     return "(\n" + "\n".join(lines) + "\n)"
 
 
+def _gzip_deterministic(data: bytes, compresslevel: int = 9) -> bytes:
+    """Compress data with mtime=0 and canonical Unix OS byte (0x03) for cross-platform builds."""
+    raw = bytearray(gzip.compress(data, compresslevel=compresslevel, mtime=0))
+    if len(raw) >= 10:
+        raw[9] = 0x03
+    return bytes(raw)
+
+
 def build_bundle_with_stats() -> tuple[str, dict[str, object]]:
     """Build the complete single-file file_browser.py source string and collect size stats."""
     version = VERSION_FILE.read_text(encoding="utf-8").strip()
@@ -396,7 +404,7 @@ def build_bundle_with_stats() -> tuple[str, dict[str, object]]:
         .replace("/*__APP_JS__*/", app_js_min)
     )
     plain_bytes = compiled_shell.encode("utf-8")
-    gzip_bytes = gzip.compress(plain_bytes, compresslevel=9, mtime=0)
+    gzip_bytes = _gzip_deterministic(plain_bytes, compresslevel=9)
     b85_bytes = base64.b85encode(gzip_bytes)
     wrapped_b85 = _wrap_b85_literal(b85_bytes, width=100)
 
@@ -483,7 +491,7 @@ from __future__ import annotations
     ast.parse(result, filename=str(OUTPUT_FILE))
 
     bundle_bytes = result.encode("utf-8")
-    bundle_gzip_bytes = gzip.compress(bundle_bytes, compresslevel=9, mtime=0)
+    bundle_gzip_bytes = _gzip_deterministic(bundle_bytes, compresslevel=9)
     stats: dict[str, object] = {
         "version": version,
         "esbuild_version": esbuild_ver,
