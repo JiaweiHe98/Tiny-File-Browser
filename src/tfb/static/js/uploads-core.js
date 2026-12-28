@@ -32,16 +32,33 @@ async function renameEntry(entry) {
     });
     if (!newName || newName === entry.name) return;
     try {
-        await apiPost("/_tfb/api/rename", { path: entry.path, new_name: newName });
+        await apiPost("/_tfb/api/rename", {
+            path: entry.path,
+            new_name: newName,
+            expected_rev: entry.rev || "",
+            expected_kind: entry.kind || "",
+        });
         toast("Renamed to " + newName, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
         toast(err.message, "error");
+        if (err && err.status === 409) {
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        }
     }
 }
 
 async function deleteEntries(paths, entryOrLabel) {
     if (!paths.length) return;
+    const expected = {};
+    for (const p of paths) {
+        const item = (paths.length === 1 && entryOrLabel && typeof entryOrLabel === "object")
+            ? entryOrLabel
+            : resolveEntry(p);
+        if (item && (item.kind || item.rev)) {
+            expected[p] = { kind: item.kind || "", rev: item.rev || "" };
+        }
+    }
     let title;
     let message;
     let hint = "This action cannot be undone.";
@@ -88,12 +105,15 @@ async function deleteEntries(paths, entryOrLabel) {
     });
     if (!confirmed) return;
     try {
-        const res = await apiPost("/_tfb/api/delete", { paths });
+        const res = await apiPost("/_tfb/api/delete", { paths, expected });
         for (const p of paths) deselectPath(p);
         toast(`Deleted ${res.deleted} item${res.deleted === 1 ? "" : "s"}`, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
         toast(err.message, "error");
+        if (err && err.status === 409) {
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        }
     }
 }
 

@@ -12,7 +12,7 @@ import tarfile
 import time
 import zipfile
 
-from .fs import _is_within_root
+from .fs import _is_within_root, is_active_staging_path
 
 
 _ARCHIVE_CTRL_ILLEGAL_RE = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]+')
@@ -209,7 +209,7 @@ def _iter_archive_items(
             return
 
         for dirent in children:
-            if dirent.name.startswith(".tfb-tmp-"):
+            if is_active_staging_path(Path(dirent.path)):
                 continue
             child_path = Path(dirent.path)
             if dirent.is_symlink():

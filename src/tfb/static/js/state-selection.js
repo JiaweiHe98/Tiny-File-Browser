@@ -141,9 +141,14 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
 
         if (fromSync && state.previewEntry) {
             const freshPreview = state.entries.find((e) => e.path === state.previewEntry.path);
-            if (freshPreview && (freshPreview.size !== state.previewEntry.size || freshPreview.mtime !== state.previewEntry.mtime)) {
-                state.previewEntry = freshPreview;
-                _invalidatePreviewCaches?.();
+            if (freshPreview && (freshPreview.rev !== state.previewEntry.rev || freshPreview.size !== state.previewEntry.size || freshPreview.mtime !== state.previewEntry.mtime)) {
+                if (state.previewEditing) {
+                    el.previewNotice.hidden = false;
+                    el.previewNotice.textContent = "File changed on disk \u2014 save will prompt to resolve conflict.";
+                } else {
+                    state.previewEntry = freshPreview;
+                    _invalidatePreviewCaches?.();
+                }
             }
         }
 

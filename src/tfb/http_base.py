@@ -214,11 +214,12 @@ class _HttpBaseMixin:
         data = self.rfile.read(length).decode("utf-8", "replace")
         return parse_qs(data)
 
-    def read_json_body(self) -> dict[str, object] | None:
+    def read_json_body(self, max_bytes: int | None = None) -> dict[str, object] | None:
         length = self._parse_content_length()
         if length is None:
             return None
-        if length > self.cfg.max_json_body_bytes:
+        limit = self.cfg.max_json_body_bytes if max_bytes is None else max_bytes
+        if length > limit:
             self.send_json({"ok": False, "error": "request body too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return None
         raw = self.rfile.read(length) if length else b"{}"

@@ -58,6 +58,7 @@ function invalidatePreviewCaches() {
     previewShaReqId += 1;
     previewExifReqId += 1;
     state.previewShaPath = "";
+    state.previewShaRev = "";
     state.previewShaDigest = "";
     state.previewExifPath = "";
     state.previewExifData = null;
@@ -80,7 +81,13 @@ function setPreviewFullscreen(enabled) {
 
 async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = {}) {
     if (!entry) return;
-    if (fromPreview && state.previewShaPath === entry.path && state.previewShaDigest) {
+    const expectedRev = (fromPreview && state.previewRev) || entry.rev || "";
+    if (
+        fromPreview &&
+        state.previewShaPath === entry.path &&
+        state.previewShaRev === expectedRev &&
+        state.previewShaDigest
+    ) {
         el.previewShaValue.textContent = state.previewShaDigest;
         el.previewShaBar.hidden = false;
         const ok = await copyText(state.previewShaDigest, "SHA-256 copied: " + state.previewShaDigest.slice(0, 16) + "...");
@@ -105,6 +112,7 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = 
         }
         if (fromPreview) {
             state.previewShaPath = entry.path;
+            state.previewShaRev = data.rev || expectedRev;
             state.previewShaDigest = data.digest;
             el.previewShaValue.textContent = data.digest;
             el.previewShaBar.hidden = false;

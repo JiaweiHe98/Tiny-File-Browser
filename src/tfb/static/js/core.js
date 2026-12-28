@@ -49,10 +49,23 @@ const state = {
     previewIsBinary: false,
     previewEditing: false,
     previewEditBaseline: "",
+    previewSessionId: 0,
+    previewViewReqId: 0,
+    previewRev: "",
+    previewEol: "None",
+    previewBom: false,
+    previewCanLoadFullEdit: false,
+    previewEditBlockedReason: "",
+    previewHardLinkCount: 1,
+    previewSaveInFlight: false,
+    previewInFlightText: null,
+    previewInFlightPromise: null,
+    previewQueuedSave: null,
     previewMode: "text",
     previewWrap: true,
     previewFullscreen: false,
     previewShaPath: "",
+    previewShaRev: "",
     previewShaDigest: "",
     previewExifPath: "",
     previewExifData: null,
@@ -100,6 +113,10 @@ function decodePath(pathname) {
 function encodePathSegments(path) {
     if (!path || path === "/") return "/";
     return "/" + path.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+}
+
+function normalizeEditorText(text) {
+    return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
 function mkEl(tag, cls = "", text = "") {
@@ -234,6 +251,7 @@ async function apiGet(url) {
     if (!resp.ok || !data.ok) {
         const err = new Error(data.error || ("Request failed (" + resp.status + ")"));
         err.status = resp.status;
+        err.data = data;
         throw err;
     }
     return data;
@@ -253,6 +271,7 @@ async function apiPost(url, bodyObj) {
     if (!resp.ok || !data.ok) {
         const err = new Error(data.error || ("Request failed (" + resp.status + ")"));
         err.status = resp.status;
+        err.data = data;
         throw err;
     }
     return data;

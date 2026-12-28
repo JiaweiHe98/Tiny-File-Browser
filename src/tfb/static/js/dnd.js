@@ -198,7 +198,18 @@ document.addEventListener("drop", async (ev) => {
         }
         try {
             const op = copyMode ? "copy" : "move";
-            const res = await apiPost("/_tfb/api/" + op, { sources: paths, destination: dest });
+            const body = { sources: paths, destination: dest };
+            if (!copyMode) {
+                const expected = {};
+                for (const p of paths) {
+                    const item = resolveEntry(p);
+                    if (item && (item.kind || item.rev)) {
+                        expected[p] = { kind: item.kind || "", rev: item.rev || "" };
+                    }
+                }
+                body.expected = expected;
+            }
+            const res = await apiPost("/_tfb/api/" + op, body);
             if (paths.some((p) => state.selected.has(p))) {
                 for (const p of paths) deselectPath(p);
                 syncSelectionDom();
@@ -208,6 +219,9 @@ document.addEventListener("drop", async (ev) => {
             await loadDirectory(state.currentPath, { preserveScroll: true });
         } catch (err) {
             toast(err.message || "Operation failed", "error");
+            if (err && err.status === 409) {
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+            }
         }
         return;
     }

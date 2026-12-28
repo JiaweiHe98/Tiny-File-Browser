@@ -395,10 +395,17 @@ async function submitPicker() {
     pickerState.submitting = true;
     el.pickerSubmitBtn.disabled = true;
     try {
-        const res = await apiPost("/_tfb/api/" + op, {
-            sources: pickerState.paths,
-            destination: dest,
-        });
+        const body = { sources: pickerState.paths, destination: dest };
+        if (op === "move") {
+            const expected = {};
+            for (const item of pickerState.items) {
+                if (item && item.path && (item.kind || item.rev)) {
+                    expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
+                }
+            }
+            body.expected = expected;
+        }
+        const res = await apiPost("/_tfb/api/" + op, body);
         pickerState.submitting = false;
         el.pickerDialog.close();
         clearSelection();
@@ -409,6 +416,9 @@ async function submitPicker() {
         pickerState.submitting = false;
         setPickerStatus(err.message || "Operation failed", "error");
         updatePickerFooter(true);
+        if (err && err.status === 409) {
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        }
     }
 }
 

@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable
 
-from .fs import display_path_for, resolve_browse_path
+from .fs import display_path_for, is_active_staging_path, resolve_browse_path
 
 
 _WATCH_MAX_ENTRIES = 2000
@@ -60,7 +60,7 @@ def _watch_snapshot_dir(directory: Path) -> tuple[object, ...] | None:
     try:
         with os.scandir(directory) as scanner:
             for dirent in scanner:
-                if dirent.name.startswith(".tfb-tmp-"):
+                if is_active_staging_path(Path(dirent.path)) or dirent.name.startswith(".tfb-tmp-"):
                     continue
                 count += 1
                 if len(items) < _WATCH_MAX_ENTRIES:
@@ -305,7 +305,7 @@ class DirectoryWatcher:
 
     def set_client_watch(self, client_key: object, raw_path: str) -> None:
         """Update the directory (and ancestor chain) watched for a connected WebSocket client."""
-        target = resolve_browse_path(self._root, raw_path, follow_symlinks=self._follow_symlinks)
+        target = resolve_browse_path(self._root, raw_path, follow_symlinks=self._follow_symlinks, encoded=False)
         if target is None or not target.exists() or not target.is_dir():
             return
         new_chain = _watch_ancestor_chain(self._root, target)

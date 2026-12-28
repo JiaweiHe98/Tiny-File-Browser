@@ -27,3 +27,4 @@ class ServerConfig:
     max_ws_frame_bytes: int = 64 * 1024
     ws_ping_interval: float = 25.0
     max_json_body_bytes: int = 2 * 1024 * 1024
+    max_save_body_bytes: int = 12 * 1024 * 1024 + 65536

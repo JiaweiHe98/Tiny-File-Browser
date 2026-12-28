@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime as _dt
+import errno
 import hashlib
 import mimetypes
 import os
 from pathlib import Path
 import posixpath
+import secrets
 import shutil
 import stat as _stat
+import sys
+import threading
 import time
+import unicodedata
 from urllib.parse import quote, unquote
 
 
@@ -44,9 +50,86 @@ TEXT_FILENAMES = frozenset({
 
 _FS_BIN_SAMPLE_BYTES = 8192
 _FS_TEXT_CTRL_ALLOWED = frozenset({0x09, 0x0A, 0x0C, 0x0D, 0x1B})
+_FS_ETAG_HASH_MAX_BYTES = 2 * 1024 * 1024
+_FS_AT_FDCWD = -100
+_FS_RENAME_NOREPLACE = 1
+_FS_NO_LINK_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EXDEV", None),
+        getattr(errno, "EMLINK", None),
+    ) if e is not None
+)
+
+_FS_STAGING_LOCK = threading.Lock()
+_FS_ACTIVE_STAGING: set[str] = set()
+_FS_DIR_LOCKS_GUARD = threading.Lock()
+_FS_DIR_LOCKS: dict[str, threading.RLock] = {}
+_FS_CASE_FOLD_GUARD = threading.Lock()
+_FS_CASE_FOLD_CACHE: dict[int, bool] = {}
 
 IMAGE_MIME_PREFIXES = ("image/",)
 MEDIA_MIME_PREFIXES = ("video/", "audio/")
+
+
+def _fs_staging_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def register_staging_path(path: Path) -> None:
+    """Register an in-flight temporary staging path owned by this process."""
+    with _FS_STAGING_LOCK:
+        _FS_ACTIVE_STAGING.add(_fs_staging_key(path))
+
+
+def unregister_staging_path(path: Path) -> None:
+    """Remove an owned staging path once committed or cleaned up."""
+    with _FS_STAGING_LOCK:
+        _FS_ACTIVE_STAGING.discard(_fs_staging_key(path))
+
+
+def is_active_staging_path(path: Path) -> bool:
+    """Return True if path is currently owned by an active in-process operation."""
+    with _FS_STAGING_LOCK:
+        return _fs_staging_key(path) in _FS_ACTIVE_STAGING
+
+
+def make_staging_path(parent: Path, prefix: str = ".tfb-tmp-") -> Path:
+    """Allocate and register a unique sibling staging path."""
+    path = parent / f"{prefix}{os.getpid()}-{secrets.token_hex(8)}"
+    register_staging_path(path)
+    return path
+
+
+def get_dir_lock(directory: Path) -> threading.RLock:
+    """Return a reentrant per-directory lock for serializing metadata mutations."""
+    key = os.path.normcase(os.path.abspath(str(directory)))
+    with _FS_DIR_LOCKS_GUARD:
+        lock = _FS_DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _FS_DIR_LOCKS[key] = lock
+        return lock
+
+
+def fsync_file_and_parent(fd: int, parent: Path) -> None:
+    """Flush a staging file descriptor and best-effort fsync its parent directory on POSIX."""
+    os.fsync(fd)
+    if os.name == "posix":
+        dir_fd = -1
+        try:
+            dir_fd = os.open(str(parent), os.O_RDONLY)
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            if dir_fd >= 0:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
 
 
 def human_size(size: int) -> str:
@@ -68,11 +151,11 @@ def format_time(timestamp: float) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
-def _normalize_url_parts(raw_path: str) -> list[str] | None:
-    """Decode and normalize a URL path into relative POSIX segments."""
+def _normalize_url_parts(raw_path: str, encoded: bool = False) -> list[str] | None:
+    """Normalize a path into relative POSIX segments, decoding percent escapes only when encoded=True."""
     if "\x00" in raw_path:
         return None
-    decoded = unquote(raw_path or "/")
+    decoded = unquote(raw_path or "/") if encoded else (raw_path or "/")
     if "\x00" in decoded:
         return None
     if not decoded.startswith("/"):
@@ -96,9 +179,14 @@ def _is_within_root(root: Path, candidate: Path) -> bool:
         return False
 
 
-def resolve_browse_path(root: Path, raw_path: str, follow_symlinks: bool = False) -> Path | None:
-    """Resolve a URL path for reading/browsing, rejecting symlink escapes unless allowed."""
-    parts = _normalize_url_parts(raw_path)
+def resolve_browse_path(
+    root: Path,
+    raw_path: str,
+    follow_symlinks: bool = False,
+    encoded: bool = False,
+) -> Path | None:
+    """Resolve a path for reading/browsing, rejecting symlink escapes unless allowed."""
+    parts = _normalize_url_parts(raw_path, encoded=encoded)
     if parts is None:
         return None
     root_resolved = root.resolve()
@@ -112,19 +200,29 @@ def resolve_browse_path(root: Path, raw_path: str, follow_symlinks: bool = False
     return resolved
 
 
-def safe_join(root: Path, raw_path: str, follow_symlinks: bool = False) -> Path | None:
+def safe_join(
+    root: Path,
+    raw_path: str,
+    follow_symlinks: bool = False,
+    encoded: bool = False,
+) -> Path | None:
     """Backward-compatible alias for resolve_browse_path."""
-    return resolve_browse_path(root, raw_path, follow_symlinks=follow_symlinks)
+    return resolve_browse_path(root, raw_path, follow_symlinks=follow_symlinks, encoded=encoded)
 
 
-def resolve_entry_path(root: Path, raw_path: str, follow_symlinks: bool = False) -> Path | None:
+def resolve_entry_path(
+    root: Path,
+    raw_path: str,
+    follow_symlinks: bool = False,
+    encoded: bool = False,
+) -> Path | None:
     """Resolve a path for mutations (delete/rename/move) WITHOUT dereferencing the final symlink.
 
     The parent directory is resolved and verified inside root so mutations cannot escape
     through an intermediate directory symlink, while the leaf entry itself stays un-resolved
     so deleting or renaming a symlink affects the symlink rather than its target.
     """
-    parts = _normalize_url_parts(raw_path)
+    parts = _normalize_url_parts(raw_path, encoded=encoded)
     if parts is None:
         return None
     root_resolved = root.resolve()
@@ -161,9 +259,12 @@ def safe_upload_target(
     directory: Path,
     raw_name: str,
     follow_symlinks: bool = False,
+    reject_backslash: bool = False,
 ) -> Path | None:
     """Resolve an uploaded filename (allowing nested folders) strictly within root."""
     if "\x00" in raw_name:
+        return None
+    if reject_backslash and "\\" in raw_name:
         return None
     name = raw_name.replace("\\", "/").strip("/")
     parts = [part for part in name.split("/") if part and part not in (".", "..")]
@@ -332,6 +433,254 @@ def is_binary_bytes(sample: bytes) -> bool:
     return False
 
 
+def entry_kind_from_mode(mode: int) -> str:
+    """Return canonical entry kind string from an lstat st_mode."""
+    if _stat.S_ISLNK(mode):
+        return "symlink"
+    if _stat.S_ISDIR(mode):
+        return "dir"
+    if _stat.S_ISREG(mode):
+        return "file"
+    return "other"
+
+
+def make_entry_rev(entry: Path, lstat_res: os.stat_result | None = None) -> str:
+    """Build an opaque entry revision token capturing kind, inode, size, timestamps, and link target."""
+    st = lstat_res if lstat_res is not None else entry.lstat()
+    kind = entry_kind_from_mode(st.st_mode)
+    base = f"v1:{kind}:{st.st_dev:x}:{st.st_ino:x}:{st.st_size:x}:{st.st_mtime_ns:x}:{st.st_ctime_ns:x}"
+    if kind == "symlink":
+        try:
+            link_bytes = os.fsencode(os.readlink(entry))
+        except OSError:
+            link_bytes = b"?"
+        base += ":" + hashlib.sha256(link_bytes).hexdigest()[:16]
+    return base
+
+
+def make_content_rev(st: os.stat_result, sha256_hex: str) -> str:
+    """Build a content-bound revision token for regular-file editing and checksums."""
+    return f"v1:file:{st.st_dev:x}:{st.st_ino:x}:{st.st_size:x}:{st.st_mtime_ns:x}:{st.st_ctime_ns:x}:{sha256_hex}"
+
+
+def rev_matches_entry(expected_rev: str, entry: Path, st: os.stat_result, content_sha: str | None = None) -> bool:
+    """Return True if expected_rev matches either the content-bound or entry-level revision."""
+    if not expected_rev:
+        return False
+    if content_sha is not None and expected_rev.startswith("v1:file:") and expected_rev.count(":") == 7:
+        return expected_rev == make_content_rev(st, content_sha)
+    return expected_rev == make_entry_rev(entry, st)
+
+
+def inspect_text_bytes(raw: bytes) -> dict[str, object]:
+    """Strictly inspect a full file byte buffer for BOM, binary control bytes, UTF-8 validity, and EOL style."""
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    payload = raw[3:] if bom else raw
+    has_nul = b"\x00" in payload
+    ctrl = sum(1 for b in payload if b < 0x20 and b not in _FS_TEXT_CTRL_ALLOWED)
+    raw_binary = has_nul or (bool(payload) and ctrl * 100 > len(payload) * 2)
+    try:
+        text = payload.decode("utf-8", errors="strict")
+        lossy = False
+    except UnicodeDecodeError:
+        text = payload.decode("utf-8", errors="replace")
+        lossy = True
+
+    crlf = text.count("\r\n")
+    bare_lf = text.count("\n") - crlf
+    bare_cr = text.count("\r") - crlf
+    styles = int(crlf > 0) + int(bare_lf > 0) + int(bare_cr > 0)
+    if styles == 0:
+        eol = "None"
+    elif styles > 1:
+        eol = "Mixed"
+    elif crlf > 0:
+        eol = "CRLF"
+    elif bare_lf > 0:
+        eol = "LF"
+    else:
+        eol = "CR"
+    trailing_nl = text.endswith("\n") or text.endswith("\r")
+    return {
+        "bom": bom,
+        "eol": eol,
+        "trailing_nl": trailing_nl,
+        "lossy": lossy,
+        "raw_binary": raw_binary,
+        "strict_editable": (not raw_binary) and (not lossy),
+        "text": text,
+    }
+
+
+def reconstruct_text_bytes(content: str, eol: str | None = None, bom: bool = False) -> bytes:
+    """Re-encode editor text while restoring original BOM and uniform newline style."""
+    if eol is None:
+        out = content.encode("utf-8")
+    else:
+        norm = content.replace("\r\n", "\n").replace("\r", "\n")
+        if eol == "CRLF":
+            norm = norm.replace("\n", "\r\n")
+        elif eol == "CR":
+            norm = norm.replace("\n", "\r")
+        out = norm.encode("utf-8")
+    if bom:
+        return b"\xef\xbb\xbf" + out
+    return out
+
+
+def compute_open_file_sha256(file_obj: object, chunk_size: int = 512 * 1024) -> tuple[str, os.stat_result, bool]:
+    """Hash an open binary file object from offset 0 and verify before/after fstat stability."""
+    fd = file_obj.fileno()  # type: ignore[attr-defined]
+    st_before = os.fstat(fd)
+    file_obj.seek(0)  # type: ignore[attr-defined]
+    digest = hashlib.sha256()
+    bytes_read = 0
+    while True:
+        block = file_obj.read(chunk_size)  # type: ignore[attr-defined]
+        if not block:
+            break
+        digest.update(block)
+        bytes_read += len(block)
+    st_after = os.fstat(fd)
+    sig_before = (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns, st_before.st_ctime_ns)
+    sig_after = (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns, st_after.st_ctime_ns)
+    stable = (sig_before == sig_after) and (bytes_read == st_before.st_size)
+    return digest.hexdigest(), st_after, stable
+
+
+def _fs_dir_is_case_insensitive(dest_dir: Path) -> bool:
+    """Dynamically probe whether dest_dir's filesystem folds case, cached per st_dev."""
+    try:
+        dev = dest_dir.stat().st_dev
+    except OSError:
+        return False
+    with _FS_CASE_FOLD_GUARD:
+        cached = _FS_CASE_FOLD_CACHE.get(dev)
+        if cached is not None:
+            return cached
+    lower_probe = make_staging_path(dest_dir, ".tfb-tmp-ci-a-")
+    upper_probe = lower_probe.with_name(lower_probe.name.replace("-a-", "-A-"))
+    folded = False
+    fd = -1
+    try:
+        fd = os.open(str(lower_probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        fd = -1
+        try:
+            folded = os.path.samefile(lower_probe, upper_probe)
+        except OSError:
+            folded = False
+    except OSError:
+        folded = False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lower_probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        unregister_staging_path(lower_probe)
+    with _FS_CASE_FOLD_GUARD:
+        _FS_CASE_FOLD_CACHE[dev] = folded
+    return folded
+
+
+def _fs_alias_key(name: str, case_insensitive: bool) -> str:
+    if case_insensitive:
+        return unicodedata.normalize("NFD", name).casefold()
+    return name
+
+
+def _fs_try_rename_noreplace(src: Path, dest: Path) -> bool:
+    """Attempt atomic Linux renameat2(RENAME_NOREPLACE); return False if unsupported."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            return False
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        res = int(renameat2(_FS_AT_FDCWD, os.fsencode(str(src)), _FS_AT_FDCWD, os.fsencode(str(dest)), _FS_RENAME_NOREPLACE))
+    except (OSError, AttributeError):
+        return False
+    if res == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), str(dest))
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EXDEV):
+        return False
+    raise OSError(err, os.strerror(err), str(src), None, str(dest))
+
+
+def publish_file_no_clobber(tmp_path: Path, destination: Path, conflict: str = "rename") -> Path | None:
+    """Atomically publish staging file without clobbering existing targets for skip/rename policies."""
+    stem = destination.stem
+    suffix = destination.suffix
+    try:
+        with get_dir_lock(destination.parent):
+            if conflict == "skip":
+                try:
+                    os.link(tmp_path, destination)
+                    os.unlink(tmp_path)
+                    return destination
+                except FileExistsError:
+                    tmp_path.unlink(missing_ok=True)
+                    return None
+                except OSError as exc:
+                    if exc.errno not in _FS_NO_LINK_ERRNOS:
+                        raise
+                    if destination.exists() or destination.is_symlink():
+                        tmp_path.unlink(missing_ok=True)
+                        return None
+                    os.replace(tmp_path, destination)
+                    return destination
+
+            for index in range(0, 10000):
+                candidate = destination if index == 0 else destination.with_name(f"{stem} ({index}){suffix}")
+                try:
+                    os.link(tmp_path, candidate)
+                    os.unlink(tmp_path)
+                    return candidate
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if exc.errno not in _FS_NO_LINK_ERRNOS:
+                        raise
+                    if candidate.exists() or candidate.is_symlink():
+                        continue
+                    os.replace(tmp_path, candidate)
+                    return candidate
+            raise OSError(f"cannot choose a unique name for {destination.name}")
+    finally:
+        unregister_staging_path(tmp_path)
+
+
+def move_entry_no_clobber(src: Path, dest: Path) -> None:
+    """Move src to dest without overwriting an existing destination entry."""
+    with get_dir_lock(dest.parent):
+        if _fs_try_rename_noreplace(src, dest):
+            return
+        if not src.is_symlink() and src.is_file():
+            try:
+                os.link(src, dest)
+                os.unlink(src)
+                return
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                if exc.errno not in _FS_NO_LINK_ERRNOS:
+                    raise
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+        shutil.move(str(src), str(dest))
+
+
 def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dict[str, object] | None:
     """Inspect a filesystem entry using lstat() so symlinks & broken links are handled safely."""
     try:
@@ -349,6 +698,7 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
     kind = "file"
     size: int | None = lstat_res.st_size
     mtime = lstat_res.st_mtime
+    nlink: int | None = lstat_res.st_nlink if _stat.S_ISREG(mode) else None
 
     if is_symlink:
         kind = "symlink"
@@ -399,6 +749,8 @@ def inspect_entry(root: Path, entry: Path, follow_symlinks: bool = False) -> dic
         "broken": broken,
         "escaped": escaped,
         "hidden": entry.name.startswith("."),
+        "rev": make_entry_rev(entry, lstat_res),
+        "nlink": nlink,
     }
 
 
@@ -407,7 +759,7 @@ def list_directory(root: Path, directory: Path, follow_symlinks: bool = False) -
     items: list[dict[str, object]] = []
     with os.scandir(directory) as scanner:
         for dirent in scanner:
-            if dirent.name.startswith(".tfb-tmp-"):
+            if is_active_staging_path(Path(dirent.path)):
                 continue
             info = inspect_entry(root, Path(dirent.path), follow_symlinks=follow_symlinks)
             if info is not None:
@@ -456,7 +808,7 @@ def search_entries(
             continue
 
         for dirent in children:
-            if dirent.name.startswith(".tfb-tmp-"):
+            if is_active_staging_path(Path(dirent.path)):
                 continue
             child_path = Path(dirent.path)
             if needle in dirent.name.lower():
@@ -497,9 +849,17 @@ def compute_sha256(path: Path, chunk_size: int = 512 * 1024) -> str:
     return digest.hexdigest()
 
 
-def make_etag(stat_result: os.stat_result) -> str:
-    """Build a strong ETag from mtime_ns and size."""
-    return f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
+def make_etag(
+    stat_result: os.stat_result,
+    content_sha256: str | None = None,
+    weak: bool = False,
+) -> str:
+    """Build an ETag from inode, ctime_ns, mtime_ns, size, and optional content digest prefix."""
+    tag = f'"{stat_result.st_ino:x}-{stat_result.st_ctime_ns:x}-{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}'
+    if content_sha256:
+        tag += f"-{content_sha256[:16]}"
+    tag += '"'
+    return f"W/{tag}" if weak else tag
 
 
 def parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | None | str:
@@ -567,15 +927,27 @@ def plan_move_operations(
     dest_dir: Path,
     sources_raw: list[object],
     follow_symlinks: bool = False,
+    encoded: bool = False,
 ) -> tuple[list[tuple[Path, Path]], tuple[int, str] | None]:
     """Validate all move sources before mutating disk (atomic Pass-1 planner)."""
     root_resolved = root.resolve()
     dest_resolved = dest_dir.resolve()
+    case_insensitive = _fs_dir_is_case_insensitive(dest_resolved)
+    existing_keys: dict[str, str] = {}
+    try:
+        with os.scandir(dest_resolved) as scanner:
+            for dirent in scanner:
+                if is_active_staging_path(Path(dirent.path)):
+                    continue
+                existing_keys[_fs_alias_key(dirent.name, case_insensitive)] = dirent.name
+    except OSError:
+        pass
+
     operations: list[tuple[Path, Path]] = []
-    planned_targets: set[Path] = set()
+    planned_keys: set[str] = set()
 
     for raw in sources_raw:
-        entry = resolve_entry_path(root, str(raw), follow_symlinks=follow_symlinks)
+        entry = resolve_entry_path(root, str(raw), follow_symlinks=follow_symlinks, encoded=encoded)
         if entry is None:
             return [], (403, f"path outside root: {raw}")
         if entry == root_resolved:
@@ -591,11 +963,12 @@ def plan_move_operations(
         target = dest_dir / entry.name
         if target == entry:
             continue
-        if target.exists() or target.is_symlink():
+        alias_key = _fs_alias_key(entry.name, case_insensitive)
+        if target.exists() or target.is_symlink() or alias_key in existing_keys:
             return [], (409, f"'{entry.name}' already exists in destination")
-        if target in planned_targets:
+        if alias_key in planned_keys:
             return [], (409, f"duplicate item name '{entry.name}' in selection")
-        planned_targets.add(target)
+        planned_keys.add(alias_key)
         operations.append((entry, target))
 
     return operations, None
@@ -606,6 +979,7 @@ def plan_copy_operations(
     dest_dir: Path,
     sources_raw: list[object],
     follow_symlinks: bool = False,
+    encoded: bool = False,
 ) -> tuple[list[Path], tuple[int, str] | None]:
     """Validate all copy sources before mutating disk (atomic Pass-1 planner)."""
     root_resolved = root.resolve()
@@ -613,7 +987,7 @@ def plan_copy_operations(
     entries: list[Path] = []
 
     for raw in sources_raw:
-        entry = resolve_entry_path(root, str(raw), follow_symlinks=follow_symlinks)
+        entry = resolve_entry_path(root, str(raw), follow_symlinks=follow_symlinks, encoded=encoded)
         if entry is None:
             return [], (403, f"path outside root: {raw}")
         if entry == root_resolved:

@@ -9,7 +9,15 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .archive import build_archive_basename, stream_tar_archive, stream_zip_archive
-from .fs import guess_mime, make_etag, parse_range_header, resolve_browse_path
+from .fs import (
+    _FS_ETAG_HASH_MAX_BYTES,
+    compute_open_file_sha256,
+    guess_mime,
+    make_etag,
+    parse_range_header,
+    resolve_browse_path,
+)
+from .http_base import _etag_matches
 
 
 SANDBOXED_INLINE_EXTENSIONS = frozenset({".html", ".htm", ".xhtml", ".svg", ".xml"})
@@ -19,7 +27,7 @@ class _HttpTransferMixin:
     """Download streaming (sendfile/Range/ETag) and zero-temp-disk archive handlers."""
 
     def _serve_file_path(self, raw_path: str, disposition: str, head_only: bool) -> None:
-        target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+        target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
         if target is None:
             self.send_error_page(HTTPStatus.FORBIDDEN, "Forbidden", "That path is outside the browse root.", head_only=head_only)
             return
@@ -38,12 +46,19 @@ class _HttpTransferMixin:
         try:
             file_obj = target.open("rb")
             st = os.fstat(file_obj.fileno())
+            file_size = st.st_size
+            if file_size <= _FS_ETAG_HASH_MAX_BYTES:
+                sha, st_after, stable = compute_open_file_sha256(file_obj, chunk_size=self.cfg.chunk_size)
+                file_obj.seek(0)
+                st = st_after
+                file_size = st.st_size
+                etag = make_etag(st, content_sha256=sha) if stable else make_etag(st, weak=True)
+            else:
+                etag = make_etag(st)
         except OSError as exc:
             self.send_error_page(HTTPStatus.FORBIDDEN, "Cannot read file", str(exc), head_only=head_only)
             return
 
-        file_size = st.st_size
-        etag = make_etag(st)
         last_modified = formatdate(st.st_mtime, usegmt=True)
         content_type = guess_mime(target)
         range_header = self.headers.get("Range", "")
@@ -51,7 +66,7 @@ class _HttpTransferMixin:
         if_none_match = self.headers.get("If-None-Match", "").strip()
 
         # Conditional GET (304) when no Range requested.
-        if not range_header and if_none_match and if_none_match == etag:
+        if not range_header and if_none_match and _etag_matches(if_none_match, etag):
             file_obj.close()
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", etag)
@@ -60,9 +75,12 @@ class _HttpTransferMixin:
             self.end_headers()
             return
 
-        # If-Range guard: ignore Range if ETag no longer matches.
-        if range_header and if_range and if_range.startswith('"') and if_range != etag:
-            range_header = ""
+        # Strict RFC 9110 If-Range guard: authorize 206 ONLY on exact strong quoted ETag match.
+        if range_header and if_range:
+            strong_if_range = len(if_range) >= 2 and if_range.startswith('"') and if_range.endswith('"')
+            strong_etag = etag.startswith('"') and etag.endswith('"')
+            if not (strong_if_range and strong_etag and if_range == etag):
+                range_header = ""
 
         parsed_range = parse_range_header(range_header, file_size)
         if parsed_range == "unsatisfiable":
@@ -155,7 +173,7 @@ class _HttpTransferMixin:
     # ---- Streaming Archive Downloads (ZIP / TAR) ----
 
     def handle_archive_get(self, raw_path: str, query: dict[str, list[str]], head_only: bool = False) -> None:
-        target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+        target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
         if target is None:
             self.send_error_page(HTTPStatus.FORBIDDEN, "Forbidden", "That path is outside the browse root.", head_only=head_only)
             return
@@ -179,7 +197,7 @@ class _HttpTransferMixin:
         compress = bool(payload.get("compress", False))
         targets: list[Path] = []
         for raw in paths_raw:
-            resolved = resolve_browse_path(self.root, str(raw), follow_symlinks=self.cfg.follow_symlinks)
+            resolved = resolve_browse_path(self.root, str(raw), follow_symlinks=self.cfg.follow_symlinks, encoded=False)
             if resolved is None:
                 self.send_json({"ok": False, "error": f"path is outside the browse root: {raw}"}, HTTPStatus.FORBIDDEN)
                 return

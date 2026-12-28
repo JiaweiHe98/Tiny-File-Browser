@@ -120,7 +120,7 @@ class FileBrowserHandler(
             return
 
         # Direct filesystem path routing (preserves direct download links & folder SPA URLs)
-        target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+        target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
         if target is None:
             self.send_error_page(HTTPStatus.FORBIDDEN, "Forbidden", "That path is outside the browse root.", head_only=head_only)
             return
@@ -169,7 +169,7 @@ class FileBrowserHandler(
         if parsed.path == f"{INTERNAL_PREFIX}/api/upload":
             raw_dir = query.get("path", ["/"])[0]
             conflict = query.get("conflict", ["rename"])[0]
-            target = resolve_browse_path(self.root, raw_dir, follow_symlinks=self.cfg.follow_symlinks)
+            target = resolve_browse_path(self.root, raw_dir, follow_symlinks=self.cfg.follow_symlinks, encoded=False)
             if target is None:
                 self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
                 return
@@ -204,7 +204,7 @@ class FileBrowserHandler(
         # Legacy v1 POST /<path>?action=upload|rename|delete
         action = query.get("action", [""])[0]
         if action == "upload":
-            target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+            target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
             if target is None:
                 self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
                 return
@@ -215,7 +215,7 @@ class FileBrowserHandler(
             self.upload_files(target, conflict=conflict)
             return
 
-        entry = resolve_entry_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+        entry = resolve_entry_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
         if entry is None:
             self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
             return
@@ -227,10 +227,15 @@ class FileBrowserHandler(
             form = self.read_urlencoded_form()
             if form is None:
                 return
-            self._perform_rename(entry, form.get("name", [""])[0])
+            exp_rev = (form.get("expected_rev") or query.get("expected_rev") or [self.headers.get("If-Match", "").strip()])[0]
+            exp_kind = (form.get("expected_kind") or query.get("expected_kind") or [""])[0]
+            self._perform_rename(entry, form.get("name", [""])[0], expected_rev=exp_rev, expected_kind=exp_kind)
             return
         if action == "delete":
-            self._perform_delete([entry])
+            exp_rev = query.get("expected_rev", [self.headers.get("If-Match", "").strip()])[0]
+            exp_kind = query.get("expected_kind", [""])[0]
+            expected_list = [(exp_kind, exp_rev)] if (exp_rev or exp_kind) else None
+            self._perform_delete([entry], expected_specs=expected_list)
             return
 
         self.send_json({"ok": False, "error": f"unknown action: {action}"}, HTTPStatus.BAD_REQUEST)
