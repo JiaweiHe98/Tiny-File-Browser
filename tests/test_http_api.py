@@ -871,9 +871,103 @@ class HttpApiFeatureTests(ServerCase):
             {"path": "/a.txt", "new_name": "b.txt", "expected_rev": spec_a["rev"], "expected_kind": spec_a["kind"]},
         )
         self.assertEqual(st_r, 409, f"expected 409 renaming hard-linked sibling: {d_r}")
+        self.assertEqual(d_r.get("code"), "conflict")
         self.assertTrue(a.exists(), "source hard link a.txt must still exist")
         self.assertTrue(b.exists(), "sibling hard link b.txt must still exist")
         self.assertEqual(a.stat().st_nlink, 2)
+
+        # Identical-name rename must return 409 with code="conflict".
+        st_same, _hs, d_same = self.json_request(
+            "POST",
+            "/_tfb/api/rename",
+            {"path": "/a.txt", "new_name": "a.txt", "expected_rev": spec_a["rev"], "expected_kind": spec_a["kind"]},
+        )
+        self.assertEqual(st_same, 409)
+        self.assertEqual(d_same.get("code"), "conflict")
+        self.assertTrue(a.exists())
+
+        # Same-casefold hard-linked siblings must conflict instead of triggering case_only rename.
+        foo_low = self.root / "foo.txt"
+        foo_up = self.root / "FOO.txt"
+        foo_low.write_text("fold-shared", encoding="utf-8")
+        os.link(foo_low, foo_up)
+        spec_foo = self._entry_spec("/foo.txt")
+        st_fold, _hf, d_fold = self.json_request(
+            "POST",
+            "/_tfb/api/rename",
+            {"path": "/foo.txt", "new_name": "FOO.txt", "expected_rev": spec_foo["rev"], "expected_kind": spec_foo["kind"]},
+        )
+        self.assertEqual(st_fold, 409)
+        self.assertEqual(d_fold.get("code"), "conflict")
+        self.assertTrue(foo_low.exists())
+        self.assertTrue(foo_up.exists())
+        self.assertEqual(foo_low.stat().st_nlink, 2)
+
+        # NFC/NFD hard-linked siblings must conflict instead of triggering case_only rename.
+        nfd = self.root / "cafe\u0301.txt"
+        nfc = self.root / "caf\u00e9.txt"
+        nfd.write_text("uni-shared", encoding="utf-8")
+        os.link(nfd, nfc)
+        spec_nfd = self._entry_spec("/cafe\u0301.txt")
+        st_uni, _hu, d_uni = self.json_request(
+            "POST",
+            "/_tfb/api/rename",
+            {"path": "/cafe\u0301.txt", "new_name": "caf\u00e9.txt", "expected_rev": spec_nfd["rev"], "expected_kind": spec_nfd["kind"]},
+        )
+        self.assertEqual(st_uni, 409)
+        self.assertEqual(d_uni.get("code"), "conflict")
+        self.assertTrue(nfd.exists())
+        self.assertTrue(nfc.exists())
+        self.assertEqual(nfd.stat().st_nlink, 2)
+
+        # Simulated case_only rename: mid-flight FileExistsError rollback + happy path.
+        case_src = self.root / "case_src.txt"
+        case_dst = self.root / "CASE_SRC.txt"
+        case_src.write_text("case-only-body", encoding="utf-8")
+        case_spec = self._entry_spec("/case_src.txt")
+        orig_lstat = Path.lstat
+
+        def _ci_lstat(path_obj: Path, *args, **kwargs):
+            if path_obj == case_dst:
+                try:
+                    return os.lstat(path_obj)
+                except FileNotFoundError:
+                    return orig_lstat(case_src, *args, **kwargs)
+            return orig_lstat(path_obj, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "lstat", _ci_lstat),
+            mock.patch.object(BUNDLE, "move_entry_no_clobber", side_effect=FileExistsError("race")),
+        ):
+            st_race, _hr, d_race = self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {"path": "/case_src.txt", "new_name": "CASE_SRC.txt", "expected_rev": case_spec["rev"], "expected_kind": case_spec["kind"]},
+            )
+        self.assertEqual(st_race, 409)
+        self.assertEqual(d_race.get("code"), "conflict")
+        self.assertTrue(case_src.exists())
+        self.assertEqual(case_src.read_text(encoding="utf-8"), "case-only-body")
+        self.assertFalse(case_dst.exists())
+        self.assertEqual(list(self.root.glob(".tfb-tmp-ren-*")), [])
+        with BUNDLE._FS_STAGING_LOCK:
+            self.assertFalse(any(".tfb-tmp-ren-" in k for k in BUNDLE._FS_ACTIVE_STAGING))
+
+        case_spec_after = self._entry_spec("/case_src.txt")
+        with mock.patch.object(Path, "lstat", _ci_lstat):
+            st_ok, _ho, d_ok = self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {"path": "/case_src.txt", "new_name": "CASE_SRC.txt", "expected_rev": case_spec_after["rev"], "expected_kind": case_spec_after["kind"]},
+            )
+        self.assertEqual(st_ok, 200, f"expected 200 on happy-path case_only rename: {d_ok}")
+        self.assertTrue(d_ok.get("ok"))
+        self.assertTrue(case_dst.exists())
+        self.assertEqual(case_dst.read_text(encoding="utf-8"), "case-only-body")
+        self.assertFalse(case_src.exists())
+        self.assertEqual(list(self.root.glob(".tfb-tmp-ren-*")), [])
+        with BUNDLE._FS_STAGING_LOCK:
+            self.assertFalse(any(".tfb-tmp-ren-" in k for k in BUNDLE._FS_ACTIVE_STAGING))
 
     def test_v224_defect_move_expected_raw_key_and_target_conflict_code(self) -> None:
         # DEF-v2.2.4-04: (1) api_move must match raw source key without leading slash in expected map;
@@ -896,7 +990,38 @@ class HttpApiFeatureTests(ServerCase):
         self.assertEqual(d1.get("code"), "conflict")
         self.assertTrue(src.exists(), "source file must remain unmoved on stale raw-key expected")
 
+        # rel_key.lstrip("/") fallback when caller sends leading slash in sources but omits it in expected.
+        st_strip, _hs, d_strip = self.json_request(
+            "POST",
+            "/_tfb/api/move",
+            {
+                "sources": ["/a.txt"],
+                "destination": "/dst",
+                "expected": {"a.txt": {"kind": "file", "rev": "v1:file:stale"}},
+            },
+        )
+        self.assertEqual(st_strip, 409)
+        self.assertEqual(d_strip.get("code"), "conflict")
+        self.assertTrue(src.exists())
+
         spec = self._entry_spec("/a.txt")
+
+        # plan_move_operations 409 conflict when destination already contains a.txt.
+        dst_existing = dst / "a.txt"
+        dst_existing.write_text("dest-orig", encoding="utf-8")
+        try:
+            st_plan, _hp, d_plan = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/a.txt"], "destination": "/dst", "expected": {"/a.txt": spec}},
+            )
+            self.assertEqual(st_plan, 409)
+            self.assertEqual(d_plan.get("code"), "conflict")
+            self.assertEqual(src.read_text(encoding="utf-8"), "move-me")
+            self.assertEqual(dst_existing.read_text(encoding="utf-8"), "dest-orig")
+        finally:
+            dst_existing.unlink()
+
         with mock.patch.object(BUNDLE, "move_entry_no_clobber", side_effect=FileExistsError("exists")):
             st2, _h2, d2 = self.json_request(
                 "POST",
@@ -919,6 +1044,31 @@ class HttpApiFeatureTests(ServerCase):
         self.assertEqual(payload["edit_blocked_reason"], "binary")
         self.assertTrue(payload["binary"], f"expected binary=True for late NUL payload: { {k: payload[k] for k in ('binary','editable','edit_blocked_reason')} }")
         self.assertEqual(payload["content"], "")
+
+        # mode=edit must reject the late-NUL file with 400 not_utf8_editable.
+        st_edit, _he, p_edit = self.json_request("GET", "/_tfb/api/text?path=/late_nul.txt&mode=edit")
+        self.assertEqual(st_edit, 400)
+        self.assertEqual(p_edit.get("code"), "not_utf8_editable")
+
+        # Late high-control-byte payload (>2% control bytes past initial 8 KiB sample).
+        late_ctrl = self.root / "late_ctrl.txt"
+        late_ctrl.write_bytes((b"A" * 8200) + (b"\x01" * 500))
+        st_ctrl, _hc, p_ctrl = self.json_request("GET", "/_tfb/api/text?path=/late_ctrl.txt")
+        self.assertEqual(st_ctrl, 200)
+        self.assertTrue(p_ctrl["binary"])
+        self.assertEqual(p_ctrl["content"], "")
+        self.assertFalse(p_ctrl["editable"])
+        self.assertEqual(p_ctrl["edit_blocked_reason"], "binary")
+
+        # Leaf symlink pointing to late_nul.txt must also return consistent binary metadata.
+        late_sym = self.root / "late_nul_link.txt"
+        late_sym.symlink_to(late_nul)
+        st_sym, _hsy, p_sym = self.json_request("GET", "/_tfb/api/text?path=/late_nul_link.txt")
+        self.assertEqual(st_sym, 200)
+        self.assertTrue(p_sym["binary"])
+        self.assertEqual(p_sym["content"], "")
+        self.assertFalse(p_sym["editable"])
+        self.assertEqual(p_sym["edit_blocked_reason"], "binary")
 
     @staticmethod
     def _build_synthetic_tiff_exif(endian: str = "<") -> bytes:

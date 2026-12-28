@@ -1306,6 +1306,24 @@ class E2EPreviewDiffTests(E2EBaseCase):
             page.locator("#preview-save-btn").is_disabled(),
             "Save button remained disabled in new edit session after discarding in-flight save",
         )
-        while held_saves:
-            held_saves.pop(0).abort()
+        page.fill("#preview-editor-textarea", "v3-fresh")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.request.method == "POST"):
+            held_saves.pop(0).continue_()
+        self._wait_raf(page, 4)
+        self.assertTrue(page.locator("#preview-editor-textarea").is_visible())
+        self.assertEqual(
+            page.locator("#preview-editor-textarea").input_value(),
+            "v3-fresh",
+            "stale discarded save clobbered draft in new edit session",
+        )
+        self.assertFalse(
+            page.locator("#preview-save-btn").is_disabled(),
+            "Save button became disabled after stale discarded save completed",
+        )
+        self.assertTrue(
+            page.locator("#preview-dirty-badge").is_visible(),
+            "dirty badge cleared after stale discarded save completed",
+        )
+        self.assertEqual(target.read_text(encoding="utf-8"), "v2")
+        page.unroute("**/_tfb/api/save", _hold_save)
 

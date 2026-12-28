@@ -177,6 +177,21 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 BUNDLE.unregister_staging_path(staging)
             self.assertFalse(BUNDLE.is_active_staging_path(staging))
 
+            # Symlinked ancestor directories normalize to the same staging key.
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            sym_dir = root / "sym_dir"
+            sym_dir.symlink_to(real_dir)
+            sym_staging = BUNDLE.make_staging_path(sym_dir)
+            try:
+                sym_staging.write_text("sym-in-flight", encoding="utf-8")
+                self.assertTrue(BUNDLE.is_active_staging_path(sym_staging))
+                self.assertTrue(BUNDLE.is_active_staging_path(real_dir / sym_staging.name))
+            finally:
+                sym_staging.unlink(missing_ok=True)
+                BUNDLE.unregister_staging_path(sym_staging)
+            self.assertFalse(BUNDLE.is_active_staging_path(real_dir / sym_staging.name))
+
     def test_v224_revision_tokens_text_inspection_reconstruct_and_etag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

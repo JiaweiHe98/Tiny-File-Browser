@@ -375,6 +375,22 @@ class DirectoryWatcherAndExifGuardsTests(unittest.TestCase):
                     finally:
                         BUNDLE.unregister_staging_path(active)
 
+                    sym_watched = root / "sym_watched"
+                    sym_watched.symlink_to(sub)
+                    sym_active = BUNDLE.make_staging_path(sym_watched)
+                    try:
+                        sym_active.write_text("sym-active-staging", encoding="utf-8")
+                        time.sleep(0.2)
+                        watched_events = [e for e in events if e[1] == "/watched"]
+                        self.assertEqual(
+                            watched_events,
+                            [],
+                            f"symlink-registered active staging should be ignored (polling={force_polling})",
+                        )
+                        sym_active.unlink()
+                    finally:
+                        BUNDLE.unregister_staging_path(sym_active)
+
                     events.clear()
                     (sub / ".tfb-tmp-user.txt").write_text("user-owned file", encoding="utf-8")
                     self.assertTrue(
