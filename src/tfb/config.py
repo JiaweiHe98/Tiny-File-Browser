@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "Tiny File Browser"
-__version__ = "2.2.3"
+__version__ = "2.2.4"
 INTERNAL_PREFIX = "/_tfb"
 
 
@@ -27,3 +27,4 @@ class ServerConfig:
     max_ws_frame_bytes: int = 64 * 1024
     ws_ping_interval: float = 25.0
     max_json_body_bytes: int = 2 * 1024 * 1024
+    max_save_body_bytes: int = 12 * 1024 * 1024 + 65536

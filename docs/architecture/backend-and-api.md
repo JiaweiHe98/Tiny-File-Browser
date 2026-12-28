@@ -1,6 +1,6 @@
 # Backend Modules & HTTP/WS API Specification
 
-> **Baseline:** `v2.2.3`  
+> **Baseline:** `v2.2.4`  
 > **Scope:** Exact 19-module backend inventory under `src/tfb/`, flat bundled namespace rules, HTTP/1.1 transport/caching, complete `/_tfb/*` endpoint contract, and WebSocket / filesystem watcher lifecycle.
 
 ---
@@ -62,25 +62,25 @@ All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confineme
 | Method | Endpoint | Guards | Purpose |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/_tfb/api/info` | Auth | Server metadata (`version`, `hostname`, `read_only`, `follow_symlinks`, limits, disk usage) |
-| `GET` | `/_tfb/api/list?path=/...&include_info=0\|1` | Auth, Browse | `lstat`-safe directory entries, breadcrumbs, parent, disk usage, optional coalesced `info` |
-| `GET` | `/_tfb/api/search?path=/...&q=...` | Auth, Browse | Bounded recursive case-insensitive filename search |
+| `GET` | `/_tfb/api/list?path=/...&include_info=0\|1` | Auth, Browse | `lstat`-safe directory entries, breadcrumbs, parent, disk usage, `watch_backend`/`watch_freshness`, optional coalesced `info` |
+| `GET` | `/_tfb/api/search?path=/...&q=...&include_hidden=0\|1` | Auth, Browse | Incremental `scandir` recursive case-insensitive search (defaults `include_hidden=1`; cooperative soft syscall deadline) |
 | `GET` | `/_tfb/api/checksum?path=/...` | Auth, Browse | On-demand SHA-256 hex digest |
 | `GET` | `/_tfb/api/exif?path=/...` | Auth, Browse | Lazy pure-stdlib EXIF metadata & image dimensions |
 | `GET` | `/_tfb/api/thumb?path=/...` | Auth, Browse | Lazy IFD1 JPEG thumbnail (`200 image/jpeg` + `ETag`/`304`, `nosniff`, `CSP: default-src 'none'`; `204` if absent) |
-| `GET` | `/_tfb/api/diff?a=/...&b=/...` | Auth, Browse (both sides) | Pure-stdlib diff (`text` / `binary` / `image`, `context`, `ignore_ws`, `tail`, `slice_a=S:E&slice_b=S:E`) |
-| `GET` | `/_tfb/api/text?path=/...&tail=0\|1&snippet=0\|1` | Auth, Browse | Safe UTF-8 head/tail preview (`snippet=1` caps at `<= 1,024 B`, `<= 10` lines) with binary detection |
-| `POST` | `/_tfb/api/save` | Auth, CSRF, Writable, Entry | Atomic UTF-8 text save (`{"path", "content"}`) |
+| `GET` | `/_tfb/api/diff?a=/...&b=/...` | Auth, Browse (both sides) | Pure-stdlib diff (`text`/`binary`/`image`, single-fd stability checks, `verdict`, `patch_exportable`, `trailing_nl_hunk`, `rev_a`/`rev_b` gap-slice `409 file_changed`) |
+| `GET` | `/_tfb/api/text?path=/...&tail=0\|1&snippet=0\|1&mode=edit` | Auth, Browse | Safe UTF-8 preview (`snippet=1` caps `<= 1,024 B`, `<= 10` lines) or full-file strict UTF-8 `mode=edit` (`<= 2 MiB`, content-hashed `rev`, blocks leaf symlinks) |
+| `POST` | `/_tfb/api/save` | Auth, CSRF, Writable, Entry | Atomic UTF-8 text save with strict `428`/`409` `expected_rev` precondition, `O_NOFOLLOW`, and ancestor `(st_dev, st_ino)` checks |
 | `POST` | `/_tfb/api/mkdir` | Auth, CSRF, Writable, Entry | Create folder (`{"path", "name"}`) |
-| `POST` | `/_tfb/api/rename` | Auth, CSRF, Writable, Entry | Symlink-safe rename (`{"path", "new_name"}`) |
-| `POST` | `/_tfb/api/move` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated move (`{"sources": [...], "destination"}`) |
-| `POST` | `/_tfb/api/copy` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated copy (`{"sources": [...], "destination"}`) |
-| `POST` | `/_tfb/api/delete` | Auth, CSRF, Writable, Entry | Batch symlink-safe delete (`{"paths": [...]}`) |
-| `POST` | `/_tfb/api/upload?path=/...&conflict=rename\|overwrite\|skip` | Auth, CSRF, Writable, Entry | Atomic raw single-file (`X-TFB-Filename`) or multipart upload (incl. `empty_dirs`) |
+| `POST` | `/_tfb/api/rename` | Auth, CSRF, Writable, Entry | Symlink-safe rename with strict `428`/`409` preconditions and hard-link sibling conflict detection |
+| `POST` | `/_tfb/api/move` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated move with strict `428`/`409` `expected` preconditions and no-clobber publication |
+| `POST` | `/_tfb/api/copy` | Auth, CSRF, Writable, Entry | Atomic 2-pass validated copy (Pass-1 nested-FIFO scan, staging auto-rename) |
+| `POST` | `/_tfb/api/delete` | Auth, CSRF, Writable, Entry | Batch symlink-safe delete with strict `428`/`409` `expected` preconditions |
+| `POST` | `/_tfb/api/upload?path=/...&conflict=rename\|overwrite\|skip` | Auth, CSRF, Writable, Entry | Atomic raw single-file (`X-TFB-Filename`) or multipart upload (incl. `empty_dirs`); strict POSIX `/` separator rejecting literal `\` with `400` |
 | `POST` | `/_tfb/api/archive` | **Auth, CSRF** *(read-only-safe exception)* | Zero-temp-disk streaming archive for multi-selected `paths` using `build_archive_basename()` and dual `Content-Disposition` headers |
-| `GET`/`HEAD` | `/_tfb/download/<path>` | Auth, Browse | Attachment download with `Accept-Ranges`, `206`/`416`, `ETag`/`304`, `If-Range`, and POSIX `os.sendfile()` |
-| `GET`/`HEAD` | `/_tfb/raw/<path>` | Auth, Browse | Inline preview with `Range` + strict CSP sandbox |
+| `GET`/`HEAD` | `/_tfb/download/<path>` | Auth, Browse | Attachment download with `Accept-Ranges`, `206`/`416`, `ETag`/`304`, strong `If-Match` (`412`), `If-Range`, and POSIX `os.sendfile()` |
+| `GET`/`HEAD` | `/_tfb/raw/<path>` | Auth, Browse | Inline preview with `Range`, strong `If-Match` (`412`), and strict CSP sandbox |
 | `GET`/`HEAD` | `/_tfb/archive/<path>?format=zip\|tar&compress=0\|1` | Auth, Browse | Chunked streaming archive with dual `Content-Disposition` (`filename` + RFC 5987 `filename*`) |
-| `GET` | `/_tfb/ws` | Auth | Scoped RFC 6455 live-sync WebSocket (`hello`, client `watch` frames, internal/external `changed` events, Ping/Pong) |
+| `GET` | `/_tfb/ws` | Auth | Scoped RFC 6455 live-sync WebSocket (`hello` with `watch_backend`/`watch_entry_limit`, `watch` / `watch_status`, `changed`, Ping/Pong) |
 
 > **Intentional Read-Only Exception (`POST /_tfb/api/archive`):** In `src/tfb/http_handler.py:161-166`, `_route_post()` dispatches `POST /_tfb/api/archive` after `_check_auth()` and `_check_csrf()` **before** `_check_writable()`, because creating a streaming archive does not mutate disk and multi-file downloads must stay usable under `--read-only`.
 
@@ -91,7 +91,8 @@ All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confineme
 - `GET /<dir>` serves the SPA shell hydrated for that directory; `GET /<file>` streams the file directly for `curl`/`wget`.
 - Legacy v1 routes `GET /__ws` and `POST /<path>?action=upload|rename|delete` remain routed through the hardened v2 handlers.
 - Early-rejected `POST` responses emit `Connection: close` so unread request bodies never corrupt HTTP/1.1 keep-alive framing.
-- `FileBrowserHandler` tracks active transfers (`_begin_transfer()` / `_end_transfer()`) to pause the server idle-timeout watchdog during uploads, downloads, and archive streams.
+- `FileBrowserHandler` tracks active transfers (`_begin_transfer()` / `_end_transfer()`) to pause the server idle-timeout watchdog during uploads, downloads, mutations, and `conflict=skip` request-body drains.
+- **Archive preflight & capacity bounds (`GET /_tfb/archive/*`, `POST /_tfb/api/archive`):** Before sending HTTP `200`, `preflight_archive_items()` walks selected trees and probes target readability (`403`/`404` on errors); very large trees incur proportional metadata I/O latency and in-memory `(path, arcname, is_dir)` list storage before streaming starts. During streaming, mid-stream read or member-size changes abort without emitting a ZIP Central Directory, TAR EOF blocks, gzip trailer, or HTTP chunked `0\r\n\r\n` terminator (`close_connection = True`).
 
 ---
 
@@ -99,4 +100,4 @@ All read endpoints enforce `_check_auth()` and `resolve_browse_path()` confineme
 
 - `WebSocketHub` isolates per-client socket writes with a dedicated lock and write timeout, uses `recv_exact()`, caps incoming client frames (`max_ws_frame_bytes = 64 KiB`), and sends periodic server Pings (`ws_ping_interval = 25s`).
 - `DirectoryWatcher` is ref-counted and holds **0 OS watches and consumes 0 CPU** when no WebSocket client is connected.
-- On Linux it prefers `inotify` via stdlib `ctypes` with automatic `1.5s` `scandir` polling fallback elsewhere; ignores sibling `.tfb-tmp-*` files, debounces/throttles bursts, and suppresses echo events via `mark_internal_change()`.
+- On Linux it prefers `inotify` via stdlib `ctypes` with automatic `1.5s` `scandir` polling fallback elsewhere; suppresses only registered in-process staging paths, debounces/throttles bursts, suppresses echo events via `mark_internal_change()`, and reports `freshness: "uncertain"` (via `api_list` and WS `watch_status`) when polling hits the `2,000`-entry snapshot limit while `inotify` continues forwarding in-place edits past coarse snapshots.

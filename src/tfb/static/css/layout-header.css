@@ -294,6 +294,21 @@ h1 {
     background: var(--ok);
     box-shadow: 0 0 0 3px rgba(35, 136, 82, 0.16);
 }
+.sync-status.uncertain {
+    cursor: pointer;
+}
+.sync-status.uncertain .sync-light {
+    background: #d97706;
+    box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.18);
+}
+:root[data-theme="dark"] .sync-status.uncertain .sync-light {
+    background: #f59e0b;
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+}
+.table-shell.is-search-stale #file-tbody,
+.table-shell.is-search-stale #card-grid-view {
+    opacity: 0.65;
+}
 
 .app-main {
     flex: 1 1 auto;

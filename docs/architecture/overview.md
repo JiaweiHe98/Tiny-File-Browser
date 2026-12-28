@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Baseline:** `v2.2.3` (`VERSION` is the single source of truth)  
+> **Baseline:** `v2.2.4` (`VERSION` is the single source of truth)  
 > **Scope:** Product identity, design principles, non-goals, repository layout, and runtime topology for Tiny File Browser.
 
 ---
@@ -37,7 +37,7 @@ Tiny-File-Browser/
 ├── docs/
 │   ├── README.md                # Documentation index & task-routing guide
 │   ├── design.md                # Stable entry point linking to architecture specs
-│   ├── upgrade-v2.2.3.md        # Active upgrade plan (archived when superseded)
+│   ├── upgrade-v2.2.4.md        # Active upgrade plan (archived when superseded)
 │   ├── waivers.json             # Canonical approved-exception registry
 │   ├── architecture/            # Living subsystem specs & budgets.json
 │   ├── archive/                 # Immutable historical plans & upgrade notes

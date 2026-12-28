@@ -15,7 +15,10 @@ function setDiffFullscreen(enabled) {
 async function loadDiff() {
     if (!diffState.pathA || !diffState.pathB) return;
     const reqId = (diffReqId += 1);
+    diffState.loading = true;
+    diffState.stale = false;
     if (el.diffStaleBanner) el.diffStaleBanner.hidden = true;
+    _syncDiffToolbar();
     el.diffBody.innerHTML = "<p class='muted-meta' style='padding:16px'>Computing diff...</p>";
     const qs =
         "/_tfb/api/diff?a=" + encodeURIComponent(diffState.pathA) +
@@ -26,6 +29,7 @@ async function loadDiff() {
     try {
         const data = await apiGet(qs);
         if (reqId !== diffReqId) return;
+        diffState.loading = false;
         diffState.data = data;
         el.diffTitle.textContent = `${data.a.name} \u2194 ${data.b.name}`;
         const pathPair = `${data.a.path} vs ${data.b.path}`;
@@ -38,6 +42,7 @@ async function loadDiff() {
         else _renderNonTextDiff(data);
     } catch (err) {
         if (reqId !== diffReqId) return;
+        diffState.loading = false;
         diffState.data = null;
         _syncDiffToolbar();
         if (el.diffSummaryBar) el.diffSummaryBar.hidden = true;
@@ -53,6 +58,8 @@ function openDiff(pathA, pathB) {
     diffState.pathA = pathA;
     diffState.pathB = pathB;
     diffState.tail = false;
+    diffState.loading = false;
+    diffState.stale = false;
     diffState.data = null;
     if (!diffState.userPickedLayout) {
         diffState.layout = window.innerWidth <= 680 ? "unified" : "split";
@@ -79,7 +86,11 @@ function notifyDiffFsChange(changedPath) {
         dirs.includes(p) ||
         diffState.pathA.startsWith(p + "/") ||
         diffState.pathB.startsWith(p + "/");
-    if (hit) el.diffStaleBanner.hidden = false;
+    if (hit) {
+        diffState.stale = true;
+        el.diffStaleBanner.hidden = false;
+        _syncDiffToolbar();
+    }
 }
 
 // Diff dialog event wiring
@@ -177,14 +188,22 @@ if (el.diffReloadBtn) el.diffReloadBtn.addEventListener("click", loadDiff);
 if (el.diffStaleReloadBtn) el.diffStaleReloadBtn.addEventListener("click", loadDiff);
 if (el.diffCopyPatchBtn) {
     el.diffCopyPatchBtn.addEventListener("click", async () => {
-        if (!diffState.data || diffState.data.mode !== "text") return;
+        const reason = _getPatchUiBlockReason(diffState.data);
+        if (reason) {
+            toast(reason, "error");
+            return;
+        }
         const ok = await copyText(_buildUnifiedPatch(diffState.data), "Copied unified patch");
         if (ok) flashButtonCopied(el.diffCopyPatchBtn);
     });
 }
 if (el.diffDlPatchBtn) {
     el.diffDlPatchBtn.addEventListener("click", () => {
-        if (!diffState.data || diffState.data.mode !== "text") return;
+        const reason = _getPatchUiBlockReason(diffState.data);
+        if (reason) {
+            toast(reason, "error");
+            return;
+        }
         const blob = new Blob([_buildUnifiedPatch(diffState.data)], { type: "text/x-diff;charset=utf-8" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");

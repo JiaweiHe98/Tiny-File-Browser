@@ -1,17 +1,32 @@
 // ---- Global Event Wiring & Strictly 2-RTT Bootstrap ----
 
+_onWsReconnect = async () => {
+    try {
+        await loadDirectory(state.currentPath, { preserveScroll: true, fromSync: true });
+    } finally {
+        state.wsReconciling = false;
+        syncStatusBadge();
+    }
+};
+_onWsStatus = () => {
+    renderFooter(getVisibleEntries());
+};
 _onWsChanged = (msg) => {
     notifyDiffFsChange(msg.path || "/");
     if (msg.client_id && msg.client_id === CLIENT_ID) return;
     const cur = state.currentPath || "/";
+    const recActive = Boolean(state.recursiveSearch && state.filterText.trim());
+    const underCur = Boolean(msg.path && (cur === "/" || msg.path.startsWith(cur + "/")));
     if (msg.action === "external_removed") {
         if (msg.path && (cur === msg.path || cur.startsWith(msg.path + "/"))) {
             recoverDeletedDirectory(cur);
+        } else if (recActive && underCur) {
+            loadDirectory(cur, { preserveScroll: true, fromSync: true });
         }
         return;
     }
     if (msg.action === "external") {
-        if (!msg.path || msg.path === cur) {
+        if (!msg.path || msg.path === cur || (recActive && underCur)) {
             loadDirectory(cur, { preserveScroll: true, fromSync: true });
         }
         return;
@@ -19,7 +34,8 @@ _onWsChanged = (msg) => {
     const matches = !msg.path
         || msg.path === "/"
         || msg.path === cur
-        || cur.startsWith(msg.path + "/");
+        || cur.startsWith(msg.path + "/")
+        || (recActive && underCur);
     if (matches) {
         loadDirectory(cur, { preserveScroll: true, fromSync: true });
     }
@@ -80,6 +96,13 @@ if (el.pathEditForm && el.pathEditInput) {
     el.pathEditInput.addEventListener("blur", () => exitPathEditMode());
 }
 el.refreshBtn.addEventListener("click", () => loadDirectory(state.currentPath, { preserveScroll: true }));
+if (el.syncStatus) {
+    el.syncStatus.addEventListener("click", () => {
+        if (state.watchFreshness === "uncertain" || !el.syncStatus.classList.contains("live")) {
+            loadDirectory(state.currentPath, { preserveScroll: true, fromSync: true });
+        }
+    });
+}
 el.helpBtn.addEventListener("click", () => openDialog(el.helpDialog));
 el.helpCloseBtn.addEventListener("click", () => el.helpDialog.close());
 
@@ -142,31 +165,42 @@ el.closeUploadStatus.addEventListener("click", () => {
 el.filterInput.addEventListener("input", () => {
     state.filterText = el.filterInput.value;
     state.lastCheckedIndex = -1;
+    clearTimeout(searchTimer);
+    cancelPendingSearch();
     if (state.recursiveSearch) {
-        clearTimeout(searchTimer);
-        searchTimer = setTimeout(runRecursiveSearch, 220);
+        if (!state.filterText.trim()) runRecursiveSearch();
+        else searchTimer = setTimeout(() => runRecursiveSearch(), 220);
     } else {
         state.searchEntries = null;
+        state.searchTruncated = false;
         renderTable();
+        updateBulkBar();
     }
 });
 el.recursiveToggle.addEventListener("change", () => {
     state.recursiveSearch = el.recursiveToggle.checked;
     state.lastCheckedIndex = -1;
     clearTimeout(searchTimer);
+    cancelPendingSearch();
     if (state.recursiveSearch && state.filterText.trim()) {
         runRecursiveSearch();
     } else {
         state.searchEntries = null;
         state.searchTruncated = false;
         renderTable();
+        updateBulkBar();
     }
 });
 el.hiddenToggle.addEventListener("change", () => {
     state.showHidden = el.hiddenToggle.checked;
     state.lastCheckedIndex = -1;
     lsSet(STORAGE_HIDDEN, state.showHidden ? "1" : "0");
-    renderTable();
+    if (state.recursiveSearch && state.filterText.trim()) {
+        runRecursiveSearch();
+    } else {
+        renderTable();
+        updateBulkBar();
+    }
 });
 
 for (const th of el.fileTable.querySelectorAll("th.sortable")) {
@@ -198,7 +232,9 @@ if (el.cardSelectAll) {
 }
 
 el.bulkZipBtn.addEventListener("click", () => {
-    if (state.bulkSingleFile) {
+    if (state.bulkZipController) {
+        cancelBulkZip();
+    } else if (state.bulkSingleFile) {
         downloadSingleFile(state.bulkSingleFile);
     } else {
         downloadBulkZip();
@@ -237,7 +273,7 @@ document.addEventListener("click", (ev) => {
     const dismissedMenu = _menuClosedOnOutside;
     _menuClosedOnOutside = false;
     if (dismissedMenu || hasOpenModal()) return;
-    if (!ev.target || !ev.target.closest) return;
+    if (!ev.target || !ev.target.closest || !ev.target.isConnected) return;
     if (didJustFinishMarquee()) return;
     if (ev.target.closest("tr[data-path], .folder-card, .file-card, #bulk-bar, #row-menu, #crumb-menu, .tfb-dropdown, #floating-dock, dialog, button, a, input, label, .column-resizer, .address-bar, .view-toggle, .sort-control-group")) return;
     if (state.selected.size) {

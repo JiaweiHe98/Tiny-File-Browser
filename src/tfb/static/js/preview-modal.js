@@ -8,19 +8,35 @@ function _resetPreviewChrome() {
     previewShaReqId += 1;
     previewExifReqId += 1;
     previewImgReqId += 1;
+    state.previewSessionId += 1;
+    state.previewViewReqId += 1;
     state.previewTail = false;
     state.previewTruncated = false;
     state.previewEditable = false;
     state.previewIsBinary = false;
     state.previewEditing = false;
     state.previewEditBaseline = "";
+    state.previewRev = "";
+    state.previewEol = "None";
+    state.previewBom = false;
+    state.previewCanLoadFullEdit = false;
+    state.previewEditBlockedReason = "";
+    state.previewHardLinkCount = 1;
+    state.previewSaveInFlight = false;
+    state.previewInFlightText = null;
+    state.previewInFlightPromise = null;
+    state.previewQueuedSave = null;
     state.previewMode = "text";
     state.previewShaPath = "";
+    state.previewShaRev = "";
     state.previewShaDigest = "";
     state.previewExifPath = "";
     state.previewExifData = null;
     state.previewExifOpen = false;
     el.previewDialog.classList.remove("has-exif-open");
+    el.previewEditBtn.disabled = false;
+    el.previewEditBtn.textContent = "Edit";
+    el.previewSaveBtn.disabled = false;
     if (el.previewDirtyBadge) el.previewDirtyBadge.hidden = true;
     if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = true;
     if (el.previewHexBtn) el.previewHexBtn.hidden = true;
@@ -48,6 +64,48 @@ el.previewDialog.addEventListener("close", cleanupPreviewState);
 
 
 const KNOWN_BINARY_EXTS = new Set(".bin .exe .dll .so .dylib .wasm .zip .tar .gz .tgz .bz2 .xz .zst .7z .rar .iso .img .dmg .deb .rpm .apk .whl .jar .pyc .o .a .sqlite .db .parquet .pt .pth .onnx .gguf .safetensors .ttf .otf .woff .woff2 .der .p12 .pfx .doc .docx .xls .xlsx .ppt .pptx".split(" "));
+
+function _encodedEditByteLength(text, eol, bom) {
+    let out = String(text ?? "");
+    if (eol === "CRLF") out = out.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n/g, "\r\n");
+    else if (eol === "CR") out = out.replace(/\r\n/g, "\n").replace(/\n/g, "\r");
+    const len = typeof TextEncoder === "function" ? new TextEncoder().encode(out).length : new Blob([out]).size;
+    return len + (bom ? 3 : 0);
+}
+
+function _applyPreviewTextNotice(data, tail) {
+    if (data.truncated) {
+        el.previewHeadBtn.hidden = false;
+        el.previewTailBtn.hidden = false;
+        el.previewHeadBtn.classList.toggle("active", !tail);
+        el.previewTailBtn.classList.toggle("active", tail);
+        const capLabel = humanSize(state.info.max_preview_bytes || 524288);
+        const sizeLabel = humanSize(data.size);
+        let msg = tail
+            ? `Showing last ${capLabel} of ${sizeLabel}.`
+            : `Showing first ${capLabel} of ${sizeLabel}.`;
+        if (data.can_load_full_edit) msg += " Click Edit to load the full file.";
+        else if (data.edit_blocked_reason === "symlink") msg += " Read-only symlink.";
+        else if (data.edit_blocked_reason === "too_large") msg += " Exceeds edit limit (read-only).";
+        el.previewNotice.hidden = false;
+        el.previewNotice.textContent = msg;
+        return;
+    }
+    el.previewHeadBtn.hidden = true;
+    el.previewTailBtn.hidden = true;
+    if (data.edit_blocked_reason === "symlink") {
+        el.previewNotice.hidden = false;
+        el.previewNotice.textContent = `Read-only symlink \u2192 ${data.symlink_target || "target"} (open target directly to edit).`;
+    } else if (data.lossy || data.edit_blocked_reason === "lossy_utf8") {
+        el.previewNotice.hidden = false;
+        el.previewNotice.textContent = "Invalid UTF-8 bytes detected \u2014 read-only preview to prevent data loss.";
+    } else if (data.edit_blocked_reason === "mixed_eol") {
+        el.previewNotice.hidden = false;
+        el.previewNotice.textContent = "Mixed line endings detected \u2014 read-only to preserve exact terminators.";
+    } else {
+        el.previewNotice.hidden = true;
+    }
+}
 
 async function openPreview(entry, { startInHex = false, openExif = false } = {}) {
     state.previewEntry = entry;
@@ -105,6 +163,8 @@ async function openPreview(entry, { startInHex = false, openExif = false } = {})
 
 async function loadTextPreview(entry, tail) {
     teardownHexViewer();
+    const sessionId = state.previewSessionId;
+    const viewReqId = (state.previewViewReqId += 1);
     state.previewMode = "text";
     state.previewTail = tail;
     state.previewEditing = false;
@@ -114,6 +174,7 @@ async function loadTextPreview(entry, tail) {
         const data = await apiGet(
             "/_tfb/api/text?path=" + encodeURIComponent(entry.path) + "&tail=" + (tail ? "1" : "0")
         );
+        if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
         if (!state.previewEntry || state.previewEntry.path !== entry.path) return;
         if (data.binary) {
             state.previewIsBinary = true;
@@ -121,39 +182,75 @@ async function loadTextPreview(entry, tail) {
             return;
         }
         state.previewIsBinary = false;
-        state.previewRawText = data.content;
+        state.previewRev = data.rev || entry.rev || "";
+        state.previewEol = data.eol || "None";
+        state.previewBom = Boolean(data.bom);
         state.previewTruncated = Boolean(data.truncated);
         state.previewEditable = Boolean(data.editable);
+        state.previewCanLoadFullEdit = Boolean(data.can_load_full_edit);
+        state.previewEditBlockedReason = data.edit_blocked_reason || "";
+        state.previewHardLinkCount = data.hard_link_count || 1;
+        state.previewRawText = (data.editable && !data.lossy) ? normalizeEditorText(data.content) : data.content;
         el.previewWrapBtn.hidden = false;
         el.previewCopyBtn.hidden = false;
-        el.previewEditBtn.hidden = !data.editable;
+        el.previewEditBtn.disabled = false;
+        el.previewEditBtn.textContent = "Edit";
+        el.previewEditBtn.hidden = !(state.previewEditable || state.previewCanLoadFullEdit);
         if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = true;
         el.previewSaveBtn.hidden = true;
         if (el.previewHexBtn) {
             el.previewHexBtn.hidden = false;
             _syncHexBtn();
         }
-
-        if (data.truncated) {
-            el.previewHeadBtn.hidden = false;
-            el.previewTailBtn.hidden = false;
-            el.previewHeadBtn.classList.toggle("active", !tail);
-            el.previewTailBtn.classList.toggle("active", tail);
-            el.previewNotice.hidden = false;
-            el.previewNotice.textContent = tail
-                ? `Showing last ${humanSize(state.info.max_preview_bytes || 524288)} of ${humanSize(data.size)}.`
-                : `Showing first ${humanSize(state.info.max_preview_bytes || 524288)} of ${humanSize(data.size)}.`;
-        } else {
-            el.previewHeadBtn.hidden = true;
-            el.previewTailBtn.hidden = true;
-            el.previewNotice.hidden = true;
-        }
+        _applyPreviewTextNotice(data, tail);
         renderTextPreviewContent();
     } catch (err) {
+        if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
         el.previewBody.innerHTML = "";
         el.previewNotice.hidden = false;
         el.previewNotice.textContent = err.message;
     }
+}
+
+async function enterEditMode() {
+    const entry = state.previewEntry;
+    if (!entry || state.previewEditing) return;
+    if (state.previewCanLoadFullEdit) {
+        const sessionId = state.previewSessionId;
+        const viewReqId = (state.previewViewReqId += 1);
+        el.previewEditBtn.disabled = true;
+        el.previewEditBtn.textContent = "Loading...";
+        try {
+            const data = await apiGet("/_tfb/api/text?path=" + encodeURIComponent(entry.path) + "&mode=edit");
+            if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
+            state.previewRev = data.rev || "";
+            state.previewEol = data.eol || "None";
+            state.previewBom = Boolean(data.bom);
+            state.previewTruncated = false;
+            state.previewEditable = true;
+            state.previewCanLoadFullEdit = false;
+            state.previewEditBlockedReason = "";
+            state.previewHardLinkCount = data.hard_link_count || 1;
+            state.previewRawText = normalizeEditorText(data.content);
+            el.previewNotice.hidden = true;
+            el.previewEditBtn.disabled = false;
+            el.previewEditBtn.textContent = "Edit";
+            state.previewEditing = true;
+            renderTextPreviewContent();
+        } catch (err) {
+            if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
+            el.previewEditBtn.disabled = false;
+            el.previewEditBtn.textContent = "Edit";
+            el.previewNotice.hidden = false;
+            el.previewNotice.textContent = err.message;
+            toast(err.message, "error");
+        }
+        return;
+    }
+    if (!state.previewEditable || state.previewTruncated) return;
+    state.previewViewReqId += 1;
+    state.previewEditing = true;
+    renderTextPreviewContent();
 }
 
 function renderTextPreviewContent() {
@@ -169,6 +266,7 @@ function renderTextPreviewContent() {
         el.previewEditBtn.hidden = true;
         if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = false;
         el.previewSaveBtn.hidden = false;
+        el.previewSaveBtn.disabled = Boolean(state.previewSaveInFlight);
 
         const ta = document.createElement("textarea");
         ta.className = "preview-editor";
@@ -185,7 +283,7 @@ function renderTextPreviewContent() {
         el.previewCopyBtn.hidden = false;
         if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = true;
         el.previewSaveBtn.hidden = true;
-        el.previewEditBtn.hidden = !state.previewEditable;
+        el.previewEditBtn.hidden = !(state.previewEditable || state.previewCanLoadFullEdit);
         if (state.previewTruncated) {
             el.previewHeadBtn.hidden = false;
             el.previewTailBtn.hidden = false;
@@ -197,49 +295,200 @@ function renderTextPreviewContent() {
     }
 }
 
-async function saveTextPreview() {
+async function _saveDraftAsCopy(entry, text, eol, bom) {
+    let out = String(text ?? "");
+    if (eol === "CRLF") out = out.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n/g, "\r\n");
+    else if (eol === "CR") out = out.replace(/\r\n/g, "\n").replace(/\n/g, "\r");
+    const parts = bom ? [new Uint8Array([0xEF, 0xBB, 0xBF]), out] : [out];
+    const dot = entry.name.lastIndexOf(".");
+    const copyName = dot > 0
+        ? entry.name.slice(0, dot) + " (conflict copy)" + entry.name.slice(dot)
+        : entry.name + " (conflict copy)";
+    const url = "/_tfb/api/upload?path=" + encodeURIComponent(parentDirOf(entry.path)) + "&conflict=rename";
+    const resp = await fetch(url, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/octet-stream",
+            "X-TFB-Filename": encodeURIComponent(copyName),
+            "X-TFB-Action": "1",
+            "X-TFB-Client": CLIENT_ID,
+        },
+        body: new Blob(parts, { type: "application/octet-stream" }),
+    });
+    const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
+    if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    return (data.saved && data.saved[0]) || copyName;
+}
+
+async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } = {}) {
     const entry = state.previewEntry;
     const ta = document.getElementById("preview-editor-textarea");
-    if (!entry || !ta) return false;
-    el.previewSaveBtn.disabled = true;
-    try {
-        await apiPost("/_tfb/api/save", { path: entry.path, content: ta.value });
-        state.previewRawText = ta.value;
-        state.previewEditBaseline = ta.value;
-        state.previewEditing = false;
-        previewShaReqId += 1;
-        state.previewShaPath = "";
-        state.previewShaDigest = "";
-        hidePreviewShaBar();
-        resetButtonFeedback(el.previewShaBtn);
-        renderTextPreviewContent();
-        toast("Saved " + entry.name, "ok");
-        await loadDirectory(state.currentPath, { preserveScroll: true });
-        return true;
-    } catch (err) {
-        toast(err.message, "error");
+    if (!entry || !ta || !state.previewEditing) return false;
+    if (state.previewTruncated) {
+        toast("Cannot save a truncated preview", "error");
         return false;
-    } finally {
-        el.previewSaveBtn.disabled = false;
     }
+
+    const submittedText = ta.value;
+    const maxBytes = state.info.max_edit_bytes || 2097152;
+    const eol = state.previewEol;
+    const bom = state.previewBom;
+    if (_encodedEditByteLength(submittedText, eol, bom) > maxBytes) {
+        toast(`Content exceeds inline edit limit (${humanSize(maxBytes)}) \u2014 draft preserved`, "error");
+        return false;
+    }
+
+    if (state.previewSaveInFlight) {
+        if (submittedText === state.previewInFlightText) {
+            return state.previewInFlightPromise || false;
+        }
+        state.previewQueuedSave = { exitAfterSave, breakHardLinks };
+        return state.previewInFlightPromise || false;
+    }
+
+    const sessionId = state.previewSessionId;
+    const expectedRev = state.previewRev;
+    state.previewSaveInFlight = true;
+    state.previewInFlightText = submittedText;
+    el.previewSaveBtn.disabled = true;
+
+    const run = (async () => {
+        try {
+            const res = await apiPost("/_tfb/api/save", {
+                path: entry.path,
+                content: submittedText,
+                expected_rev: expectedRev,
+                eol,
+                bom,
+                break_hard_links: breakHardLinks,
+            });
+            if (sessionId !== state.previewSessionId) return true;
+            state.previewRawText = submittedText;
+            state.previewEditBaseline = submittedText;
+            if (res.rev) state.previewRev = res.rev;
+            if (state.previewEntry && state.previewEntry.path === entry.path) {
+                state.previewEntry = { ...state.previewEntry, rev: state.previewRev, size: res.size };
+            }
+            previewShaReqId += 1;
+            state.previewShaPath = "";
+            state.previewShaRev = "";
+            state.previewShaDigest = "";
+            hidePreviewShaBar();
+            resetButtonFeedback(el.previewShaBtn);
+
+            const liveTa = document.getElementById("preview-editor-textarea");
+            const typedMore = Boolean(liveTa && liveTa.value !== submittedText);
+            const queued = state.previewQueuedSave;
+            state.previewSaveInFlight = false;
+            state.previewInFlightText = null;
+            state.previewInFlightPromise = null;
+            state.previewQueuedSave = null;
+            el.previewSaveBtn.disabled = false;
+
+            if (queued) {
+                return saveTextPreview(queued);
+            }
+            if (typedMore) {
+                syncPreviewDirtyBadge();
+                toast("Saved earlier snapshot \u2014 newer edits remain unsaved", "ok");
+                loadDirectory(state.currentPath, { preserveScroll: true });
+                return false;
+            }
+            if (exitAfterSave) {
+                state.previewEditing = false;
+                renderTextPreviewContent();
+            } else {
+                syncPreviewDirtyBadge();
+            }
+            toast("Saved " + entry.name, "ok");
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+            return true;
+        } catch (err) {
+            if (sessionId !== state.previewSessionId) return false;
+            state.previewSaveInFlight = false;
+            state.previewInFlightText = null;
+            state.previewInFlightPromise = null;
+            state.previewQueuedSave = null;
+            el.previewSaveBtn.disabled = false;
+
+            const code = err && err.data && err.data.code;
+            if (err && err.status === 409 && code === "hard_link_split") {
+                const count = (err.data && err.data.hard_link_count) || 2;
+                const ok = await openConfirm({
+                    title: "Hard-linked file",
+                    message: `"${entry.name}" has ${count} hard links. Saving will break link sharing so sibling links keep the old content.`,
+                    confirmText: "Break link & save",
+                    danger: true,
+                });
+                if (ok && sessionId === state.previewSessionId) {
+                    return saveTextPreview({ exitAfterSave, breakHardLinks: true });
+                }
+                return false;
+            }
+            if (err && err.status === 409 && code === "conflict") {
+                const choice = await openConfirmChoice({
+                    title: "File changed on disk",
+                    message: `"${entry.name}" was modified outside this editor. Your draft is preserved.`,
+                    confirmText: "Save as copy",
+                    altText: "Reload latest",
+                    cancelText: "Keep editing",
+                });
+                if (sessionId !== state.previewSessionId) return false;
+                if (choice === "confirm") {
+                    try {
+                        const savedPath = await _saveDraftAsCopy(entry, submittedText, eol, bom);
+                        toast("Saved draft copy: " + savedPath, "ok");
+                        await loadDirectory(state.currentPath, { preserveScroll: true });
+                    } catch (copyErr) {
+                        toast(copyErr.message || "Failed to save copy", "error");
+                    }
+                    return false;
+                }
+                if (choice === "alt") {
+                    await loadTextPreview(entry, false);
+                    return false;
+                }
+                return false;
+            }
+            toast(err.message, "error");
+            return false;
+        }
+    })();
+
+    state.previewInFlightPromise = run;
+    return run;
 }
 
 async function requestExitPreview(action) {
-    if (isPreviewDirty()) {
+    if (isPreviewDirty() || state.previewSaveInFlight) {
+        const reqSessionId = state.previewSessionId;
         const name = state.previewEntry ? state.previewEntry.name : "file";
+        const inFlightNote = state.previewSaveInFlight
+            ? " A save is still in flight and may already be committed on disk."
+            : "";
         const choice = await openConfirmChoice({
-            title: "Unsaved changes",
-            message: `Save changes to "${name}" before leaving edit mode?`,
+            title: state.previewSaveInFlight ? "Save in progress" : "Unsaved changes",
+            message: state.previewSaveInFlight && !isPreviewDirty()
+                ? `A save for "${name}" is still in flight and may already be committed on disk. Close anyway?`
+                : `Save changes to "${name}" before leaving edit mode?${inFlightNote}`,
             confirmText: action === "close" ? "Save & close" : "Save & exit",
             altText: "Discard",
             cancelText: "Keep editing",
             altDanger: true,
         });
+        if (reqSessionId !== state.previewSessionId) return;
         if (choice === "cancel") return;
         if (choice === "confirm") {
             const saved = await saveTextPreview();
             if (!saved) return;
         } else {
+            state.previewSessionId += 1;
+            state.previewViewReqId += 1;
+            state.previewSaveInFlight = false;
+            state.previewInFlightText = null;
+            state.previewInFlightPromise = null;
+            state.previewQueuedSave = null;
+            el.previewSaveBtn.disabled = false;
             state.previewEditing = false;
             state.previewEditBaseline = "";
             syncPreviewDirtyBadge();
@@ -252,6 +501,7 @@ async function requestExitPreview(action) {
         state.previewEditBaseline = "";
         renderTextPreviewContent();
     } else if (action === "switch-hex" && state.previewEntry) {
+        state.previewViewReqId += 1;
         mountHexViewer(state.previewEntry);
     }
 }
@@ -269,10 +519,7 @@ el.previewCopyBtn.addEventListener("click", async () => {
     const ok = await copyText(state.previewRawText, "Copied preview content");
     if (ok) flashButtonCopied(el.previewCopyBtn);
 });
-el.previewEditBtn.addEventListener("click", () => {
-    state.previewEditing = true;
-    renderTextPreviewContent();
-});
+el.previewEditBtn.addEventListener("click", () => { enterEditMode(); });
 if (el.previewCancelEditBtn) {
     el.previewCancelEditBtn.addEventListener("click", () => requestExitPreview("exit-edit"));
 }
@@ -310,7 +557,7 @@ el.previewDialog.addEventListener("cancel", (ev) => {
         setPreviewFullscreen(false);
         return;
     }
-    if (isPreviewDirty()) {
+    if (isPreviewDirty() || state.previewSaveInFlight) {
         ev.preventDefault();
         requestExitPreview("close");
     }

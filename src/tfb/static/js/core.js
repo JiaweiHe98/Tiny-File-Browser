@@ -10,7 +10,7 @@ const STORAGE_EXIF_PIN = "tfb_exif_pin_v2";
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
 const ALPHA_IMAGE_EXTS = new Set([".png", ".svg", ".webp", ".gif", ".ico", ".avif"]);
-let _hideTooltip, _onWsChanged, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview;
+let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview;
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
 
 const state = {
@@ -29,6 +29,11 @@ const state = {
     recursiveSearch: false,
     searchEntries: null,
     searchTruncated: false,
+    searchLoading: false,
+    searchStale: false,
+    watchFreshness: "live",
+    watchBackend: "",
+    wsReconciling: false,
     selected: new Set(),
     selectedMeta: new Map(),
     lastCheckedIndex: -1,
@@ -40,6 +45,7 @@ const state = {
     uploadInProgress: false,
     uploadCollapsed: false,
     uploadAbortController: null,
+    bulkZipController: null,
     pendingUploadBatches: [],
     previewEntry: null,
     previewRawText: "",
@@ -49,10 +55,23 @@ const state = {
     previewIsBinary: false,
     previewEditing: false,
     previewEditBaseline: "",
+    previewSessionId: 0,
+    previewViewReqId: 0,
+    previewRev: "",
+    previewEol: "None",
+    previewBom: false,
+    previewCanLoadFullEdit: false,
+    previewEditBlockedReason: "",
+    previewHardLinkCount: 1,
+    previewSaveInFlight: false,
+    previewInFlightText: null,
+    previewInFlightPromise: null,
+    previewQueuedSave: null,
     previewMode: "text",
     previewWrap: true,
     previewFullscreen: false,
     previewShaPath: "",
+    previewShaRev: "",
     previewShaDigest: "",
     previewExifPath: "",
     previewExifData: null,
@@ -100,6 +119,10 @@ function decodePath(pathname) {
 function encodePathSegments(path) {
     if (!path || path === "/") return "/";
     return "/" + path.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+}
+
+function normalizeEditorText(text) {
+    return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
 function mkEl(tag, cls = "", text = "") {
@@ -228,12 +251,13 @@ function toast(message, kind = "") {
 
 // ---- API Helpers ----
 
-async function apiGet(url) {
-    const resp = await fetch(url, { cache: "no-store", headers: { "X-TFB-Client": CLIENT_ID } });
+async function apiGet(url, opts = {}) {
+    const resp = await fetch(url, { cache: "no-store", headers: { "X-TFB-Client": CLIENT_ID }, signal: opts.signal });
     const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
     if (!resp.ok || !data.ok) {
         const err = new Error(data.error || ("Request failed (" + resp.status + ")"));
         err.status = resp.status;
+        err.data = data;
         throw err;
     }
     return data;
@@ -253,6 +277,7 @@ async function apiPost(url, bodyObj) {
     if (!resp.ok || !data.ok) {
         const err = new Error(data.error || ("Request failed (" + resp.status + ")"));
         err.status = resp.status;
+        err.data = data;
         throw err;
     }
     return data;

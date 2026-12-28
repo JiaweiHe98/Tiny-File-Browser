@@ -12,7 +12,7 @@ import tarfile
 import time
 import zipfile
 
-from .fs import _is_within_root
+from .fs import _is_within_root, is_active_staging_path
 
 
 _ARCHIVE_CTRL_ILLEGAL_RE = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]+')
@@ -138,6 +138,7 @@ class ChunkedStreamWriter(io.RawIOBase):
         self._wfile = target_wfile
         self._bytes_written = 0
         self._finished = False
+        self._aborted = False
 
     def writable(self) -> bool:
         return True
@@ -148,21 +149,25 @@ class ChunkedStreamWriter(io.RawIOBase):
     def tell(self) -> int:
         return self._bytes_written
 
+    def abort(self) -> None:
+        self._aborted = True
+
     def write(self, b: bytes | bytearray | memoryview) -> int:  # type: ignore[override]
         data = bytes(b)
         length = len(data)
-        if length == 0:
-            return 0
+        if length == 0 or self._aborted:
+            return length
         frame = f"{length:x}\r\n".encode("ascii") + data + b"\r\n"
         self._wfile.write(frame)  # type: ignore[attr-defined]
         self._bytes_written += length
         return length
 
     def flush(self) -> None:
-        self._wfile.flush()  # type: ignore[attr-defined]
+        if not self._aborted:
+            self._wfile.flush()  # type: ignore[attr-defined]
 
     def finish(self) -> None:
-        if not self._finished:
+        if not self._finished and not self._aborted:
             self._finished = True
             self._wfile.write(b"0\r\n\r\n")  # type: ignore[attr-defined]
             self._wfile.flush()  # type: ignore[attr-defined]
@@ -209,7 +214,7 @@ def _iter_archive_items(
             return
 
         for dirent in children:
-            if dirent.name.startswith(".tfb-tmp-"):
+            if is_active_staging_path(Path(dirent.path)):
                 continue
             child_path = Path(dirent.path)
             if dirent.is_symlink():
@@ -254,6 +259,106 @@ def _iter_archive_items(
     return collected
 
 
+class _ArchiveExactReader:
+    """Wrap a binary stream verifying exact byte count read matches fstat().st_size."""
+
+    def __init__(self, src: object, expected_size: int, arcname: str) -> None:
+        self._src = src
+        self._expected = expected_size
+        self._arcname = arcname
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        block = self._src.read(size)  # type: ignore[attr-defined]
+        if block:
+            self.bytes_read += len(block)
+            if self.bytes_read > self._expected:
+                raise OSError(f"archive member grew during read: {self._arcname}")
+        elif self.bytes_read != self._expected:
+            raise OSError(f"archive member truncated during read: {self._arcname}")
+        return block
+
+    def verify_complete(self) -> None:
+        extra = self._src.read(1)  # type: ignore[attr-defined]
+        if extra or self.bytes_read != self._expected:
+            raise OSError(f"archive member size changed during read: {self._arcname}")
+        st_after = os.fstat(self._src.fileno())  # type: ignore[attr-defined]
+        if st_after.st_size != self._expected:
+            raise OSError(f"archive member size changed during read: {self._arcname}")
+
+
+def preflight_archive_items(
+    root: Path,
+    targets: list[Path],
+    follow_symlinks: bool = False,
+) -> list[tuple[Path, str, bool]]:
+    """Collect archive items and verify target/member readability before sending HTTP 200."""
+    root_resolved = root.resolve()
+    collected: list[tuple[Path, str, bool]] = []
+    visited_dirs: set[tuple[int, int]] = set()
+    used_top_names: set[str] = set()
+
+    def unique_top(name: str) -> str:
+        candidate = name
+        idx = 1
+        while candidate in used_top_names:
+            candidate = f"{name}_{idx}"
+            idx += 1
+        used_top_names.add(candidate)
+        return candidate
+
+    def probe_readable_file(path: Path) -> None:
+        with path.open("rb"):
+            pass
+
+    def walk_dir(directory: Path, arc_prefix: str) -> None:
+        st = directory.stat()
+        key = (st.st_dev, st.st_ino)
+        if key in visited_dirs:
+            return
+        visited_dirs.add(key)
+        with os.scandir(directory) as scanner:
+            children = sorted(scanner, key=lambda e: e.name.lower())
+        if not children:
+            collected.append((directory, arc_prefix.rstrip("/") + "/", True))
+            return
+        for dirent in children:
+            child_path = Path(dirent.path)
+            if is_active_staging_path(child_path):
+                continue
+            if dirent.is_symlink():
+                if not follow_symlinks:
+                    continue
+                resolved = child_path.resolve(strict=True)
+                child_path = resolved
+            else:
+                resolved = child_path.resolve()
+                if not follow_symlinks and not _is_within_root(root_resolved, resolved):
+                    continue
+            child_arc = f"{arc_prefix}/{dirent.name}" if arc_prefix else dirent.name
+            child_stat = child_path.stat()
+            if _stat.S_ISDIR(child_stat.st_mode):
+                walk_dir(child_path, child_arc)
+            elif _stat.S_ISREG(child_stat.st_mode):
+                probe_readable_file(child_path)
+                collected.append((child_path, child_arc, False))
+
+    for target in targets:
+        resolved = target.resolve(strict=True)
+        if not follow_symlinks and not _is_within_root(root_resolved, resolved):
+            raise PermissionError(f"path outside browse root: {target.name}")
+        top_name = unique_top(target.name if target != root_resolved else (root_resolved.name or "archive"))
+        if resolved.is_dir():
+            walk_dir(resolved, top_name)
+        elif resolved.is_file():
+            probe_readable_file(resolved)
+            collected.append((resolved, top_name, False))
+        else:
+            raise OSError(f"unsupported archive target: {target.name}")
+
+    return collected
+
+
 def stream_zip_archive(
     wfile: object,
     root: Path,
@@ -261,39 +366,54 @@ def stream_zip_archive(
     follow_symlinks: bool = False,
     compress: bool = False,
     chunk_size: int = 512 * 1024,
+    items: list[tuple[Path, str, bool]] | None = None,
 ) -> None:
-    """Stream a ZIP archive directly to wfile using HTTP chunked encoding (zero temp disk)."""
+    """Stream a ZIP archive directly to wfile; abort without CD or chunk 0 on any read error."""
     compression = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
     chunked = ChunkedStreamWriter(wfile)
-    items = _iter_archive_items(root, targets, follow_symlinks=follow_symlinks)
+    archive_items = items if items is not None else _iter_archive_items(root, targets, follow_symlinks=follow_symlinks)
+    zf = zipfile.ZipFile(chunked, mode="w", compression=compression, allowZip64=True)
+    completed = False
     try:
-        with zipfile.ZipFile(chunked, mode="w", compression=compression, allowZip64=True) as zf:
-            for fs_path, arcname, is_dir in items:
-                if is_dir:
-                    try:
-                        mtime = time.localtime(fs_path.stat().st_mtime)[:6]
-                    except OSError:
-                        mtime = (1980, 1, 1, 0, 0, 0)
+        for fs_path, arcname, is_dir in archive_items:
+            if is_dir:
+                mtime = time.localtime(fs_path.stat().st_mtime)[:6]
+                info = zipfile.ZipInfo(arcname, date_time=max(mtime, (1980, 1, 1, 0, 0, 0)))
+                info.external_attr = 0o40755 << 16
+                zf.writestr(info, b"")
+            else:
+                with fs_path.open("rb") as src:
+                    st = os.fstat(src.fileno())
+                    expected = st.st_size
+                    mtime = time.localtime(st.st_mtime)[:6]
                     info = zipfile.ZipInfo(arcname, date_time=max(mtime, (1980, 1, 1, 0, 0, 0)))
-                    info.external_attr = 0o40755 << 16
-                    zf.writestr(info, b"")
-                else:
-                    try:
-                        st = fs_path.stat()
-                        mtime = time.localtime(st.st_mtime)[:6]
-                        info = zipfile.ZipInfo(arcname, date_time=max(mtime, (1980, 1, 1, 0, 0, 0)))
-                        info.compress_type = compression
-                        info.external_attr = (st.st_mode & 0xFFFF) << 16
-                        with fs_path.open("rb") as src, zf.open(info, mode="w", force_zip64=st.st_size >= 2**31) as dst:
-                            while True:
-                                block = src.read(chunk_size)
-                                if not block:
-                                    break
-                                dst.write(block)
-                    except OSError:
-                        continue
-    finally:
+                    info.compress_type = compression
+                    info.external_attr = (st.st_mode & 0xFFFF) << 16
+                    dst = zf.open(info, mode="w", force_zip64=expected >= 2**31)
+                    bytes_read = 0
+                    while True:
+                        block = src.read(chunk_size)
+                        if not block:
+                            break
+                        bytes_read += len(block)
+                        if bytes_read > expected:
+                            raise OSError(f"archive member grew during read: {arcname}")
+                        dst.write(block)
+                    st_after = os.fstat(src.fileno())
+                    if bytes_read != expected or st_after.st_size != expected:
+                        raise OSError(f"archive member size changed during read: {arcname}")
+                    dst.close()
+        zf.close()
+        completed = True
         chunked.finish()
+    except BaseException:
+        chunked.abort()
+        zf.fp = None
+        raise
+    finally:
+        if not completed:
+            chunked.abort()
+            zf.fp = None
 
 
 def stream_tar_archive(
@@ -303,29 +423,54 @@ def stream_tar_archive(
     follow_symlinks: bool = False,
     compress: bool = False,
     chunk_size: int = 512 * 1024,
+    items: list[tuple[Path, str, bool]] | None = None,
 ) -> None:
-    """Stream a TAR (or TAR.GZ) archive directly to wfile using HTTP chunked encoding."""
+    """Stream a TAR (or TAR.GZ) archive; abort without EOF blocks or chunk 0 on any read error."""
     mode = "w|gz" if compress else "w|"
     chunked = ChunkedStreamWriter(wfile)
-    items = _iter_archive_items(root, targets, follow_symlinks=follow_symlinks)
+    archive_items = items if items is not None else _iter_archive_items(root, targets, follow_symlinks=follow_symlinks)
+    tf = tarfile.open(fileobj=chunked, mode=mode)
+    completed = False
     try:
-        with tarfile.open(fileobj=chunked, mode=mode) as tf:
-            for fs_path, arcname, is_dir in items:
-                try:
-                    st = fs_path.stat()
+        for fs_path, arcname, is_dir in archive_items:
+            if is_dir:
+                st = fs_path.stat()
+                tinfo = tarfile.TarInfo(name=arcname.rstrip("/"))
+                tinfo.mtime = int(st.st_mtime)
+                tinfo.mode = st.st_mode & 0o777
+                tinfo.type = tarfile.DIRTYPE
+                tinfo.size = 0
+                tf.addfile(tinfo)
+            else:
+                with fs_path.open("rb") as src:
+                    st = os.fstat(src.fileno())
+                    expected = st.st_size
                     tinfo = tarfile.TarInfo(name=arcname.rstrip("/"))
                     tinfo.mtime = int(st.st_mtime)
                     tinfo.mode = st.st_mode & 0o777
-                    if is_dir:
-                        tinfo.type = tarfile.DIRTYPE
-                        tinfo.size = 0
-                        tf.addfile(tinfo)
-                    else:
-                        tinfo.type = tarfile.REGTYPE
-                        tinfo.size = st.st_size
-                        with fs_path.open("rb") as src:
-                            tf.addfile(tinfo, fileobj=src)
-                except OSError:
-                    continue
-    finally:
+                    tinfo.type = tarfile.REGTYPE
+                    tinfo.size = expected
+                    reader = _ArchiveExactReader(src, expected, arcname)
+                    tf.addfile(tinfo, fileobj=reader)  # type: ignore[arg-type]
+                    reader.verify_complete()
+        tf.close()
+        completed = True
         chunked.finish()
+    except BaseException:
+        chunked.abort()
+        tf.closed = True
+        stream_obj = getattr(tf, "fileobj", None)
+        if stream_obj is not None:
+            stream_obj.closed = True
+            if hasattr(stream_obj, "fileobj"):
+                stream_obj.fileobj = None
+        raise
+    finally:
+        if not completed:
+            chunked.abort()
+            tf.closed = True
+            stream_obj = getattr(tf, "fileobj", None)
+            if stream_obj is not None:
+                stream_obj.closed = True
+                if hasattr(stream_obj, "fileobj"):
+                    stream_obj.fileobj = None

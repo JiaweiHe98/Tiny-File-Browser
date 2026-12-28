@@ -109,9 +109,31 @@ async function recoverDeletedDirectory(missingPath, reqId = null) {
     return null;
 }
 
+let searchTimer = null;
+let searchReqId = 0;
+let searchAbortController = null;
+
+function cancelPendingSearch() {
+    searchReqId += 1;
+    if (searchAbortController) {
+        try { searchAbortController.abort(); } catch (_) {}
+        searchAbortController = null;
+    }
+    state.searchLoading = false;
+    state.searchStale = false;
+    if (el.tableShell) el.tableShell.classList.remove("is-search-stale");
+}
+
 async function loadDirectory(path, { pushHistory = false, preserveScroll = false, includeInfo = false, fromSync = false } = {}) {
     const reqId = (listReqId += 1);
     const scrollTop = preserveScroll ? el.tableWrap.scrollTop : 0;
+    const keepRecursive = Boolean(preserveScroll && state.recursiveSearch && state.filterText.trim());
+    if (!keepRecursive) {
+        cancelPendingSearch();
+    } else {
+        state.searchStale = true;
+        if (el.tableShell) el.tableShell.classList.add("is-search-stale");
+    }
     try {
         const qs = "/_tfb/api/list?path=" + encodeURIComponent(path) + (includeInfo ? "&include_info=1" : "");
         const data = await apiGet(qs);
@@ -124,13 +146,20 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
         state.breadcrumbs = data.breadcrumbs || [];
         state.entries = data.entries || [];
         state.disk = data.disk || null;
-        state.searchEntries = null;
-        state.searchTruncated = false;
+        if (data.watch_backend) state.watchBackend = data.watch_backend;
+        if (data.watch_freshness) {
+            state.watchFreshness = data.watch_freshness === "uncertain" ? "uncertain" : "live";
+            syncStatusBadge();
+        }
+        if (!keepRecursive) {
+            state.searchEntries = null;
+            state.searchTruncated = false;
+        }
 
         if (!preserveScroll) {
             clearSelection();
             state.focusedPath = null;
-        } else {
+        } else if (!keepRecursive) {
             const byPath = new Map(state.entries.map((e) => [e.path, e]));
             for (const p of Array.from(state.selected)) {
                 const fresh = byPath.get(p);
@@ -141,9 +170,14 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
 
         if (fromSync && state.previewEntry) {
             const freshPreview = state.entries.find((e) => e.path === state.previewEntry.path);
-            if (freshPreview && (freshPreview.size !== state.previewEntry.size || freshPreview.mtime !== state.previewEntry.mtime)) {
-                state.previewEntry = freshPreview;
-                _invalidatePreviewCaches?.();
+            if (freshPreview && (freshPreview.rev !== state.previewEntry.rev || freshPreview.size !== state.previewEntry.size || freshPreview.mtime !== state.previewEntry.mtime)) {
+                if (state.previewEditing) {
+                    el.previewNotice.hidden = false;
+                    el.previewNotice.textContent = "File changed on disk \u2014 save will prompt to resolve conflict.";
+                } else {
+                    state.previewEntry = freshPreview;
+                    _invalidatePreviewCaches?.();
+                }
             }
         }
 
@@ -157,9 +191,18 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
         el.tableWrap.scrollTop = preserveScroll ? scrollTop : 0;
         _scheduleScroll?.();
         sendWatch(state.currentPath);
+        if (keepRecursive) {
+            await runRecursiveSearch({ fromRefresh: true });
+        } else if (!preserveScroll && state.recursiveSearch && state.filterText.trim()) {
+            await runRecursiveSearch({ fromRefresh: false });
+        }
         return data;
     } catch (err) {
         if (reqId !== listReqId) return null;
+        if (keepRecursive) {
+            state.searchStale = false;
+            if (el.tableShell) el.tableShell.classList.remove("is-search-stale");
+        }
         if (fromSync && err && (err.status === 404 || /does not exist|not found/i.test(err.message || ""))) {
             return recoverDeletedDirectory(path, reqId);
         }
@@ -168,31 +211,103 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
     }
 }
 
-let searchTimer = null;
-async function runRecursiveSearch() {
+async function runRecursiveSearch({ fromRefresh = false } = {}) {
     const q = state.filterText.trim();
+    const dir = state.currentPath;
+    const showHidden = state.showHidden;
+    const dirGen = listReqId;
+    const reqId = (searchReqId += 1);
+    if (searchAbortController) {
+        try { searchAbortController.abort(); } catch (_) {}
+        searchAbortController = null;
+    }
     if (!state.recursiveSearch || !q) {
         state.searchEntries = null;
         state.searchTruncated = false;
+        state.searchLoading = false;
+        state.searchStale = false;
+        if (el.tableShell) el.tableShell.classList.remove("is-search-stale");
         _renderView();
-        return;
+        syncSelectionDom();
+        return null;
+    }
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    searchAbortController = ctrl;
+    state.searchLoading = true;
+    if (state.searchEntries !== null) {
+        state.searchStale = true;
+        if (el.tableShell) el.tableShell.classList.add("is-search-stale");
+        renderFooter(getVisibleEntries());
     }
     try {
         const data = await apiGet(
-            "/_tfb/api/search?path=" + encodeURIComponent(state.currentPath) + "&q=" + encodeURIComponent(q)
+            "/_tfb/api/search?path=" + encodeURIComponent(dir) +
+            "&q=" + encodeURIComponent(q) +
+            "&include_hidden=" + (showHidden ? "1" : "0"),
+            { signal: ctrl ? ctrl.signal : undefined }
         );
+        if (
+            reqId !== searchReqId ||
+            !state.recursiveSearch ||
+            state.filterText.trim() !== q ||
+            state.currentPath !== dir ||
+            state.showHidden !== showHidden ||
+            listReqId !== dirGen
+        ) {
+            return null;
+        }
+        searchAbortController = null;
         state.searchEntries = data.entries || [];
         state.searchTruncated = Boolean(data.truncated);
+        state.searchLoading = false;
+        state.searchStale = false;
+        if (el.tableShell) el.tableShell.classList.remove("is-search-stale");
+
+        const freshByPath = new Map(state.searchEntries.map((e) => [e.path, e]));
+        const dirByPath = new Map(state.entries.map((e) => [e.path, e]));
+        for (const p of Array.from(state.selected)) {
+            const hit = freshByPath.get(p);
+            if (hit) {
+                state.selectedMeta.set(p, hit);
+            } else if (fromRefresh || !dirByPath.has(p)) {
+                deselectPath(p);
+            }
+        }
         _renderView();
+        syncSelectionDom();
+        return data;
     } catch (err) {
+        if (err && err.name === "AbortError") return null;
+        if (
+            reqId !== searchReqId ||
+            !state.recursiveSearch ||
+            state.filterText.trim() !== q ||
+            state.currentPath !== dir ||
+            state.showHidden !== showHidden ||
+            listReqId !== dirGen
+        ) {
+            return null;
+        }
+        searchAbortController = null;
+        state.searchLoading = false;
+        state.searchStale = false;
+        if (el.tableShell) el.tableShell.classList.remove("is-search-stale");
+        renderFooter(getVisibleEntries());
         toast(err.message, "error");
+        return null;
     }
 }
 
 function getVisibleEntries() {
     let items = state.searchEntries !== null ? state.searchEntries.slice() : state.entries.slice();
     if (!state.showHidden) {
-        items = items.filter((e) => !e.hidden);
+        const basePrefix = state.currentPath === "/" ? "/" : state.currentPath + "/";
+        items = items.filter((e) => {
+            if (e.hidden) return false;
+            const p = String(e.path || "");
+            const rel = p.startsWith(basePrefix) ? p.slice(basePrefix.length) : p.replace(/^\/+/, "");
+            return !rel.split("/").some((seg) => seg.startsWith("."));
+        });
     }
     const needle = state.filterText.trim().toLowerCase();
     if (needle && state.searchEntries === null) {
@@ -360,6 +475,8 @@ function renderFooter(visible) {
         ? `${visible.length} item${visible.length === 1 ? "" : "s"} (${parts.join(", ")})`
         : "0 items";
     if (state.searchTruncated) text += " \u2014 search truncated";
+    if (state.searchStale) text += " \u2014 refreshing...";
+    if (state.watchFreshness === "uncertain") text += " \u2014 freshness uncertain (>2,000 items)";
     footerBaseText = text;
     footerTotalCount = visible.length;
     el.footerStats.textContent = text;
@@ -379,6 +496,7 @@ function updateBulkBar() {
     if (!count) {
         state.bulkSingleFile = null;
         if (el.bulkDiffBtn) el.bulkDiffBtn.hidden = true;
+        if (el.bulkHiddenBadge) el.bulkHiddenBadge.hidden = true;
         _scheduleScroll?.();
         return;
     }
@@ -387,7 +505,10 @@ function updateBulkBar() {
     let fileBytes = 0;
     let unknownCount = 0;
     const regFiles = [];
+    const visibleSet = new Set(getVisibleEntries().map((e) => e.path));
+    let hiddenSel = 0;
     for (const p of state.selected) {
+        if (!visibleSet.has(p)) hiddenSel += 1;
         const item = resolveEntry(p);
         if (isRegularAccessibleFile(item)) regFiles.push(item);
         if (item && item.is_dir) dirCount += 1;
@@ -430,8 +551,22 @@ function updateBulkBar() {
         }
         title = `${summary} \u2014 ${note}`;
     }
+    if (hiddenSel > 0) {
+        title += ` \u00b7 ${hiddenSel} hidden by filter`;
+    }
     el.bulkSummary.textContent = summary;
     el.bulkSummary.title = title;
+    if (el.bulkHiddenBadge) {
+        if (hiddenSel > 0) {
+            el.bulkHiddenBadge.hidden = false;
+            el.bulkHiddenBadge.textContent = `${hiddenSel} hidden by filter`;
+            el.bulkHiddenBadge.title = `${hiddenSel} selected item${hiddenSel === 1 ? "" : "s"} hidden by current filter or dotfiles setting`;
+        } else {
+            el.bulkHiddenBadge.hidden = true;
+            el.bulkHiddenBadge.textContent = "";
+            el.bulkHiddenBadge.title = "";
+        }
+    }
     _updateScroll?.();
 }
 

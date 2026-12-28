@@ -15,6 +15,7 @@ from .http_api_write import _HttpWriteApiMixin
 from .http_base import _HttpBaseMixin
 from .http_transfer import _HttpTransferMixin
 from .http_upload import _HttpUploadMixin
+from .watcher import _WATCH_MAX_ENTRIES
 from .ws import WebSocketClient, read_ws_frame, ws_accept_key
 
 
@@ -26,7 +27,7 @@ class FileBrowserHandler(
     _HttpBaseMixin,
     BaseHTTPRequestHandler,
 ):
-    """HTTP/1.1 handler for Tiny File Browser v2.2.3."""
+    """HTTP/1.1 handler for Tiny File Browser v2.2.4."""
 
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -120,7 +121,7 @@ class FileBrowserHandler(
             return
 
         # Direct filesystem path routing (preserves direct download links & folder SPA URLs)
-        target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+        target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
         if target is None:
             self.send_error_page(HTTPStatus.FORBIDDEN, "Forbidden", "That path is outside the browse root.", head_only=head_only)
             return
@@ -169,7 +170,7 @@ class FileBrowserHandler(
         if parsed.path == f"{INTERNAL_PREFIX}/api/upload":
             raw_dir = query.get("path", ["/"])[0]
             conflict = query.get("conflict", ["rename"])[0]
-            target = resolve_browse_path(self.root, raw_dir, follow_symlinks=self.cfg.follow_symlinks)
+            target = resolve_browse_path(self.root, raw_dir, follow_symlinks=self.cfg.follow_symlinks, encoded=False)
             if target is None:
                 self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
                 return
@@ -204,7 +205,7 @@ class FileBrowserHandler(
         # Legacy v1 POST /<path>?action=upload|rename|delete
         action = query.get("action", [""])[0]
         if action == "upload":
-            target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+            target = resolve_browse_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
             if target is None:
                 self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
                 return
@@ -215,7 +216,7 @@ class FileBrowserHandler(
             self.upload_files(target, conflict=conflict)
             return
 
-        entry = resolve_entry_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks)
+        entry = resolve_entry_path(self.root, parsed.path, follow_symlinks=self.cfg.follow_symlinks, encoded=True)
         if entry is None:
             self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
             return
@@ -227,10 +228,24 @@ class FileBrowserHandler(
             form = self.read_urlencoded_form()
             if form is None:
                 return
-            self._perform_rename(entry, form.get("name", [""])[0])
+            exp_rev = (
+                (form.get("expected_rev", [""])[0] or "").strip()
+                or (query.get("expected_rev", [""])[0] or "").strip()
+                or self.headers.get("If-Match", "").strip()
+            )
+            exp_kind = (
+                (form.get("expected_kind", [""])[0] or "").strip()
+                or (query.get("expected_kind", [""])[0] or "").strip()
+            )
+            self._perform_rename(entry, form.get("name", [""])[0], expected_rev=exp_rev, expected_kind=exp_kind)
             return
         if action == "delete":
-            self._perform_delete([entry])
+            exp_rev = (
+                (query.get("expected_rev", [""])[0] or "").strip()
+                or self.headers.get("If-Match", "").strip()
+            )
+            exp_kind = (query.get("expected_kind", [""])[0] or "").strip()
+            self._perform_delete([entry], expected_specs=[(exp_kind, exp_rev)])
             return
 
         self.send_json({"ok": False, "error": f"unknown action: {action}"}, HTTPStatus.BAD_REQUEST)
@@ -269,7 +284,12 @@ class FileBrowserHandler(
         client = WebSocketClient(self.request)
         if hub is not None:
             hub.add(client)
-        client.send_json({"type": "hello", "version": __version__})
+        client.send_json({
+            "type": "hello",
+            "version": __version__,
+            "watch_backend": watcher.backend if watcher is not None else "none",
+            "watch_entry_limit": _WATCH_MAX_ENTRIES,
+        })
 
         try:
             while not client.closed:
@@ -288,7 +308,9 @@ class FileBrowserHandler(
                     except (ValueError, UnicodeDecodeError):
                         continue
                     if isinstance(msg, dict) and msg.get("type") == "watch":
-                        watcher.set_client_watch(client, str(msg.get("path", "/")))
+                        status = watcher.set_client_watch(client, str(msg.get("path", "/")))
+                        if status is not None and (status.get("freshness") == "uncertain" or bool(msg.get("report_status"))):
+                            client.send_json(status)
         except (OSError, ValueError):
             pass
         finally:

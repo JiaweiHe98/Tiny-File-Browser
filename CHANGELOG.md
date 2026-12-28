@@ -5,6 +5,36 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.4] - 2026-12-27
+
+### Added / Hardened
+- **Content-bound revision tokens & uniform strict preconditions (Workstream 1 — Findings `01`, `02`, `04`, `37`–`40`, `43`–`45`, `R1`):**
+  - Added `v1:file:<dev>:<ino>:<size>:<mtime_ns>:<ctime_ns>:<sha256>` content-bound revision tokens and `lstat`-safe entry revisions across listings, previews, saves, renames, moves, deletes, diffs, and Hex reads.
+  - Enforced strict `428 Precondition Required` when identity/revision preconditions are missing (including whitespace-only `expected_rev`) and `409 Conflict` on mismatch across `/_tfb/api/save`, `/_tfb/api/delete`, `/_tfb/api/rename`, `/_tfb/api/move`, and legacy `POST /<path>?action=rename|delete` (rolled out via staged Waves `1a`–`1d`).
+  - Added `GET /_tfb/api/text?mode=edit` full-file strict UTF-8 fetch up to `2 MiB` (`max_edit_bytes`) so truncated `512 KiB` previews never enter the editor; blocked inline editing through leaf symlinks while preserving symlink-only rename/delete semantics.
+- **Kernel no-clobber publication & safe Text Edit Mode (Workstreams 2–3 — Findings `03`, `05`–`10`, `15`, `20`, `R5`):**
+  - Enforced `O_NOFOLLOW` plus ancestor `(st_dev, st_ino)` checks on saves, kernel no-clobber publication (`renameat2` `RENAME_NOREPLACE` / hard-link fallback) on copy/move/upload, and hard-link sibling rename conflict detection (`409`).
+  - Hardened Text Edit Mode session isolation (`previewSessionId` bumping on Discard during in-flight save, conflict recovery modal, consistent `binary` flag for late NUL bytes, and registered-only staging path suppression in `DirectoryWatcher`).
+- **Atomic 2-pass batch operations, upload reconciliation & fail-loud streaming (Workstreams 4–5 — Findings `11`–`14`, `16`–`19`, `21`–`24`, `34`–`36`, `41`–`42`, `R2`, `R3`):**
+  - Enforced strict POSIX `/` separators in uploads (`X-TFB-Filename`, multipart `filename`, `empty_dirs`), validating every `empty_dirs` entry for literal `\` before mutating disk (`400 Bad Request`).
+  - Hardened `plan_move_operations()` / `plan_copy_operations()` (order-independent overlap, duplicate, and nested-FIFO Pass-1 rejection), `copy_tree_staged()` auto-rename on existing folders, `ChunkedStreamWriter.abort()` fail-loud archive streaming after `preflight_archive_items()`, active-transfer watchdog wrapping (including releasing `_end_transfer()` before archive preflight `403`/`404` and `HEAD` responses), `BrokenPipeError`-safe WS broadcast/accounting in batch `finally:` blocks, target-parent WS broadcasts for nested uploads, and honest `dir_results` rendering on partial `409` responses.
+- **Incremental search, watcher freshness, lossless Diff/patch & 53-bit Hex (Workstreams 6–7 — Findings `25`–`33`, `46`–`47`, `R4`, `R6`):**
+  - Rewrote `search_entries()` to stream `os.scandir()` incrementally with `include_hidden` pruning before `limit` and cooperative soft `max_seconds` deadlines; wired `AbortController` recursive search, WS reconnect reconciliation, and hidden-by-filter disclosures (`#bulk-hidden-badge` sibling pill, Delete confirm hint, Move/Copy picker subtitle).
+  - Forwarded Linux `inotify` events past coarse `("large", ...)` snapshots (`> 2,000` entries) while preserving exact snapshot suppression on smaller directories; surfaced polling `watch_freshness: "uncertain"` via `/_tfb/api/list` and WS `watch_status` (live-refreshed in `set_client_watch()` on same-path re-subscription) and `.sync-status.uncertain`.
+  - Added single-fd diff stability checks, `rev_a`/`rev_b` gap-slice preconditions (`409 file_changed`, matching `v1:file:` 7-colon content revisions), bare `CR` and `lossy_decode` detection, whole-file `verdict` (`"different"` on truncated diffs even when the compared window matches while keeping v2.2.1 window-level `text_identical`), strict `patch_exportable` gating in backend and UI (blocking `ignore_ws`, mismatched/`CR`/`Mixed` EOL, and UTF-8 BOM on either side), `trailing_nl_hunk` (including when `hunks` is non-empty and EOF sits in `gap_after`), lossless unified `.patch` export (per-side EOLs, `\ No newline at end of file`, grouped `-/+`, tab-terminated whitespace paths), and Unicode code-point intraline marks.
+  - Enforced RFC 9110 strong `If-Match` (`412 Precondition Failed` with current `ETag`) on file downloads/previews ahead of `If-None-Match` / `If-Range`, and upgraded Hex Mode to 53-bit-safe dynamic-width offsets, `BigInt`-validated `Go to offset`, and `If-Match`/`ETag` pinning with a `Reload` control.
+
+### Fixed
+- Resolved all Wave 1–3 QA defects (`DEF-v2.2.4-01` through `DEF-v2.2.4-19`) across editor session isolation, hard-link sibling rename, unregistered `.tfb-tmp-*` watcher events, raw-key move preconditions, late-NUL preview flags, `empty_dirs` pre-validation, whitespace `428` preconditions, copy auto-rename, move overlap/duplicate validation, `createEmptyDirs` error payloads, disconnect `active_transfers` leaks, nested-upload broadcasts, Pass-1 nested FIFO copy checks, Diff UI patch-export gating, `gap_after` trailing-NL and `None <-> CRLF` patch round-trips, truncated diff verdicts/UI labels, same-path polling freshness refresh, BOM patch gating, and `>1 MiB` gap-slice `v1:file:` revision checks.
+
+### Governance & Budgets
+- Registered Human-approved bounded budget-ceiling waivers `WAIVER-v2.2.4-01` (`310 / 108 / 58 KiB`) and `WAIVER-v2.2.4-02` (`360 / 124 / 64 KiB` = `368,640 / 126,976 / 65,536 B`) in `docs/waivers.json` and `docs/architecture/budgets.json`, plus `max_values`/`min_values` enforcement in `scripts/check_guardrails.py`.
+- Archived `docs/upgrade-v2.2.3.md` verbatim to `docs/archive/upgrade-v2.2.3.md` and published `docs/upgrade-v2.2.4.md`.
+
+### Tests & Documentation
+- **Independent Test PRs (`test -> dev`, Merge Commit `--no-ff`):** PR `#17` (Wave 1b, `DEF-v2.2.4-01..05`), PR `#18` (Wave 1d, strict `428`/`\` + `DEF-v2.2.4-06..07`), PR `#19` (Wave 2b, `DEF-v2.2.4-08..13` + Witness `23`), and PR `#20` (Wave 3b, `DEF-v2.2.4-14..19` + Witness `47`), expanding the suite to **`193` tests (`41` E2E, `26` framework self-tests, `0 skipped`)**.
+- **Release sync (Phase 6a):** Synchronized `VERSION`, `src/tfb/config.py`, and `src/tfb/http_handler.py` docstring to `2.2.4`; rebuilt `file_browser.py` (`359,765 B` / `351.3 KiB` disk, `7,875` lines, `117,550 B` / `114.8 KiB` `gzip -9` wire; cold shell `59,771 B` / `58.4 KiB` gzipped; plain shell `230,000 B` / `224.6 KiB`); regenerated and visually verified all 4 `1280×800` screenshots in `docs/screenshots/`; updated `README.md`, `docs/design.md`, `docs/architecture/*.md`, and `docs/upgrade-v2.2.4.md`.
+
 ## [2.2.3] - 2026-12-27
 
 ### Changed / Refactored

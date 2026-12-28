@@ -395,20 +395,51 @@ async function submitPicker() {
     pickerState.submitting = true;
     el.pickerSubmitBtn.disabled = true;
     try {
-        const res = await apiPost("/_tfb/api/" + op, {
-            sources: pickerState.paths,
-            destination: dest,
-        });
+        const body = { sources: pickerState.paths, destination: dest };
+        if (op === "move") {
+            const expected = {};
+            for (const item of pickerState.items) {
+                if (item && item.path && (item.kind || item.rev)) {
+                    expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
+                }
+            }
+            body.expected = expected;
+        }
+        const res = await apiPost("/_tfb/api/" + op, body);
         pickerState.submitting = false;
         el.pickerDialog.close();
-        clearSelection();
+        if (Array.isArray(res.results)) applyBatchResults(res.results);
+        else clearSelection();
         const past = op === "move" ? "Moved" : "Copied";
-        toast(`${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`, "ok");
+        let note = `${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`;
+        if (Array.isArray(res.results) && res.results.length === 1 && res.results[0].destination) {
+            const actualName = _pickerBaseName(res.results[0].destination);
+            const origName = _pickerBaseName(res.results[0].source);
+            if (actualName && origName && actualName !== origName) {
+                note = `${note} as "${actualName}"`;
+            }
+        }
+        toast(note, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
         pickerState.submitting = false;
-        setPickerStatus(err.message || "Operation failed", "error");
-        updatePickerFooter(true);
+        const resList = err && err.data && err.data.results;
+        const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+        if (summary && (summary.completed.length || summary.partial.length)) {
+            const doneSet = new Set(summary.completed.map((r) => r.source));
+            pickerState.paths = pickerState.paths.filter((p) => !doneSet.has(p));
+            pickerState.items = pickerState.items.filter((it) => it && !doneSet.has(it.path));
+            const statusMsg = `${summary.completed.length} done${summary.partial.length ? ", " + summary.partial.length + " partial (source kept)" : ""}: ${err.message || "Operation stopped"}`;
+            setPickerStatus(statusMsg, "error");
+            updatePickerFooter(true);
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        } else {
+            setPickerStatus(err.message || "Operation failed", "error");
+            updatePickerFooter(true);
+            if (err && err.status === 409) {
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+            }
+        }
     }
 }
 
@@ -429,7 +460,10 @@ async function moveOrCopyEntries(paths, op) {
     pickerState.submitting = false;
 
     el.pickerTitle.textContent = `${verb} ${paths.length} item${paths.length === 1 ? "" : "s"}`;
-    const namesPreview = paths.length === 1 ? _pickerBaseName(paths[0]) : `${paths.length} selected items`;
+    const visibleSet = new Set(getVisibleEntries().map((e) => e.path));
+    const hiddenCount = paths.filter((p) => !visibleSet.has(p)).length;
+    let namesPreview = paths.length === 1 ? _pickerBaseName(paths[0]) : `${paths.length} selected items`;
+    if (hiddenCount > 0) namesPreview += ` (${hiddenCount} hidden by filter)`;
     el.pickerSubtitle.textContent = namesPreview;
     el.pickerSubtitle.title = namesPreview;
     el.pickerMkdirBtn.hidden = false;

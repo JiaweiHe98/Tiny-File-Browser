@@ -187,6 +187,9 @@ document.addEventListener("drop", async (ev) => {
     if (isInternal && !paths.length && ev.dataTransfer) {
         try { paths = JSON.parse(ev.dataTransfer.getData(TFB_DRAG_MIME) || "[]"); } catch (_) { paths = []; }
     }
+    const dropTarget = dest || state.currentPath;
+    const dropConflict = state.conflictPolicy || "rename";
+    const dropSnapshot = isExt ? snapshotDroppedItems(ev) : null;
     clearDragState();
 
     if (isInternal) {
@@ -198,8 +201,21 @@ document.addEventListener("drop", async (ev) => {
         }
         try {
             const op = copyMode ? "copy" : "move";
-            const res = await apiPost("/_tfb/api/" + op, { sources: paths, destination: dest });
-            if (paths.some((p) => state.selected.has(p))) {
+            const body = { sources: paths, destination: dest };
+            if (!copyMode) {
+                const expected = {};
+                for (const p of paths) {
+                    const item = resolveEntry(p);
+                    if (item && (item.kind || item.rev)) {
+                        expected[p] = { kind: item.kind || "", rev: item.rev || "" };
+                    }
+                }
+                body.expected = expected;
+            }
+            const res = await apiPost("/_tfb/api/" + op, body);
+            if (Array.isArray(res.results)) {
+                applyBatchResults(res.results);
+            } else if (paths.some((p) => state.selected.has(p))) {
                 for (const p of paths) deselectPath(p);
                 syncSelectionDom();
             }
@@ -207,13 +223,23 @@ document.addEventListener("drop", async (ev) => {
             toast(`${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`, "ok");
             await loadDirectory(state.currentPath, { preserveScroll: true });
         } catch (err) {
-            toast(err.message || "Operation failed", "error");
+            const resList = err && err.data && err.data.results;
+            const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+            if (summary && (summary.completed.length || summary.partial.length)) {
+                toast(`${summary.completed.length} done: ${err.message || "Operation stopped"}`, "error");
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+            } else {
+                toast(err.message || "Operation failed", "error");
+                if (err && err.status === 409) {
+                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                }
+            }
         }
         return;
     }
 
-    const { files, emptyDirs } = await collectDroppedItems(ev);
-    uploadQueue(files, emptyDirs, dest || state.currentPath);
+    const { files, emptyDirs, errors } = await collectDroppedEntries(dropSnapshot);
+    uploadQueue(files, emptyDirs, dropTarget, { conflict: dropConflict, enumErrors: errors });
 });
 
 document.addEventListener("dragend", clearDragState);

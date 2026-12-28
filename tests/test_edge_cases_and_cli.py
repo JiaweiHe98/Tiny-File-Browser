@@ -260,6 +260,340 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         self.assertIsNone(BUNDLE.parse_content_type_boundary(""))
         self.assertIsNone(BUNDLE.parse_content_type_boundary("multipart/form-data; charset=utf-8"))
 
+    def test_v224_wave1_dev_bundle_symbol_parity(self) -> None:
+        from tfb import config as tfb_config
+        from tfb import fs as tfb_fs
+
+        expected_save_body = 12 * 1024 * 1024 + 65536
+        self.assertEqual(tfb_config.ServerConfig(root=Path(".")).max_save_body_bytes, expected_save_body)
+        self.assertEqual(BUNDLE.ServerConfig(root=Path(".")).max_save_body_bytes, expected_save_body)
+
+        symbols = (
+            "register_staging_path",
+            "unregister_staging_path",
+            "is_active_staging_path",
+            "make_staging_path",
+            "get_dir_lock",
+            "fsync_file_and_parent",
+            "entry_kind_from_mode",
+            "make_entry_rev",
+            "make_content_rev",
+            "rev_matches_entry",
+            "inspect_text_bytes",
+            "reconstruct_text_bytes",
+            "compute_open_file_sha256",
+            "publish_file_no_clobber",
+            "move_entry_no_clobber",
+        )
+        for name in symbols:
+            self.assertTrue(callable(getattr(tfb_fs, name, None)), f"tfb.fs missing {name}")
+            self.assertTrue(callable(getattr(BUNDLE, name, None)), f"BUNDLE missing {name}")
+
+        sample = b"\xef\xbb\xbfalpha\r\nbeta\r\n"
+        self.assertEqual(tfb_fs.inspect_text_bytes(sample), BUNDLE.inspect_text_bytes(sample))
+        self.assertEqual(
+            tfb_fs.reconstruct_text_bytes("alpha\nbeta\n", eol="CRLF", bom=True),
+            BUNDLE.reconstruct_text_bytes("alpha\nbeta\n", eol="CRLF", bom=True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            f = root / "p.txt"
+            f.write_bytes(b"parity")
+            st = f.lstat()
+            self.assertEqual(tfb_fs.entry_kind_from_mode(st.st_mode), BUNDLE.entry_kind_from_mode(st.st_mode))
+            self.assertEqual(tfb_fs.make_entry_rev(f, st), BUNDLE.make_entry_rev(f, st))
+            self.assertEqual(
+                tfb_fs.make_etag(st, content_sha256="f" * 64),
+                BUNDLE.make_etag(st, content_sha256="f" * 64),
+            )
+            self.assertEqual(
+                tfb_fs.resolve_browse_path(root, "/p.txt", encoded=False),
+                BUNDLE.resolve_browse_path(root, "/p.txt", encoded=False),
+            )
+
+    def test_v224_wave1d_dev_vs_bundle_strict_428_and_backslash_parity(self) -> None:
+        import http.client
+        from tfb import config as tfb_config
+        from tfb import http_handler as tfb_http_handler
+        from tfb import server as tfb_server
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _post(host: str, port: int, path: str, body: bytes | str, headers: dict[str, str]) -> tuple[int, dict[str, object]]:
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                conn.request("POST", path, body=raw, headers=headers)
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                return resp.status, payload
+            finally:
+                conn.close()
+
+        boundary = "PARITYBS"
+        mp_file = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="files"; filename="a\\b.txt"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+            "data\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_dir = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="empty_dirs"\r\n\r\n'
+            '["bad\\\\dir"]\r\n'
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+        requests_matrix: list[tuple[str, str, bytes | str, dict[str, str]]] = [
+            ("save", "/_tfb/api/save", json.dumps({"path": "/a.txt", "content": "x"}), {"Content-Type": "application/json"}),
+            ("rename", "/_tfb/api/rename", json.dumps({"path": "/a.txt", "new_name": "b.txt"}), {"Content-Type": "application/json"}),
+            ("move", "/_tfb/api/move", json.dumps({"sources": ["/a.txt"], "destination": "/dst"}), {"Content-Type": "application/json"}),
+            ("delete", "/_tfb/api/delete", json.dumps({"paths": ["/a.txt"]}), {"Content-Type": "application/json"}),
+            ("legacy_rename", "/a.txt?action=rename", "name=b.txt", {"Content-Type": "application/x-www-form-urlencoded"}),
+            ("legacy_delete", "/a.txt?action=delete", b"", {}),
+            ("upload_raw_bs", "/_tfb/api/upload?path=/", b"bad", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a\\b.txt"}),
+            ("upload_mp_file_bs", "/_tfb/api/upload?path=/", mp_file, mp_hdrs),
+            ("upload_mp_dir_bs", "/_tfb/api/upload?path=/", mp_dir, mp_hdrs),
+        ]
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            root_dev = Path(d_dev).resolve()
+            root_bun = Path(d_bun).resolve()
+            for r in (root_dev, root_bun):
+                (r / "a.txt").write_text("orig", encoding="utf-8")
+                (r / "dst").mkdir()
+
+            dev_hp = _spawn(tfb_config, tfb_server, tfb_http_handler, root_dev)
+            bun_hp = _spawn(BUNDLE, BUNDLE, BUNDLE, root_bun)
+
+            for label, path, body, hdrs in requests_matrix:
+                s_dev, p_dev = _post(dev_hp[0], dev_hp[1], path, body, hdrs)
+                s_bun, p_bun = _post(bun_hp[0], bun_hp[1], path, body, hdrs)
+                self.assertEqual(s_dev, s_bun, f"status drift on {label}: dev={p_dev} bundle={p_bun}")
+                self.assertEqual(p_dev, p_bun, f"payload drift on {label}: dev={p_dev} bundle={p_bun}")
+                expected_status = 400 if label.startswith("upload_") else 428
+                self.assertEqual(s_dev, expected_status, label)
+
+            for r in (root_dev, root_bun):
+                self.assertEqual((r / "a.txt").read_text(encoding="utf-8"), "orig")
+                self.assertEqual(sorted(p.name for p in r.iterdir()), ["a.txt", "dst"])
+                self.assertEqual(list((r / "dst").iterdir()), [])
+
+    def test_v224_wave2_dev_vs_bundle_parity(self) -> None:
+        import http.client
+        from tfb import archive as tfb_archive
+        from tfb import config as tfb_config
+        from tfb import fs as tfb_fs
+        from tfb import http_handler as tfb_http_handler
+        from tfb import http_upload as tfb_http_upload
+        from tfb import server as tfb_server
+
+        for mod, name in (
+            (tfb_fs, "CrossDevicePartialMoveError"),
+            (tfb_fs, "_fs_check_batch_overlaps"),
+            (tfb_fs, "copy_tree_staged"),
+            (tfb_archive, "preflight_archive_items"),
+            (tfb_http_upload, "_HttpPathConflictError"),
+            (tfb_http_upload, "_http_ensure_upload_parent"),
+        ):
+            self.assertTrue(hasattr(mod, name), f"dev module missing {name}")
+            self.assertTrue(hasattr(BUNDLE, name), f"BUNDLE missing {name}")
+        self.assertTrue(callable(getattr(tfb_archive.ChunkedStreamWriter, "abort", None)))
+        self.assertTrue(callable(getattr(BUNDLE.ChunkedStreamWriter, "abort", None)))
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _post(host: str, port: int, path: str, body: bytes | str, headers: dict[str, str]) -> tuple[int, dict[str, object]]:
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                conn.request("POST", path, body=raw, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            root_dev = Path(d_dev).resolve()
+            root_bun = Path(d_bun).resolve()
+            for r in (root_dev, root_bun):
+                (r / "sub").mkdir()
+                (r / "sub" / "child.txt").write_text("c", encoding="utf-8")
+                (r / "blocker").write_text("b", encoding="utf-8")
+                (r / "dest").mkdir()
+                unr = r / "unreadable.txt"
+                unr.write_text("nope", encoding="utf-8")
+                os.chmod(unr, 0o000)
+                self.addCleanup(lambda p=unr: os.chmod(p, 0o644) if p.exists() else None)
+
+            dev_hp = _spawn(tfb_config, tfb_server, tfb_http_handler, root_dev)
+            bun_hp = _spawn(BUNDLE, BUNDLE, BUNDLE, root_bun)
+
+            cases: list[tuple[str, str, bytes | str, dict[str, str], int, str]] = [
+                ("copy_overlap", "/_tfb/api/copy", json.dumps({"sources": ["/sub", "/sub/child.txt"], "destination": "/dest"}), {"Content-Type": "application/json"}, 400, ""),
+                ("upload_path_conflict", "/_tfb/api/upload?path=/&conflict=rename", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "blocker/file.txt"}, 409, "path_conflict"),
+                ("archive_preflight_403", "/_tfb/api/archive", json.dumps({"paths": ["/unreadable.txt"], "format": "zip"}), {"Content-Type": "application/json"}, 403, ""),
+            ]
+            for label, path, body, hdrs, exp_status, exp_code in cases:
+                s_dev, p_dev = _post(dev_hp[0], dev_hp[1], path, body, hdrs)
+                s_bun, p_bun = _post(bun_hp[0], bun_hp[1], path, body, hdrs)
+                self.assertEqual(s_dev, exp_status, f"{label} dev: {p_dev}")
+                self.assertEqual(s_bun, exp_status, f"{label} bundle: {p_bun}")
+                self.assertEqual(p_dev.get("ok"), p_bun.get("ok"), label)
+                if exp_code:
+                    self.assertEqual(p_dev.get("code"), exp_code, label)
+                    self.assertEqual(p_bun.get("code"), exp_code, label)
+
+    def test_v224_wave3_dev_vs_bundle_parity(self) -> None:
+        import http.client
+        from tfb import config as tfb_config
+        from tfb import diff as tfb_diff
+        from tfb import fs as tfb_fs
+        from tfb import http_handler as tfb_http_handler
+        from tfb import server as tfb_server
+        from tfb import watcher as tfb_watcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hd = root / ".hidden"
+            hd.mkdir()
+            (hd / "q_hid.txt").write_text("h", encoding="utf-8")
+            (root / "q_vis.txt").write_text("v", encoding="utf-8")
+            cr_a = root / "cr_a.txt"
+            cr_b = root / "cr_b.txt"
+            cr_a.write_bytes(b"a\rb\r")
+            cr_b.write_bytes(b"a\rc\r")
+            tnl_a = root / "tnl_a.txt"
+            tnl_b = root / "tnl_b.txt"
+            tnl_a.write_bytes(b"one\ntwo\n")
+            tnl_b.write_bytes(b"one\ntwo")
+            lossy_a = root / "lossy_a.txt"
+            lossy_b = root / "lossy_b.txt"
+            lossy_a.write_bytes(b"x\n" * 4200 + b"\xff\xfe\n")
+            lossy_b.write_bytes(b"x\n" * 4200 + b"\xff\xfd\n")
+
+            for inc in (False, True):
+                d_res, d_tr = tfb_fs.search_entries(root, root, "q_", include_hidden=inc)
+                b_res, b_tr = BUNDLE.search_entries(root, root, "q_", include_hidden=inc)
+                self.assertEqual(d_tr, b_tr)
+                self.assertEqual([r["path"] for r in d_res], [r["path"] for r in b_res])
+
+            for pa, pb in ((cr_a, cr_b), (tnl_a, tnl_b), (lossy_a, lossy_b)):
+                dd = tfb_diff.compute_file_diff(root, pa, pb)
+                bd = BUNDLE.compute_file_diff(root, pa, pb)
+                for key in ("verdict", "patch_exportable", "patch_block_reason", "lossy_decode", "trailing_nl_hunk"):
+                    self.assertEqual(dd[key], bd[key], (pa.name, key))
+                self.assertEqual(dd["a"]["eol"], bd["a"]["eol"])
+                self.assertEqual(dd["a"]["rev"], bd["a"]["rev"])
+                self.assertEqual(dd["b"]["rev"], bd["b"]["rev"])
+
+            with self.assertRaises(tfb_diff.DiffFileChangedError):
+                tfb_diff.slice_diff_gap(tnl_a, tnl_b, (0, 1), (0, 1), expected_rev_a="bad")
+            with self.assertRaises(BUNDLE.DiffFileChangedError):
+                BUNDLE.slice_diff_gap(tnl_a, tnl_b, (0, 1), (0, 1), expected_rev_a="bad")
+
+            dw = tfb_watcher.DirectoryWatcher(root, lambda _a, _p: None, force_polling=True)
+            bw = BUNDLE.DirectoryWatcher(root, lambda _a, _p: None, force_polling=True)
+            dw.start()
+            bw.start()
+            try:
+                self.assertEqual(dw.set_client_watch("x", "/"), bw.set_client_watch("x", "/"))
+            finally:
+                dw.stop()
+                bw.stop()
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root_dir: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root_dir, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _get(hp: tuple[str, int], path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection(hp[0], hp[1], timeout=5)
+            try:
+                conn.request("GET", path, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            rd = Path(d_dev).resolve()
+            rb = Path(d_bun).resolve()
+            for r in (rd, rb):
+                (r / ".hid").mkdir()
+                (r / ".hid" / "s_h.txt").write_text("h", encoding="utf-8")
+                (r / "s_v.txt").write_text("hello\nworld\n", encoding="utf-8")
+                (r / "s_w.txt").write_text("hello\nworld\n", encoding="utf-8")
+            dhp = _spawn(tfb_config, tfb_server, tfb_http_handler, rd)
+            bhp = _spawn(BUNDLE, BUNDLE, BUNDLE, rb)
+
+            sd, _, bd = _get(dhp, "/_tfb/api/list?path=/")
+            sb, _, bb = _get(bhp, "/_tfb/api/list?path=/")
+            self.assertEqual((sd, sb), (200, 200))
+            jd, jb = json.loads(bd), json.loads(bb)
+            self.assertEqual(jd["watch_backend"], jb["watch_backend"])
+            self.assertEqual(jd["watch_freshness"], jb["watch_freshness"])
+
+            sd, _, bd = _get(dhp, "/_tfb/api/search?path=/&q=s_&include_hidden=0")
+            sb, _, bb = _get(bhp, "/_tfb/api/search?path=/&q=s_&include_hidden=0")
+            self.assertEqual((sd, sb), (200, 200))
+            self.assertEqual([e["path"] for e in json.loads(bd)["entries"]], [e["path"] for e in json.loads(bb)["entries"]])
+
+            sd, _, bd = _get(dhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt")
+            sb, _, bb = _get(bhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt")
+            self.assertEqual((sd, sb), (200, 200))
+            jdd, jdb = json.loads(bd), json.loads(bb)
+            self.assertEqual(jdd["verdict"], jdb["verdict"])
+            self.assertEqual(jdd["patch_exportable"], jdb["patch_exportable"])
+            self.assertEqual(bool(jdd["a"]["rev"]), bool(jdb["a"]["rev"]))
+
+            sd, _, bd = _get(dhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt&slice_a=0:1&slice_b=0:1&rev_a=stale")
+            sb, _, bb = _get(bhp, "/_tfb/api/diff?a=/s_v.txt&b=/s_w.txt&slice_a=0:1&slice_b=0:1&rev_a=stale")
+            self.assertEqual((sd, sb), (409, 409))
+            self.assertEqual(json.loads(bd)["code"], json.loads(bb)["code"])
+
+            sd, _, _ = _get(dhp, "/_tfb/raw/s_v.txt", headers={"If-Match": '"wrong"'})
+            sb, _, _ = _get(bhp, "/_tfb/raw/s_v.txt", headers={"If-Match": '"wrong"'})
+            self.assertEqual((sd, sb), (412, 412))
+
 
 class ApiErrorAndEdgeCaseTests(ServerCase):
     def test_get_head_direct_file_empty_file_and_errors(self) -> None:
@@ -337,12 +671,22 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("GET", "/_tfb/api/text?path=/missing")[0], 404)
 
         # api/save errors
+        _, _, lst_err = self.json_request("GET", "/_tfb/api/list?path=/")
+        file_entry = next(e for e in lst_err["entries"] if e["name"] == "file.txt")
+        _, _, txt_err = self.json_request("GET", "/_tfb/api/text?path=/file.txt")
         self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/file.txt", "content": 123})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/missing.txt", "content": "x"})[0], 404)
         orig_edit = self.config.max_edit_bytes
         self.config.max_edit_bytes = 5
         try:
-            self.assertEqual(self.json_request("POST", "/_tfb/api/save", {"path": "/file.txt", "content": "0123456789"})[0], 413)
+            self.assertEqual(
+                self.json_request(
+                    "POST",
+                    "/_tfb/api/save",
+                    {"path": "/file.txt", "content": "0123456789", "expected_rev": txt_err["rev"]},
+                )[0],
+                413,
+            )
         finally:
             self.config.max_edit_bytes = orig_edit
 
@@ -351,7 +695,19 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("POST", "/_tfb/api/mkdir", {"path": "/missing", "name": "x"})[0], 404)
         self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/", "new_name": "x"})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/file.txt", "new_name": "a/b"})[0], 400)
-        self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/file.txt", "new_name": "dir1"})[0], 409)
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {
+                    "path": "/file.txt",
+                    "new_name": "dir1",
+                    "expected_rev": file_entry["rev"],
+                    "expected_kind": file_entry["kind"],
+                },
+            )[0],
+            409,
+        )
         self.assertEqual(self.json_request("POST", "/_tfb/api/rename", {"path": "/missing", "new_name": "x"})[0], 404)
         self.assertEqual(self.json_request("POST", "/_tfb/api/delete", {"paths": []})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/delete", {"paths": ["/"]})[0], 400)
@@ -395,11 +751,24 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/"], "destination": "/dest"})[0], 400)
         self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/missing"], "destination": "/dest"})[0], 404)
         self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/plain.txt"], "destination": "/plain.txt"})[0], 400)
+        _, _, mv_lst = self.json_request("GET", "/_tfb/api/list?path=/")
+        mv_by_name = {e["name"]: {"kind": e["kind"], "rev": e["rev"]} for e in mv_lst["entries"]}
         # Moving to same folder is clean no-op
-        s_noop, _h, p_noop = self.json_request("POST", "/_tfb/api/move", {"sources": ["/plain.txt"], "destination": "/"})
+        s_noop, _h, p_noop = self.json_request(
+            "POST",
+            "/_tfb/api/move",
+            {"sources": ["/plain.txt"], "destination": "/", "expected": {"/plain.txt": mv_by_name["plain.txt"]}},
+        )
         self.assertEqual((s_noop, p_noop["count"]), (200, 0))
         # Conflict move
-        self.assertEqual(self.json_request("POST", "/_tfb/api/move", {"sources": ["/src_tree"], "destination": "/dest"})[0], 409)
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/src_tree"], "destination": "/dest", "expected": {"/src_tree": mv_by_name["src_tree"]}},
+            )[0],
+            409,
+        )
 
     def test_upload_edge_cases_and_legacy_upload(self) -> None:
         (self.root / "not_a_dir.txt").write_text("x", encoding="utf-8")

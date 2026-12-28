@@ -4,6 +4,8 @@ const hexState = {
     offset: 0,
     total: 0,
     bytes: null,
+    etag: "",
+    stale: false,
     selAnchor: -1,
     selStart: -1,
     selEnd: -1,
@@ -14,6 +16,7 @@ const hexState = {
     firstBtnEl: null,
     nextBtnEl: null,
     lastBtnEl: null,
+    reloadBtnEl: null,
 };
 
 
@@ -32,6 +35,8 @@ function teardownHexViewer() {
     previewHexReqId += 1;
     hexState.active = false;
     hexState.bytes = null;
+    hexState.etag = "";
+    hexState.stale = false;
     hexState.selAnchor = -1;
     hexState.selStart = -1;
     hexState.selEnd = -1;
@@ -42,11 +47,37 @@ function teardownHexViewer() {
     hexState.firstBtnEl = null;
     hexState.nextBtnEl = null;
     hexState.lastBtnEl = null;
+    hexState.reloadBtnEl = null;
 }
 
 
-function _hex8(num) {
-    return (num >>> 0).toString(16).toUpperCase().padStart(8, "0");
+function _hexOffset(num, minWidth = 8) {
+    const safe = Math.max(0, Math.floor(Number(num) || 0));
+    return safe.toString(16).toUpperCase().padStart(minWidth, "0");
+}
+
+function _parseHexGotoOffset(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return { ok: false, empty: true, value: 0 };
+    if (!/^0x[0-9a-f]+$/i.test(s) && !/^\d+$/.test(s)) {
+        return { ok: false, empty: false, value: 0 };
+    }
+    try {
+        if (typeof BigInt === "function") {
+            const big = BigInt(s);
+            if (big < 0n || big > BigInt(Number.MAX_SAFE_INTEGER)) {
+                return { ok: false, empty: false, value: 0 };
+            }
+            return { ok: true, empty: false, value: Number(big) };
+        }
+    } catch (_) {
+        return { ok: false, empty: false, value: 0 };
+    }
+    const parsed = /^0x/i.test(s) ? parseInt(s, 16) : parseInt(s, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        return { ok: false, empty: false, value: 0 };
+    }
+    return { ok: true, empty: false, value: parsed };
 }
 
 function _hex2(num) {
@@ -117,12 +148,14 @@ function _renderHexBytes(offset, bytes, total) {
     hexState.selStart = -1;
     hexState.selEnd = -1;
 
+    const endOff = Math.max(offset, offset + Math.max(0, bytes.length - 1));
+    const padWidth = Math.max(8, _hexOffset(endOff, 8).length);
+
     if (hexState.rangeInfoEl) {
         if (total === 0) {
             hexState.rangeInfoEl.textContent = "Empty file (0 B)";
         } else {
-            const endOff = Math.max(offset, offset + bytes.length - 1);
-            hexState.rangeInfoEl.textContent = `0x${_hex8(offset)}\u20130x${_hex8(endOff)} / ${humanSize(total)}`;
+            hexState.rangeInfoEl.textContent = `0x${_hexOffset(offset, padWidth)}\u20130x${_hexOffset(endOff, padWidth)} / ${humanSize(total)}`;
         }
     }
     const atStart = offset <= 0;
@@ -148,7 +181,7 @@ function _renderHexBytes(offset, bytes, total) {
         row.className = "hex-row";
         const offSpan = document.createElement("span");
         offSpan.className = "hex-off";
-        offSpan.textContent = _hex8(offset + i);
+        offSpan.textContent = _hexOffset(offset + i, padWidth);
         row.appendChild(offSpan);
 
         const bytesSpan = document.createElement("span");
@@ -180,41 +213,67 @@ function _renderHexBytes(offset, bytes, total) {
     hexState.viewWrapEl.scrollTop = 0;
 }
 
-async function loadHexPage(entry, rawOffset) {
+async function loadHexPage(entry, rawOffset, { resetRev = false } = {}) {
     const reqId = (previewHexReqId += 1);
+    if (resetRev) {
+        hexState.etag = "";
+        hexState.stale = false;
+        el.previewNotice.hidden = true;
+    }
     const totalHint = typeof entry.size === "number" ? Math.max(0, entry.size) : 0;
+    if (totalHint > Number.MAX_SAFE_INTEGER) {
+        toast("File size exceeds JavaScript safe integer range (8 PiB)", "error");
+        return;
+    }
     let offset = Math.max(0, Math.floor(rawOffset || 0));
-    if (totalHint === 0) {
+    if (!Number.isSafeInteger(offset)) {
+        toast("Invalid byte offset (must be 0 to 2^53-1)", "error");
+        return;
+    }
+    if (totalHint === 0 && !resetRev) {
         _renderHexBytes(0, new Uint8Array(0), 0);
         return;
     }
-    if (offset >= totalHint) {
+    if (totalHint > 0 && offset >= totalHint) {
         offset = Math.max(0, Math.floor((totalHint - 1) / HEX_PAGE_SIZE) * HEX_PAGE_SIZE);
     }
-    const end = Math.min(totalHint - 1, offset + HEX_PAGE_SIZE - 1);
+    const end = totalHint > 0 ? Math.min(totalHint - 1, offset + HEX_PAGE_SIZE - 1) : offset + HEX_PAGE_SIZE - 1;
     if (hexState.rangeInfoEl) hexState.rangeInfoEl.textContent = "Loading...";
 
     try {
+        const reqHeaders = {
+            "Range": `bytes=${offset}-${end}`,
+            "X-TFB-Client": CLIENT_ID,
+        };
+        if (hexState.etag && hexState.etag.startsWith('"')) {
+            reqHeaders["If-Match"] = hexState.etag;
+        }
         const resp = await fetch("/_tfb/raw" + entry.href, {
             cache: "no-store",
-            headers: {
-                "Range": `bytes=${offset}-${end}`,
-                "X-TFB-Client": CLIENT_ID,
-            },
+            headers: reqHeaders,
         });
         if (reqId !== previewHexReqId || !hexState.active) return;
+        if (resp.status === 412) {
+            hexState.stale = true;
+            el.previewNotice.hidden = false;
+            el.previewNotice.textContent = "File changed on disk while viewing Hex \u2014 click Reload to view the updated revision.";
+            if (hexState.rangeInfoEl) hexState.rangeInfoEl.textContent = "Revision changed";
+            toast("File changed on disk \u2014 reload Hex viewer", "error");
+            return;
+        }
         if (resp.status === 416) {
             const cr = resp.headers.get("Content-Range") || "";
             const m = cr.match(/\/(\d+)/);
             const total = m ? Number(m[1]) : 0;
             if (total === 0) {
+                entry.size = 0;
                 _renderHexBytes(0, new Uint8Array(0), 0);
                 return;
             }
             const safeOff = Math.max(0, Math.floor((total - 1) / HEX_PAGE_SIZE) * HEX_PAGE_SIZE);
             if (safeOff !== offset) {
                 entry.size = total;
-                loadHexPage(entry, safeOff);
+                loadHexPage(entry, safeOff, { resetRev });
                 return;
             }
             _renderHexBytes(0, new Uint8Array(0), total);
@@ -223,11 +282,29 @@ async function loadHexPage(entry, rawOffset) {
         if (!resp.ok && resp.status !== 206) {
             throw new Error("HTTP " + resp.status);
         }
+        const respEtag = (resp.headers.get("ETag") || "").trim();
+        if (hexState.etag && respEtag !== hexState.etag) {
+            hexState.stale = true;
+            el.previewNotice.hidden = false;
+            el.previewNotice.textContent = "File changed on disk while viewing Hex \u2014 click Reload to view the updated revision.";
+            if (hexState.rangeInfoEl) hexState.rangeInfoEl.textContent = "Revision changed";
+            toast("File changed on disk \u2014 reload Hex viewer", "error");
+            return;
+        }
         const buf = new Uint8Array(await resp.arrayBuffer());
         if (reqId !== previewHexReqId || !hexState.active) return;
+        if (!hexState.etag && respEtag) {
+            if (respEtag.startsWith('"')) {
+                hexState.etag = respEtag;
+            } else {
+                el.previewNotice.hidden = false;
+                el.previewNotice.textContent = "File is changing or has a weak validator \u2014 Hex pages may not reflect one snapshot.";
+            }
+        }
         const cr = resp.headers.get("Content-Range") || "";
         const m = cr.match(/\/(\d+)/);
         const total = m ? Number(m[1]) : Math.max(totalHint, offset + buf.length);
+        entry.size = total;
         _renderHexBytes(offset, buf, total);
     } catch (err) {
         if (reqId !== previewHexReqId || !hexState.active) return;
@@ -286,6 +363,7 @@ function mountHexViewer(entry) {
         const lastOff = total > 0 ? Math.floor((total - 1) / HEX_PAGE_SIZE) * HEX_PAGE_SIZE : 0;
         loadHexPage(entry, lastOff);
     });
+    const reloadBtn = mkBtn("Reload", "Reload from current file revision", () => loadHexPage(entry, 0, { resetRev: true }));
 
     const gotoForm = document.createElement("form");
     gotoForm.className = "hex-goto-form";
@@ -302,16 +380,16 @@ function mountHexViewer(entry) {
     gotoForm.appendChild(gotoBtn);
     gotoForm.addEventListener("submit", (ev) => {
         ev.preventDefault();
-        const raw = gotoInput.value.trim();
-        if (!raw) return;
-        const parsed = /^0x/i.test(raw) ? parseInt(raw, 16) : parseInt(raw, 10);
-        if (!Number.isFinite(parsed) || parsed < 0) {
-            toast("Invalid byte offset", "error");
+        const parsed = _parseHexGotoOffset(gotoInput.value);
+        if (parsed.empty) return;
+        if (!parsed.ok) {
+            toast("Invalid byte offset (must be 0 to 2^53-1)", "error");
             return;
         }
-        loadHexPage(entry, parsed);
+        loadHexPage(entry, parsed.value);
     });
     tb.appendChild(gotoForm);
+    hexState.reloadBtnEl = reloadBtn;
 
     const copyHexBtn = mkBtn("Copy Hex", "Copy selected bytes (or current page)", async () => {
         if (!hexState.bytes || !hexState.bytes.length) return;

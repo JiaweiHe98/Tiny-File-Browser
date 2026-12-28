@@ -32,16 +32,53 @@ async function renameEntry(entry) {
     });
     if (!newName || newName === entry.name) return;
     try {
-        await apiPost("/_tfb/api/rename", { path: entry.path, new_name: newName });
+        await apiPost("/_tfb/api/rename", {
+            path: entry.path,
+            new_name: newName,
+            expected_rev: entry.rev || "",
+            expected_kind: entry.kind || "",
+        });
         toast("Renamed to " + newName, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
         toast(err.message, "error");
+        if (err && err.status === 409) {
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        }
     }
+}
+
+function applyBatchResults(results) {
+    const summary = { completed: [], failed: [], partial: [], unattempted: [] };
+    if (!Array.isArray(results)) return summary;
+    for (const r of results) {
+        if (!r || !r.source) continue;
+        if (r.status === "completed") {
+            deselectPath(r.source);
+            summary.completed.push(r);
+        } else if (r.status === "partial_source_retained") {
+            summary.partial.push(r);
+        } else if (r.status === "unattempted") {
+            summary.unattempted.push(r);
+        } else {
+            summary.failed.push(r);
+        }
+    }
+    syncSelectionDom();
+    return summary;
 }
 
 async function deleteEntries(paths, entryOrLabel) {
     if (!paths.length) return;
+    const expected = {};
+    for (const p of paths) {
+        const item = (paths.length === 1 && entryOrLabel && typeof entryOrLabel === "object")
+            ? entryOrLabel
+            : resolveEntry(p);
+        if (item && (item.kind || item.rev)) {
+            expected[p] = { kind: item.kind || "", rev: item.rev || "" };
+        }
+    }
     let title;
     let message;
     let hint = "This action cannot be undone.";
@@ -79,6 +116,11 @@ async function deleteEntries(paths, entryOrLabel) {
             hint = "Folders will be deleted recursively. This action cannot be undone.";
         }
     }
+    const visibleSet = new Set(getVisibleEntries().map((e) => e.path));
+    const hiddenCount = paths.filter((p) => !visibleSet.has(p)).length;
+    if (hiddenCount > 0) {
+        hint += ` Includes ${hiddenCount} item${hiddenCount === 1 ? "" : "s"} currently hidden by active filters or search.`;
+    }
     const confirmed = await openConfirm({
         title,
         message,
@@ -88,19 +130,46 @@ async function deleteEntries(paths, entryOrLabel) {
     });
     if (!confirmed) return;
     try {
-        const res = await apiPost("/_tfb/api/delete", { paths });
-        for (const p of paths) deselectPath(p);
+        const res = await apiPost("/_tfb/api/delete", { paths, expected });
+        if (Array.isArray(res.results)) applyBatchResults(res.results);
+        else {
+            for (const p of paths) deselectPath(p);
+            syncSelectionDom();
+        }
         toast(`Deleted ${res.deleted} item${res.deleted === 1 ? "" : "s"}`, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
-        toast(err.message, "error");
+        const resList = err && err.data && err.data.results;
+        const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+        if (summary && summary.completed.length) {
+            toast(`${summary.completed.length} deleted, ${err.message || "delete stopped"}`, "error");
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        } else {
+            toast(err.message, "error");
+            if (err && err.status === 409) {
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+            }
+        }
+    }
+}
+
+function cancelBulkZip() {
+    if (state.bulkZipController) {
+        try { state.bulkZipController.abort(); } catch (_) {}
     }
 }
 
 async function downloadBulkZip() {
+    if (state.bulkZipController) {
+        cancelBulkZip();
+        return;
+    }
     const paths = Array.from(state.selected);
     if (!paths.length) return;
-    toast("Streaming ZIP archive...");
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.bulkZipController = ctrl;
+    if (el.bulkZipBtn) el.bulkZipBtn.textContent = "Cancel ZIP";
+    toast("Preparing ZIP archive (click button to cancel)...");
     try {
         const resp = await fetch("/_tfb/api/archive", {
             method: "POST",
@@ -110,6 +179,7 @@ async function downloadBulkZip() {
                 "X-TFB-Client": CLIENT_ID,
             },
             body: JSON.stringify({ paths, format: "zip", compress: false }),
+            signal: ctrl ? ctrl.signal : undefined,
         });
         if (!resp.ok) {
             const err = await resp.json().catch(() => ({}));
@@ -117,7 +187,24 @@ async function downloadBulkZip() {
         }
         const disp = resp.headers.get("Content-Disposition") || "";
         const serverName = parseContentDispositionFilename(disp);
-        const blob = await resp.blob();
+        let blob;
+        if (resp.body && typeof resp.body.getReader === "function") {
+            const reader = resp.body.getReader();
+            const parts = [];
+            let received = 0;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                    parts.push(value);
+                    received += value.byteLength || value.length || 0;
+                    if (el.bulkZipBtn) el.bulkZipBtn.textContent = `Cancel ZIP (${humanSize(received)})`;
+                }
+            }
+            blob = new Blob(parts, { type: "application/zip" });
+        } else {
+            blob = await resp.blob();
+        }
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
@@ -127,7 +214,14 @@ async function downloadBulkZip() {
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (err) {
-        toast(err.message, "error");
+        if (err && err.name === "AbortError") {
+            toast("ZIP download canceled");
+        } else {
+            toast((err && err.message) || "Archive download failed", "error");
+        }
+    } finally {
+        state.bulkZipController = null;
+        updateBulkBar();
     }
 }
 
