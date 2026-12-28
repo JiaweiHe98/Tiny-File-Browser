@@ -329,29 +329,32 @@ class _HttpReadApiMixin:
             content = "\n".join(lines)
         elif not truncated:
             info = inspect_text_bytes(raw)
-            lossy = bool(info["lossy"])
-            bom = bool(info["bom"])
-            eol = str(info["eol"])
-            trailing_nl = bool(info["trailing_nl"])
             sha = hashlib.sha256(raw).hexdigest()
             if not is_leaf_symlink:
                 rev = make_content_rev(st, sha)
                 etag = make_etag(st, content_sha256=sha) if total_size <= _FS_ETAG_HASH_MAX_BYTES else make_etag(st)
-            content = raw.decode("utf-8", errors="replace") if lossy else str(info["text"])
-            if self.cfg.read_only:
-                edit_blocked_reason = "read_only"
-            elif is_leaf_symlink:
-                edit_blocked_reason = "symlink"
-            elif total_size > self.cfg.max_edit_bytes:
-                edit_blocked_reason = "too_large"
-            elif info["raw_binary"]:
+            if info["raw_binary"]:
+                is_binary = True
+                content = ""
                 edit_blocked_reason = "binary"
-            elif lossy:
-                edit_blocked_reason = "lossy_utf8"
-            elif eol == "Mixed":
-                edit_blocked_reason = "mixed_eol"
             else:
-                editable = True
+                lossy = bool(info["lossy"])
+                bom = bool(info["bom"])
+                eol = str(info["eol"])
+                trailing_nl = bool(info["trailing_nl"])
+                content = raw.decode("utf-8", errors="replace") if lossy else str(info["text"])
+                if self.cfg.read_only:
+                    edit_blocked_reason = "read_only"
+                elif is_leaf_symlink:
+                    edit_blocked_reason = "symlink"
+                elif total_size > self.cfg.max_edit_bytes:
+                    edit_blocked_reason = "too_large"
+                elif lossy:
+                    edit_blocked_reason = "lossy_utf8"
+                elif eol == "Mixed":
+                    edit_blocked_reason = "mixed_eol"
+                else:
+                    editable = True
         else:
             content = raw.decode("utf-8", errors="replace")
             if self.cfg.read_only:

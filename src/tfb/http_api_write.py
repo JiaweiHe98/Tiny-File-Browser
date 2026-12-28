@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import stat as _stat
+import unicodedata
 
 from .fs import (
     compute_open_file_sha256,
@@ -291,10 +292,30 @@ class _HttpWriteApiMixin:
             case_only = False
             try:
                 dest_lstat = destination.lstat()
-                if entry.name != destination.name and dest_lstat.st_dev == cur_lstat.st_dev and dest_lstat.st_ino == cur_lstat.st_ino:
-                    case_only = True
-                else:
-                    self.send_json({"ok": False, "error": "a file or folder with that name already exists"}, HTTPStatus.CONFLICT)
+                same_inode = (
+                    entry.name != destination.name
+                    and dest_lstat.st_dev == cur_lstat.st_dev
+                    and dest_lstat.st_ino == cur_lstat.st_ino
+                )
+                if same_inode:
+                    fold_match = (
+                        unicodedata.normalize("NFC", entry.name).casefold()
+                        == unicodedata.normalize("NFC", destination.name).casefold()
+                    )
+                    dest_literal_exists = True
+                    if fold_match:
+                        try:
+                            with os.scandir(entry.parent) as scanner:
+                                dest_literal_exists = any(d.name == destination.name for d in scanner)
+                        except OSError:
+                            dest_literal_exists = True
+                    if fold_match and not dest_literal_exists:
+                        case_only = True
+                if not case_only:
+                    self.send_json(
+                        {"ok": False, "code": "conflict", "error": "a file or folder with that name already exists"},
+                        HTTPStatus.CONFLICT,
+                    )
                     return
             except FileNotFoundError:
                 pass
@@ -308,7 +329,7 @@ class _HttpWriteApiMixin:
                     try:
                         entry.rename(mid)
                         try:
-                            mid.rename(destination)
+                            move_entry_no_clobber(mid, destination)
                         except OSError:
                             mid.rename(entry)
                             raise
@@ -318,7 +339,10 @@ class _HttpWriteApiMixin:
                     move_entry_no_clobber(entry, destination)
                 new_rev = make_entry_rev(destination)
             except FileExistsError:
-                self.send_json({"ok": False, "error": "a file or folder with that name already exists"}, HTTPStatus.CONFLICT)
+                self.send_json(
+                    {"ok": False, "code": "conflict", "error": "a file or folder with that name already exists"},
+                    HTTPStatus.CONFLICT,
+                )
                 return
             except OSError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
@@ -359,13 +383,29 @@ class _HttpWriteApiMixin:
         )
         if err is not None:
             code, message = err
-            self.send_json({"ok": False, "error": message}, HTTPStatus(code))
+            body: dict[str, object] = {"ok": False, "error": message}
+            if code == int(HTTPStatus.CONFLICT):
+                body["code"] = "conflict"
+            self.send_json(body, HTTPStatus(code))
             return
+
+        raw_key_by_display: dict[str, str] = {}
+        for raw in sources_raw:
+            raw_str = str(raw)
+            ent = resolve_entry_path(self.root, raw_str, follow_symlinks=self.cfg.follow_symlinks, encoded=False)
+            if ent is not None:
+                raw_key_by_display[display_path_for(self.root, ent)] = raw_str
 
         if isinstance(expected_map, dict):
             for entry, _target in operations:
                 rel_key = display_path_for(self.root, entry)
                 exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
+                if not exp_kind and not exp_rev:
+                    raw_key = raw_key_by_display.get(rel_key, "")
+                    if raw_key:
+                        exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_key)
+                if not exp_kind and not exp_rev:
+                    exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
                 if not exp_kind and not exp_rev:
                     continue
                 try:
@@ -391,6 +431,7 @@ class _HttpWriteApiMixin:
         moved: list[str] = []
         touched_parents: set[Path] = set()
         error_status: HTTPStatus | None = None
+        error_code = ""
         error_msg = ""
         try:
             for entry, target in operations:
@@ -401,13 +442,17 @@ class _HttpWriteApiMixin:
                 moved.append(display_path_for(self.root, target))
         except FileExistsError as exc:
             error_status = HTTPStatus.CONFLICT
+            error_code = "conflict"
             error_msg = str(exc) or "destination already exists"
         except OSError as exc:
             error_status = HTTPStatus.FORBIDDEN
             error_msg = str(exc)
         finally:
             if error_status is not None:
-                self.send_json({"ok": False, "error": error_msg, "moved": moved, "count": len(moved)}, error_status)
+                err_body: dict[str, object] = {"ok": False, "error": error_msg, "moved": moved, "count": len(moved)}
+                if error_code:
+                    err_body["code"] = error_code
+                self.send_json(err_body, error_status)
             else:
                 self.send_json({"ok": True, "moved": moved, "count": len(moved)})
             if moved:

@@ -461,6 +461,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false } 
 
 async function requestExitPreview(action) {
     if (isPreviewDirty() || state.previewSaveInFlight) {
+        const reqSessionId = state.previewSessionId;
         const name = state.previewEntry ? state.previewEntry.name : "file";
         const inFlightNote = state.previewSaveInFlight
             ? " A save is still in flight and may already be committed on disk."
@@ -475,11 +476,19 @@ async function requestExitPreview(action) {
             cancelText: "Keep editing",
             altDanger: true,
         });
+        if (reqSessionId !== state.previewSessionId) return;
         if (choice === "cancel") return;
         if (choice === "confirm") {
             const saved = await saveTextPreview();
             if (!saved) return;
         } else {
+            state.previewSessionId += 1;
+            state.previewViewReqId += 1;
+            state.previewSaveInFlight = false;
+            state.previewInFlightText = null;
+            state.previewInFlightPromise = null;
+            state.previewQueuedSave = null;
+            el.previewSaveBtn.disabled = false;
             state.previewEditing = false;
             state.previewEditBaseline = "";
             syncPreviewDirtyBadge();
