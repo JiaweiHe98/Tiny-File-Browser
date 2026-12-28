@@ -449,4 +449,271 @@ class FilesystemAndMultipartTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"node failed: stdout={res.stdout!r} stderr={res.stderr!r}")
         self.assertEqual(res.stdout.strip(), "OK")
 
+    def test_v224_wave2_batch_overlaps_copy_tree_staged_and_exdev_helpers(self) -> None:
+        import shutil
+        from tfb import fs as tfb_fs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dir_a = root / "a"
+            sub_a = dir_a / "sub"
+            sub_a.mkdir(parents=True)
+            file_f = sub_a / "f.txt"
+            file_f.write_bytes(b"nested-data")
+            os.chmod(file_f, 0o640)
+            link_to_a = root / "link_to_a"
+            link_to_a.symlink_to(dir_a)
+            sym_in_a = dir_a / "sym.txt"
+            sym_in_a.symlink_to("sub/f.txt")
+            user_tmp = dir_a / ".tfb-tmp-user.txt"
+            user_tmp.write_bytes(b"keep-user-tmp")
+            live_tmp = dir_a / ".tfb-tmp-live-upload"
+            live_tmp.write_bytes(b"partial-upload")
+            fifo_path = root / "pipe_entry"
+            os.mkfifo(fifo_path)
+
+            # 1. _fs_check_batch_overlaps parity across BUNDLE and tfb.fs
+            for mod in (BUNDLE, tfb_fs):
+                err_fwd = mod._fs_check_batch_overlaps([dir_a, file_f], "delete")
+                err_rev = mod._fs_check_batch_overlaps([file_f, dir_a], "delete")
+                self.assertIsNotNone(err_fwd)
+                self.assertIsNotNone(err_rev)
+                self.assertEqual(err_fwd[0], 400)
+                self.assertEqual(err_rev[0], 400)
+
+                err_sym_par = mod._fs_check_batch_overlaps([dir_a, link_to_a / "sub" / "f.txt"], "delete")
+                self.assertIsNotNone(err_sym_par)
+                self.assertEqual(err_sym_par[0], 400)
+
+                err_dup = mod._fs_check_batch_overlaps([file_f, file_f], "copy")
+                self.assertIsNotNone(err_dup)
+                self.assertEqual(err_dup[0], 400)
+
+                err_fifo = mod._fs_check_batch_overlaps([fifo_path], "delete")
+                self.assertIsNotNone(err_fifo)
+                self.assertEqual(err_fifo[0], 400)
+
+                err_missing = mod._fs_check_batch_overlaps([root / "does_not_exist"], "copy")
+                self.assertIsNotNone(err_missing)
+                self.assertEqual(err_missing[0], 404)
+
+                # Symlink to dir + real child inside target is allowed (unlinking symlink doesn't recurse)
+                self.assertIsNone(mod._fs_check_batch_overlaps([link_to_a, file_f], "delete"))
+
+            # 2. copy_tree_staged: preserves mode/symlinks, excludes active staging only, cleans owned staging on error
+            dest_parent = root / "dest_parent"
+            dest_parent.mkdir()
+            preexisting_tmp = dest_parent / ".tfb-tmp-keep"
+            preexisting_tmp.write_bytes(b"do-not-delete")
+
+            BUNDLE.register_staging_path(live_tmp)
+            try:
+                copied = BUNDLE.copy_tree_staged(dir_a, dest_parent, "a", allow_rename=False)
+                self.assertEqual(copied, dest_parent / "a")
+                self.assertEqual((copied / "sub" / "f.txt").read_bytes(), b"nested-data")
+                self.assertEqual((copied / "sub" / "f.txt").stat().st_mode & 0o777, 0o640)
+                self.assertTrue((copied / "sym.txt").is_symlink())
+                self.assertEqual(os.readlink(copied / "sym.txt"), "sub/f.txt")
+                self.assertEqual((copied / ".tfb-tmp-user.txt").read_bytes(), b"keep-user-tmp")
+                self.assertFalse((copied / ".tfb-tmp-live-upload").exists())
+                self.assertEqual(preexisting_tmp.read_bytes(), b"do-not-delete")
+
+                # allow_rename=False raises FileExistsError when target already exists
+                with self.assertRaises(FileExistsError):
+                    BUNDLE.copy_tree_staged(dir_a, dest_parent, "a", allow_rename=False)
+
+                # Nested FIFO rejects before creating staging dir
+                fifo_dir = root / "fifo_dir"
+                fifo_dir.mkdir()
+                os.mkfifo(fifo_dir / "nested_pipe")
+                with self.assertRaises(ValueError):
+                    BUNDLE.copy_tree_staged(fifo_dir, dest_parent, "fifo_dir", allow_rename=False)
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dest_parent.iterdir()))
+
+                # Mid-copy OSError removes ONLY owned staging dir and leaves pre-existing .tfb-tmp-keep intact
+                with mock.patch.object(shutil, "copyfileobj", side_effect=OSError(errno.ENOSPC, "no space left")):
+                    with self.assertRaises(OSError):
+                        BUNDLE.copy_tree_staged(dir_a, dest_parent, "a_fail", allow_rename=False)
+                self.assertFalse((dest_parent / "a_fail").exists())
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dest_parent.iterdir()))
+                self.assertEqual(preexisting_tmp.read_bytes(), b"do-not-delete")
+                self.assertTrue(live_tmp.exists())
+            finally:
+                BUNDLE.unregister_staging_path(live_tmp)
+
+            # 3. Simulated EXDEV cross-device move (file, directory, symlink) — Risk R2
+            exdev_dst = root / "exdev_dst"
+            exdev_dst.mkdir()
+            real_link = os.link
+            real_rename = os.rename
+
+            def _make_exdev_link(src_obj: Path):
+                src_abs = os.path.abspath(str(src_obj))
+
+                def _fake_link(s, d):
+                    if os.path.abspath(str(s)) == src_abs:
+                        raise OSError(errno.EXDEV, "cross-device link")
+                    return real_link(s, d)
+
+                return _fake_link
+
+            def _make_exdev_rename(src_obj: Path):
+                src_abs = os.path.abspath(str(src_obj))
+
+                def _fake_rename(s, d):
+                    if os.path.abspath(str(s)) == src_abs:
+                        raise OSError(errno.EXDEV, "cross-device link")
+                    return real_rename(s, d)
+
+                return _fake_rename
+
+            # 3a. Regular file: write failure rolls back staging and keeps source
+            mv_f = root / "mv_file.bin"
+            mv_f.write_bytes(b"exdev-file-payload")
+            os.chmod(mv_f, 0o644)
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=_make_exdev_link(mv_f)),
+                mock.patch.object(shutil, "copyfileobj", side_effect=OSError(errno.ENOSPC, "disk full")),
+            ):
+                with self.assertRaises(OSError):
+                    BUNDLE.move_entry_no_clobber(mv_f, exdev_dst / "mv_file.bin")
+            self.assertEqual(mv_f.read_bytes(), b"exdev-file-payload")
+            self.assertFalse((exdev_dst / "mv_file.bin").exists())
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in exdev_dst.iterdir()))
+
+            # 3b. Regular file: source unlink failure raises CrossDevicePartialMoveError with both intact
+            real_unlink = Path.unlink
+
+            def _fail_src_unlink(self_path: Path, missing_ok: bool = False):
+                if self_path == mv_f:
+                    raise PermissionError("cannot unlink source")
+                return real_unlink(self_path, missing_ok=missing_ok)
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=_make_exdev_link(mv_f)),
+                mock.patch.object(Path, "unlink", _fail_src_unlink),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_f:
+                    BUNDLE.move_entry_no_clobber(mv_f, exdev_dst / "mv_file.bin")
+            self.assertEqual(ctx_f.exception.source, mv_f)
+            self.assertEqual(ctx_f.exception.destination, exdev_dst / "mv_file.bin")
+            self.assertEqual(mv_f.read_bytes(), b"exdev-file-payload")
+            self.assertEqual((exdev_dst / "mv_file.bin").read_bytes(), b"exdev-file-payload")
+            self.assertEqual((exdev_dst / "mv_file.bin").stat().st_mode & 0o777, 0o644)
+
+            # 3c. Regular file: happy path EXDEV
+            mv_f2 = root / "mv_file2.bin"
+            mv_f2.write_bytes(b"exdev-ok")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=_make_exdev_link(mv_f2)),
+            ):
+                BUNDLE.move_entry_no_clobber(mv_f2, exdev_dst / "mv_file2.bin")
+            self.assertFalse(mv_f2.exists())
+            self.assertEqual((exdev_dst / "mv_file2.bin").read_bytes(), b"exdev-ok")
+
+            # 3d. Directory EXDEV: rmtree failure raises CrossDevicePartialMoveError, then happy path succeeds
+            mv_d = root / "mv_dir"
+            mv_d.mkdir()
+            (mv_d / "inner.txt").write_bytes(b"dir-bytes")
+            real_rmtree = shutil.rmtree
+
+            def _fail_src_rmtree(path_obj, *args, **kwargs):
+                if Path(path_obj) == mv_d:
+                    raise PermissionError("cannot remove source dir")
+                return real_rmtree(path_obj, *args, **kwargs)
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_d)),
+                mock.patch.object(shutil, "rmtree", side_effect=_fail_src_rmtree),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError):
+                    BUNDLE.move_entry_no_clobber(mv_d, exdev_dst / "mv_dir_partial")
+            self.assertEqual((mv_d / "inner.txt").read_bytes(), b"dir-bytes")
+            self.assertEqual((exdev_dst / "mv_dir_partial" / "inner.txt").read_bytes(), b"dir-bytes")
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_d)),
+            ):
+                BUNDLE.move_entry_no_clobber(mv_d, exdev_dst / "mv_dir_ok")
+            self.assertFalse(mv_d.exists())
+            self.assertEqual((exdev_dst / "mv_dir_ok" / "inner.txt").read_bytes(), b"dir-bytes")
+
+            # 3e. Symlink EXDEV: partial source retained + happy path
+            mv_s = root / "mv_sym"
+            mv_s.symlink_to("exdev-target")
+
+            def _fail_sym_unlink(self_path: Path, missing_ok: bool = False):
+                if self_path == mv_s:
+                    raise PermissionError("cannot unlink symlink")
+                return real_unlink(self_path, missing_ok=missing_ok)
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_s)),
+                mock.patch.object(Path, "unlink", _fail_sym_unlink),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError):
+                    BUNDLE.move_entry_no_clobber(mv_s, exdev_dst / "mv_sym_partial")
+            self.assertTrue(mv_s.is_symlink())
+            self.assertEqual(os.readlink(exdev_dst / "mv_sym_partial"), "exdev-target")
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_s)),
+            ):
+                BUNDLE.move_entry_no_clobber(mv_s, exdev_dst / "mv_sym_ok")
+            self.assertFalse(mv_s.is_symlink())
+            self.assertEqual(os.readlink(exdev_dst / "mv_sym_ok"), "exdev-target")
+
+    def test_v224_defect_copy_tree_staged_allow_rename_existing_dest(self) -> None:
+        # DEF-v2.2.4-08: copy_tree_staged(allow_rename=True) must handle EEXIST from renameat2(RENAME_NOREPLACE)
+        # by advancing to the next " (n)" candidate instead of raising FileExistsError.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "myfolder"
+            src.mkdir()
+            (src / "a.txt").write_text("hello", encoding="utf-8")
+
+            copied = BUNDLE.copy_tree_staged(src, root, "myfolder", allow_rename=True)
+            self.assertEqual(copied, root / "myfolder (1)")
+            self.assertEqual((copied / "a.txt").read_text(encoding="utf-8"), "hello")
+            self.assertEqual((src / "a.txt").read_text(encoding="utf-8"), "hello")
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
+
+    def test_v224_defect_plan_move_overlaps_and_duplicates_order_independent(self) -> None:
+        # DEF-v2.2.4-09: plan_move_operations must reject overlaps (even when parent is already in dest),
+        # exact duplicates (with 400, even when already in dest), and unsupported entry types before filtering no-ops.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            d = root / "dir"
+            d.mkdir()
+            (d / "child.txt").write_text("child", encoding="utf-8")
+            (root / "dup.txt").write_text("dup", encoding="utf-8")
+            dest = root / "dest"
+            dest.mkdir()
+            os.mkfifo(root / "pipe")
+
+            for sources in (["/dir", "/dir/child.txt"], ["/dir/child.txt", "/dir"]):
+                ops, err = BUNDLE.plan_move_operations(root, root, sources)
+                self.assertEqual(ops, [], f"expected empty ops for overlap {sources}")
+                self.assertIsNotNone(err, f"expected 400 error for overlap {sources}")
+                self.assertEqual(err[0], 400, f"expected 400 for overlap {sources}, got {err}")
+
+            for dst in (dest, root):
+                ops, err = BUNDLE.plan_move_operations(root, dst, ["/dup.txt", "/dup.txt"])
+                self.assertEqual(ops, [], f"expected empty ops for duplicate move into {dst}")
+                self.assertIsNotNone(err, f"expected 400 error for duplicate move into {dst}")
+                self.assertEqual(err[0], 400, f"expected 400 for duplicate move into {dst}, got {err}")
+
+            ops_fifo, err_fifo = BUNDLE.plan_move_operations(root, root, ["/pipe"])
+            self.assertEqual(ops_fifo, [])
+            self.assertIsNotNone(err_fifo)
+            self.assertEqual(err_fifo[0], 400, f"expected 400 for FIFO move into root, got {err_fifo}")
+
+
 

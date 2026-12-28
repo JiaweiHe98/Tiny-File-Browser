@@ -715,3 +715,285 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertTrue(ro_page.locator("#new-folder-btn").is_hidden())
         self.assertTrue(ro_page.locator("#bulk-delete-btn").is_hidden())
 
+    def test_v224_wave2_e2e_batch_reconcile_cancel_upload_enum_errors_and_mobile(self) -> None:
+        import json
+        from urllib.parse import parse_qs, urlsplit
+
+        root = self._make_temp_dir()
+        del_ok = root / "del_ok.txt"
+        del_ok.write_text("ok", encoding="utf-8")
+        del_stale = root / "del_stale.txt"
+        del_stale.write_text("stale", encoding="utf-8")
+        (root / "dup_file.txt").write_text("orig-dup", encoding="utf-8")
+        dest = root / "dest"
+        dest.mkdir()
+        (dest / "dup_file.txt").write_text("existing-dup", encoding="utf-8")
+        (root / "sub").mkdir()
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Partial bulk delete reconciliation (Finding 13): completed deselected, failed remains selected
+        def _partial_delete_route(route) -> None:
+            del_ok.unlink(missing_ok=True)
+            route.fulfill(
+                status=409,
+                content_type="application/json",
+                body=json.dumps({
+                    "ok": False,
+                    "code": "conflict",
+                    "deleted": 1,
+                    "error": "'del_stale.txt' changed on disk; delete aborted",
+                    "results": [
+                        {"source": "/del_ok.txt", "status": "completed"},
+                        {"source": "/del_stale.txt", "status": "failed", "error": "changed on disk"},
+                    ],
+                }),
+            )
+
+        page.route("**/_tfb/api/delete", _partial_delete_route)
+        page.locator('input[aria-label="Select del_ok.txt"]').click()
+        page.locator('input[aria-label="Select del_stale.txt"]').click()
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+        page.wait_for_selector("#toast-container .toast:has-text('1 deleted')")
+        page.wait_for_function("() => !document.querySelector('.name-link[title=\"del_ok.txt\"]')")
+        self.assertTrue(page.locator('input[aria-label="Select del_stale.txt"]').is_checked())
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        page.unroute("**/_tfb/api/delete", _partial_delete_route)
+        page.click("#bulk-clear-btn")
+
+        # 2. Picker single-item auto-rename toast (Finding 13)
+        page.click('button[aria-label="Actions for dup_file.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        page.locator('.picker-row[data-path="/dest"]').click()
+        page.click("#picker-submit-btn")
+        page.wait_for_function("() => !document.getElementById('picker-dialog').open")
+        page.wait_for_selector('#toast-container .toast:has-text(\'Copied 1 item to /dest as "dup_file (1).txt"\')')
+        self.assertEqual((dest / "dup_file (1).txt").read_text(encoding="utf-8"), "orig-dup")
+
+        # 3. Auto-renamed upload status row (Finding 42)
+        page.set_input_files("#file-input", [{"name": "dup_file.txt", "mimeType": "text/plain", "buffer": b"new-dup"}])
+        page.wait_for_selector('#upload-status[data-state="done"]')
+        page.wait_for_selector('#upload-results:has-text("Saved as dup_file (1).txt")')
+        page.click("#close-upload-status")
+
+        # 4. Honest upload cancellation (Finding 42): in-flight -> Outcome uncertain, queued -> Canceled (not sent)
+        page.evaluate(
+            """() => {
+                window.__holdUploads = true;
+                window.__origXhrSend = XMLHttpRequest.prototype.send;
+                window.__origXhrAbort = XMLHttpRequest.prototype.abort;
+                window.__heldUploadCount = 0;
+                XMLHttpRequest.prototype.send = function(body) {
+                    if (window.__holdUploads) {
+                        window.__heldUploadCount += 1;
+                        this.__heldFake = true;
+                        this.upload.dispatchEvent(new Event("loadstart"));
+                        this.upload.dispatchEvent(new ProgressEvent("progress", { loaded: 5, total: 10 }));
+                        return;
+                    }
+                    return window.__origXhrSend.call(this, body);
+                };
+                XMLHttpRequest.prototype.abort = function() {
+                    if (this.__heldFake) {
+                        this.__heldFake = false;
+                        this.dispatchEvent(new ProgressEvent("abort"));
+                        return;
+                    }
+                    return window.__origXhrAbort.call(this);
+                };
+            }"""
+        )
+        page.set_input_files(
+            "#file-input",
+            [
+                {"name": "q1.txt", "mimeType": "text/plain", "buffer": b"0123456789"},
+                {"name": "q2.txt", "mimeType": "text/plain", "buffer": b"0123456789"},
+                {"name": "q3.txt", "mimeType": "text/plain", "buffer": b"0123456789"},
+            ],
+        )
+        page.wait_for_function("() => window.__heldUploadCount === 2")
+        page.click("#cancel-upload-btn")
+        page.wait_for_selector('#upload-status[data-state="warn"]')
+        results_text = page.locator("#upload-results").text_content() or ""
+        self.assertEqual(results_text.count("Outcome uncertain"), 2, results_text)
+        self.assertEqual(results_text.count("Canceled (not sent)"), 1, results_text)
+        self.assertIn("2 outcome uncertain", page.locator("#upload-label").text_content() or "")
+        page.evaluate(
+            "() => { window.__holdUploads = false; XMLHttpRequest.prototype.send = window.__origXhrSend; XMLHttpRequest.prototype.abort = window.__origXhrAbort; }"
+        )
+        page.click("#close-upload-status")
+
+        # 5. Drop enumeration errors surfaced with path and reason (Finding 17)
+        page.evaluate(
+            """() => {
+                const ev = new Event("drop", { bubbles: true, cancelable: true });
+                Object.defineProperty(ev, "dataTransfer", {
+                    value: {
+                        types: ["Files"],
+                        files: [],
+                        items: [
+                            {
+                                webkitGetAsEntry: () => ({
+                                    isFile: false,
+                                    isDirectory: true,
+                                    name: "bad_dir",
+                                    createReader: () => ({
+                                        readEntries: (_ok, err) => err({ message: "Incomplete folder read" }),
+                                    }),
+                                }),
+                            },
+                            {
+                                webkitGetAsEntry: () => ({
+                                    isFile: true,
+                                    isDirectory: false,
+                                    name: "bad_file.txt",
+                                    file: (_ok, err) => err({ message: "Unreadable file" }),
+                                }),
+                            },
+                        ],
+                    },
+                });
+                document.dispatchEvent(ev);
+            }"""
+        )
+        page.wait_for_selector('#upload-status[data-state="error"]')
+        err_text = page.locator("#upload-results").text_content() or ""
+        self.assertIn("bad_dir", err_text)
+        self.assertIn("Incomplete folder read", err_text)
+        self.assertIn("bad_file.txt", err_text)
+        self.assertIn("Unreadable file", err_text)
+        page.click("#close-upload-status")
+
+        # 6. Synchronous drop snapshot isolates target dir and conflict policy across navigation (Finding 41)
+        upload_urls: list[str] = []
+
+        def _record_upload(route) -> None:
+            upload_urls.append(route.request.url)
+            route.continue_()
+
+        page.route("**/_tfb/api/upload*", _record_upload)
+        page.click("#conflict-trigger")
+        page.locator('#conflict-panel [data-value="skip"]').click()
+        page.evaluate(
+            """() => {
+                const ev = new Event("drop", { bubbles: true, cancelable: true });
+                Object.defineProperty(ev, "dataTransfer", {
+                    value: {
+                        types: ["Files"],
+                        files: [],
+                        items: [
+                            {
+                                webkitGetAsEntry: () => ({
+                                    isFile: false,
+                                    isDirectory: true,
+                                    name: "snap_dir",
+                                    createReader: () => {
+                                        let called = false;
+                                        return {
+                                            readEntries: (ok) => {
+                                                if (called) { ok([]); return; }
+                                                called = true;
+                                                window.__resolveDelayedDrop = () => ok([{
+                                                    isFile: true,
+                                                    isDirectory: false,
+                                                    name: "delayed.txt",
+                                                    file: (fok) => fok(new File(["snap-data"], "delayed.txt", { type: "text/plain" })),
+                                                }]);
+                                            },
+                                        };
+                                    },
+                                }),
+                            },
+                        ],
+                    },
+                });
+                document.dispatchEvent(ev);
+            }"""
+        )
+        page.wait_for_function("() => typeof window.__resolveDelayedDrop === 'function'")
+        page.locator('.name-link[title="sub"]').dblclick()
+        page.wait_for_function("() => window.location.pathname === '/sub'")
+        page.click("#conflict-trigger")
+        page.locator('#conflict-panel [data-value="overwrite"]').click()
+        page.evaluate("() => window.__resolveDelayedDrop()")
+        page.wait_for_selector('#upload-status[data-state="done"]')
+        page.wait_for_selector('#upload-results:has-text("snap_dir/delayed.txt")')
+        self.assertTrue((root / "snap_dir" / "delayed.txt").is_file())
+        self.assertFalse((root / "sub" / "snap_dir").exists())
+        self.assertTrue(upload_urls, "expected upload URL to be captured")
+        qs = parse_qs(urlsplit(upload_urls[-1]).query)
+        self.assertEqual(qs.get("path"), ["/"])
+        self.assertEqual(qs.get("conflict"), ["skip"])
+        page.unroute("**/_tfb/api/upload*", _record_upload)
+
+        # 7. Mobile (360x640, Dark, reduced_motion="reduce"): zero horizontal overflow with upload dock & picker open
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.set_input_files("#file-input", [{"name": "mob_ok.txt", "mimeType": "text/plain", "buffer": b"m"}])
+        mob.wait_for_selector('#upload-status[data-state="done"]')
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click('button[aria-label="Actions for dup_file.txt"]')
+        mob.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        mob.wait_for_selector("#picker-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+    def test_v224_defect_e2e_empty_dirs_partial_409_must_render_dir_results(self) -> None:
+        # DEF-v2.2.4-10: createEmptyDirs() in uploads-queue.js drops err.data on non-OK HTTP responses,
+        # so partial dir_results from a 409 path_conflict render all 3 folders as failed instead of
+        # created / failed / unattempted.
+        root = self._make_temp_dir()
+        (root / "blocker").write_text("file-blocking-dir", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.evaluate(
+            """() => {
+                const mkEmptyDir = (name) => ({
+                    isFile: false,
+                    isDirectory: true,
+                    name,
+                    createReader: () => ({ readEntries: (ok) => ok([]) }),
+                });
+                const ev = new Event("drop", { bubbles: true, cancelable: true });
+                Object.defineProperty(ev, "dataTransfer", {
+                    value: {
+                        types: ["Files"],
+                        files: [],
+                        items: [
+                            { webkitGetAsEntry: () => mkEmptyDir("ok_new_dir") },
+                            { webkitGetAsEntry: () => mkEmptyDir("blocker") },
+                            { webkitGetAsEntry: () => mkEmptyDir("later_dir") },
+                        ],
+                    },
+                });
+                document.dispatchEvent(ev);
+            }"""
+        )
+        page.wait_for_selector('#upload-status[data-state="error"]')
+        rows = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                name: li.children[0]?.textContent || '',
+                status: li.children[1]?.textContent || '',
+                cls: li.children[1]?.className || '',
+            }))"""
+        )
+        by_name = {r["name"]: r for r in rows}
+        self.assertEqual(by_name["ok_new_dir"]["status"], "Folder created", f"rows={rows}")
+        self.assertEqual(by_name["blocker"]["cls"], "status-err", f"rows={rows}")
+        self.assertEqual(by_name["later_dir"]["status"], "Unattempted", f"rows={rows}")
+        label = page.locator("#upload-label").text_content() or ""
+        self.assertIn("1 empty folder", label)
+        self.assertIn("1 failed", label)
+
+

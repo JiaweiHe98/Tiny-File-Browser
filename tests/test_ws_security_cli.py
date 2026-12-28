@@ -231,6 +231,141 @@ class NetworkCliAndBundleTests(unittest.TestCase):
         self.assertEqual(stdin_run.returncode, 0)
         self.assertIn(f"Tiny File Browser {BUNDLE.__version__}".encode("utf-8"), stdin_run.stdout)
 
+    def test_v224_wave2_idle_watchdog_respects_active_transfers_for_mutations_skip_and_archive(self) -> None:
+        import http.client
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "existing.txt").write_bytes(b"keep-me")
+            (root / "copy_src.txt").write_bytes(b"copy-me")
+            (root / "arc_src.txt").write_bytes(b"archive-me")
+            (root / "dest").mkdir()
+
+            cfg = BUNDLE.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                BUNDLE.start_idle_watchdog(srv, timeout_seconds=0.45)
+
+                # 1. Raw conflict=skip body drain held > idle timeout
+                sock = socket.create_connection((host, port), timeout=5)
+                try:
+                    hdr = (
+                        "POST /_tfb/api/upload?path=/&conflict=skip HTTP/1.1\r\n"
+                        f"Host: {host}:{port}\r\n"
+                        "Content-Type: application/octet-stream\r\n"
+                        "X-TFB-Filename: existing.txt\r\n"
+                        "Content-Length: 2048\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(hdr + (b"X" * 512))
+                    deadline = time.monotonic() + 2.0
+                    while srv.active_transfers < 1 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertGreaterEqual(srv.active_transfers, 1)
+                    time.sleep(0.8)
+                    self.assertTrue(t.is_alive(), "idle watchdog stopped server during conflict=skip drain")
+                    sock.sendall(b"X" * 1536)
+                    resp = bytearray()
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        resp.extend(chunk)
+                    self.assertIn(b"200 OK", bytes(resp).splitlines()[0])
+                finally:
+                    sock.close()
+
+                # 2. POST /_tfb/api/archive preflight held > idle timeout
+                arc_entered = threading.Event()
+                arc_release = threading.Event()
+                real_preflight = BUNDLE.preflight_archive_items
+                arc_result: list[int] = []
+
+                def _hold_preflight(*args, **kwargs):
+                    arc_entered.set()
+                    arc_release.wait(2.0)
+                    return real_preflight(*args, **kwargs)
+
+                def _run_arc() -> None:
+                    conn = http.client.HTTPConnection(host, port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/_tfb/api/archive",
+                            body=json.dumps({"paths": ["/arc_src.txt"], "format": "zip"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                        )
+                        r = conn.getresponse()
+                        r.read()
+                        arc_result.append(r.status)
+                    finally:
+                        conn.close()
+
+                with mock.patch.object(BUNDLE, "preflight_archive_items", side_effect=_hold_preflight):
+                    req_t = threading.Thread(target=_run_arc, daemon=True)
+                    req_t.start()
+                    self.assertTrue(arc_entered.wait(2.0))
+                    self.assertGreaterEqual(srv.active_transfers, 1)
+                    time.sleep(0.8)
+                    self.assertTrue(t.is_alive(), "idle watchdog stopped server during archive preflight")
+                    arc_release.set()
+                    req_t.join(timeout=3.0)
+                self.assertEqual(arc_result, [200])
+
+                # 3. POST /_tfb/api/copy held > idle timeout
+                cp_entered = threading.Event()
+                cp_release = threading.Event()
+                real_pub = BUNDLE.publish_file_no_clobber
+                cp_result: list[int] = []
+
+                def _hold_pub(tmp_p: Path, dst_p: Path, conflict: str = "rename"):
+                    cp_entered.set()
+                    cp_release.wait(2.0)
+                    return real_pub(tmp_p, dst_p, conflict=conflict)
+
+                def _run_copy() -> None:
+                    conn = http.client.HTTPConnection(host, port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/_tfb/api/copy",
+                            body=json.dumps({"sources": ["/copy_src.txt"], "destination": "/dest"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                        )
+                        r = conn.getresponse()
+                        r.read()
+                        cp_result.append(r.status)
+                    finally:
+                        conn.close()
+
+                with mock.patch.object(BUNDLE, "publish_file_no_clobber", side_effect=_hold_pub):
+                    req_t = threading.Thread(target=_run_copy, daemon=True)
+                    req_t.start()
+                    self.assertTrue(cp_entered.wait(2.0))
+                    self.assertGreaterEqual(srv.active_transfers, 1)
+                    time.sleep(0.8)
+                    self.assertTrue(t.is_alive(), "idle watchdog stopped server during copy mutation")
+                    cp_release.set()
+                    req_t.join(timeout=3.0)
+                self.assertEqual(cp_result, [200])
+
+                # Once idle, watchdog shuts down the server cleanly
+                idle_deadline = time.monotonic() + 2.0
+                while srv.active_transfers != 0 and time.monotonic() < idle_deadline:
+                    time.sleep(0.01)
+                self.assertEqual(srv.active_transfers, 0)
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive(), "server did not shut down once idle after transfers completed")
+            finally:
+                if t.is_alive():
+                    srv.shutdown()
+                    t.join(timeout=2.0)
+                srv.server_close()
+
 
 class DirectoryWatcherAndExifGuardsTests(unittest.TestCase):
     def _wait_for_event(self, events: list[tuple[str, str]], predicate, timeout: float = 3.0) -> bool:
@@ -724,4 +859,71 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
 
             self.assertEqual((root / "hello.txt").read_text(encoding="utf-8"), "keep-intact")
             self.assertEqual(list((root / "sub").iterdir()), [])
+
+    def test_v224_wave2_security_precedence_for_archive_preflight_and_batch_errors(self) -> None:
+        import os
+
+        tok = "wave2-sec-matrix-tok"
+        auth_hdr = {"Authorization": f"Bearer {tok}"}
+        wrong_auth_hdr = {"Authorization": "Bearer wrong-token"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "ok.txt").write_text("readable", encoding="utf-8")
+            (root / "blocker").write_text("file-not-dir", encoding="utf-8")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "child.txt").write_text("nested", encoding="utf-8")
+            (root / "dest").mkdir()
+            unr = root / "locked.txt"
+            unr.write_text("secret", encoding="utf-8")
+            os.chmod(unr, 0o000)
+            self.addCleanup(lambda: os.chmod(unr, 0o644) if unr.exists() else None)
+
+            mutating_cases: list[tuple[str, str, bytes | str, dict[str, str], int]] = [
+                ("/_tfb/api/copy", "copy overlap", json.dumps({"sources": ["/sub", "/sub/child.txt"], "destination": "/dest"}), {"Content-Type": "application/json"}, 400),
+                ("/_tfb/api/delete", "delete overlap", json.dumps({"paths": ["/sub", "/sub/child.txt"]}), {"Content-Type": "application/json"}, 400),
+                ("/_tfb/api/move", "move overlap", json.dumps({"sources": ["/sub", "/sub/child.txt"], "destination": "/dest"}), {"Content-Type": "application/json"}, 400),
+                ("/_tfb/api/upload?path=/&conflict=rename", "upload path_conflict", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "blocker/a.txt"}, 409),
+            ]
+            archive_cases: list[tuple[str, str, bytes | str, dict[str, str], int]] = [
+                ("/_tfb/api/archive", "archive ok", json.dumps({"paths": ["/ok.txt"], "format": "zip"}), {"Content-Type": "application/json"}, 200),
+                ("/_tfb/api/archive", "archive missing", json.dumps({"paths": ["/nope.txt"], "format": "zip"}), {"Content-Type": "application/json"}, 404),
+                ("/_tfb/api/archive", "archive unreadable", json.dumps({"paths": ["/locked.txt"], "format": "zip"}), {"Content-Type": "application/json"}, 403),
+            ]
+
+            # Read-only + token server
+            ro_host, ro_port = self._start_matrix_server(root, token=tok, read_only=True)
+            ro_same = {**auth_hdr, "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+
+            for url, label, body, base_hdrs, _exp in mutating_cases + archive_cases:
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers=base_hdrs)[0], 401, f"{label} no-auth")
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **wrong_auth_hdr})[0], 401, f"{label} bad-auth")
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **auth_hdr, "Origin": "http://evil.example"})[0], 403, f"{label} bad-origin")
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **auth_hdr, "Sec-Fetch-Site": "cross-site"})[0], 403, f"{label} cross-site")
+
+            for url, label, body, base_hdrs, _exp in mutating_cases:
+                st_ro, _, data_ro = self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **ro_same})
+                self.assertEqual(st_ro, 403, f"{label} must enforce read-only before 400/409")
+                self.assertIn("read-only", str(json.loads(data_ro.decode("utf-8")).get("error", "")))
+
+            for url, label, body, base_hdrs, exp_st in archive_cases:
+                st_ro, _, data_ro = self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **ro_same})
+                self.assertEqual(st_ro, exp_st, f"{label} read-only archive expected {exp_st}")
+                if exp_st == 200:
+                    self.assertTrue(data_ro.startswith(b"PK\x03\x04"))
+                else:
+                    self.assertFalse(json.loads(data_ro.decode("utf-8")).get("ok"))
+
+            # Writable + token server verifies 400/409 status codes after auth/CSRF
+            w_host, w_port = self._start_matrix_server(root, token=tok, read_only=False)
+            w_same = {**auth_hdr, "Origin": f"http://{w_host}:{w_port}", "Sec-Fetch-Site": "same-origin"}
+            for url, label, body, base_hdrs, exp_st in mutating_cases:
+                st_w, _, data_w = self._req(w_host, w_port, "POST", url, body=body, headers={**base_hdrs, **w_same})
+                self.assertEqual(st_w, exp_st, f"{label} writable expected {exp_st}: {data_w!r}")
+                payload_w = json.loads(data_w.decode("utf-8"))
+                self.assertFalse(payload_w.get("ok"))
+                if exp_st == 409:
+                    self.assertEqual(payload_w.get("code"), "path_conflict")
+
 
