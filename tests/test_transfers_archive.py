@@ -1382,6 +1382,28 @@ class TransferAndArchiveTests(ServerCase):
             self.assertEqual(h_wk_im.get("etag"), weak_etag)
             self.assertEqual(b_wk_im, b"")
 
+        # Archive transfer accounting: preflight 403/404 and HEAD must leave active_transfers at 0
+        locked = self.root / "locked_arch.bin"
+        locked.write_bytes(b"secret")
+        os.chmod(locked, 0o000)
+        self.addCleanup(lambda: os.chmod(locked, 0o644) if locked.exists() else None)
+
+        s_g404, _, _ = self.request("GET", "/_tfb/archive/does_not_exist.bin?format=zip")
+        self.assertEqual(s_g404, 404)
+        self.assertEqual(self.server.active_transfers, 0)
+
+        s_p404, _, _ = self.json_request("POST", "/_tfb/api/archive", {"paths": ["/does_not_exist.bin"], "format": "zip"})
+        self.assertEqual(s_p404, 404)
+        self.assertEqual(self.server.active_transfers, 0)
+
+        s_p403, _, _ = self.json_request("POST", "/_tfb/api/archive", {"paths": ["/locked_arch.bin"], "format": "zip"})
+        self.assertEqual(s_p403, 403)
+        self.assertEqual(self.server.active_transfers, 0)
+
+        s_h200, _, _ = self.request("HEAD", "/_tfb/archive/pin.bin?format=zip")
+        self.assertEqual(s_h200, 200)
+        self.assertEqual(self.server.active_transfers, 0)
+
 
 
 

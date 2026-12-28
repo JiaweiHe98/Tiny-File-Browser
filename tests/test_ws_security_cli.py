@@ -665,6 +665,11 @@ class DirectoryWatcherAndExifGuardsTests(unittest.TestCase):
                 self.assertEqual(st2["freshness"], "uncertain", f"stale status after crossing >2,000: {st2}")
                 self.assertIs(st2["large_dir"], True, f"stale large_dir after crossing >2,000: {st2}")
 
+                st2_c2 = watcher.set_client_watch("c2", "/grow")
+                self.assertEqual(st2_c2["freshness"], "uncertain", f"second client saw stale status: {st2_c2}")
+                self.assertIs(st2_c2["large_dir"], True, f"second client saw stale large_dir: {st2_c2}")
+                watcher.remove_client("c2")
+
                 (grow / "f_2000.txt").unlink()
                 (grow / "f_2001.txt").unlink()
                 st3 = watcher.set_client_watch("c1", "/grow")

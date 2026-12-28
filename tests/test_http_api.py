@@ -2726,7 +2726,8 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
             self.assertFalse(payload["identical"])
             self.assertFalse(payload["full_identical"])
             self.assertFalse(payload["patch_exportable"])
-            self.assertFalse(payload["text_identical"], f"truncated diff claimed text_identical=True (extra={extra!r}): {payload['verdict']}")
+            # text_identical stays window-level (matching line 2475 contract), while whole-file verdict must be "different".
+            self.assertTrue(payload["text_identical"], f"expected window-level text_identical=True (extra={extra!r})")
             self.assertEqual(payload["verdict"], "different", f"truncated diff returned wrong verdict (extra={extra!r}): {payload['verdict']}")
 
     def test_v224_defect_diff_trailing_nl_hunk_when_hunks_nonempty_and_eof_in_gap(self) -> None:
@@ -2763,8 +2764,10 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         lines_b = list(lines)
         lines_b[0] = "row 000000 CHANGED " + ("x" * 100)
         lines_b[50] = "row 000050 CHANGED " + ("x" * 100)
-        (self.root / "big_a.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        (self.root / "big_b.txt").write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+        big_a = self.root / "big_a.txt"
+        big_b = self.root / "big_b.txt"
+        big_a.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        big_b.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
 
         s0, _, d0 = self.json_request("GET", "/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt")
         self.assertEqual(s0, 200)
@@ -2780,6 +2783,29 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         )
         self.assertEqual(s_sl, 200, f"unchanged >1 MB gap slice returned {s_sl}: {d_sl}")
         self.assertEqual(len(d_sl["rows"]), 10)
+
+        # Mutating big_b.txt must invalidate old rev_b -> 409 file_changed
+        lines_b[1] = "row 000001 MUTATED_B " + ("x" * 100)
+        big_b.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+        s_409b, _, d_409b = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt&slice_a=10:20&slice_b=10:20&rev_a={quote(rev_a, safe='')}&rev_b={quote(rev_b, safe='')}",
+        )
+        self.assertEqual(s_409b, 409)
+        self.assertEqual(d_409b.get("code"), "file_changed")
+
+        # Refresh rev_b, then mutate big_a.txt -> 409 file_changed on old rev_a
+        s1, _, d1 = self.json_request("GET", "/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt")
+        self.assertEqual(s1, 200)
+        rev_b2 = str(d1["b"]["rev"])
+        lines[1] = "row 000001 MUTATED_A " + ("x" * 100)
+        big_a.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        s_409a, _, d_409a = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt&slice_a=10:20&slice_b=10:20&rev_a={quote(rev_a, safe='')}&rev_b={quote(rev_b2, safe='')}",
+        )
+        self.assertEqual(s_409a, 409)
+        self.assertEqual(d_409a.get("code"), "file_changed")
 
 
 class V221AuthAndReadOnlyApiTests(ServerCase):

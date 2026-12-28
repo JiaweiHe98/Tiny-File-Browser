@@ -1676,8 +1676,8 @@ class E2EPreviewDiffTests(E2EBaseCase):
 
     def test_v224_defect_e2e_unified_patch_roundtrip_gap_trailing_nl_and_crlf_none(self) -> None:
         # DEF-v2.2.4-15 (E2E): Unified patch export must round-trip exact bytes via `patch --binary -u`
-        # when (A) EOF trailing-newline change is in gap_after while line 1 changed, and
-        # (B) comparing eol="None" against eol="CRLF".
+        # when (A) EOF trailing-newline change is in gap_after while line 1 changed (equal and
+        # asymmetric line counts), and (B) comparing eol="None" against eol="CRLF" in both directions.
         root = self._make_temp_dir()
         lines = [f"line {i:02d}" for i in range(1, 21)]
         gap_nl_a = ("\n".join(lines) + "\n").encode("utf-8")
@@ -1686,6 +1686,10 @@ class E2EPreviewDiffTests(E2EBaseCase):
         gap_nl_b = ("\n".join(lines_b)).encode("utf-8")
         (root / "gap_nl_a.txt").write_bytes(gap_nl_a)
         (root / "gap_nl_b.txt").write_bytes(gap_nl_b)
+
+        asym_b_lines = [lines[0], "inserted 1", "inserted 2"] + lines[1:]
+        asym_nl_b = ("\n".join(asym_b_lines)).encode("utf-8")
+        (root / "asym_nl_b.txt").write_bytes(asym_nl_b)
 
         none_a = b"hello"
         crlf_b = b"hello\r\n"
@@ -1703,6 +1707,12 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self.assertEqual(rc_a, 0, diag_a)
         self.assertEqual(out_a, gap_nl_b, "gap_after trailing NL change was silently dropped from exported patch")
 
+        self._open_diff_pair(page, "gap_nl_a.txt", "asym_nl_b.txt")
+        patch_asym = self._download_patch_bytes(page)
+        rc_as, out_as, diag_as = self._apply_patch_binary(gap_nl_a, patch_asym, "gap_nl_a.txt")
+        self.assertEqual(rc_as, 0, diag_as)
+        self.assertEqual(out_as, asym_nl_b, "asymmetric gap_after trailing NL change failed exact round-trip")
+
         self._open_diff_pair(page, "none_a.txt", "crlf_b.txt")
         if not page.locator("#diff-dl-patch-btn").is_disabled():
             patch_b = self._download_patch_bytes(page)
@@ -1710,9 +1720,17 @@ class E2EPreviewDiffTests(E2EBaseCase):
             self.assertEqual(rc_b, 0, diag_b)
             self.assertEqual(out_b, crlf_b, "None -> CRLF patch did not reproduce exact CRLF bytes")
 
+        self._open_diff_pair(page, "crlf_b.txt", "none_a.txt")
+        if not page.locator("#diff-dl-patch-btn").is_disabled():
+            patch_r = self._download_patch_bytes(page)
+            rc_r, out_r, diag_r = self._apply_patch_binary(crlf_b, patch_r, "crlf_b.txt")
+            self.assertEqual(rc_r, 0, diag_r)
+            self.assertEqual(out_r, none_a, "CRLF -> None patch did not reproduce exact None bytes")
+
     def test_v224_defect_e2e_truncated_diff_must_not_render_text_identical(self) -> None:
         # DEF-v2.2.4-16 (E2E): Truncated diff whose lines 1..15,000 match while lines 15,001..15,010
-        # differ must not display "Text identical" or "Equivalent (whitespace ignored)".
+        # differ must display "Window matches (files differ)" and not "Text identical" or
+        # "Equivalent (whitespace ignored)".
         root = self._make_temp_dir()
         prefix = "".join(["same line\n"] * 15000)
         (root / "trunc_a.txt").write_text(prefix + "".join(["tail A\n"] * 10), encoding="utf-8")
@@ -1726,6 +1744,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self._open_diff_pair(page, "trunc_a.txt", "trunc_b.txt")
         sum_txt = page.locator("#diff-summary-bar").text_content() or ""
         body_txt = page.locator("#diff-body").text_content() or ""
+        self.assertIn("Window matches (files differ)", sum_txt)
         self.assertNotIn("Text identical", sum_txt, f"misleading summary on truncated diff: {sum_txt!r}")
         self.assertNotIn("Text lines match, but file bytes differ", body_txt)
 
@@ -1733,6 +1752,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
             page.click("#diff-ws-btn")
         page.wait_for_selector("#diff-ws-btn.active")
         sum_ws = page.locator("#diff-summary-bar").text_content() or ""
+        self.assertIn("Window matches (files differ)", sum_ws)
         self.assertNotIn("Equivalent (whitespace ignored)", sum_ws, f"misleading ignore_ws summary on truncated diff: {sum_ws!r}")
 
     def test_v224_defect_e2e_bom_both_sides_patch_must_apply_or_block(self) -> None:
