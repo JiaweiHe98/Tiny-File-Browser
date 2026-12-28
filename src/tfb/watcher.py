@@ -50,7 +50,7 @@ _IN_HEADER_SIZE = struct.calcsize("=iIII")
 
 
 def _watch_snapshot_dir(directory: Path) -> tuple[object, ...] | None:
-    """Return a lightweight directory fingerprint ignoring .tfb-tmp-* files, or None if missing."""
+    """Return a lightweight directory fingerprint ignoring active staging files, or None if missing."""
     try:
         dir_st = directory.stat()
     except OSError:
@@ -60,7 +60,7 @@ def _watch_snapshot_dir(directory: Path) -> tuple[object, ...] | None:
     try:
         with os.scandir(directory) as scanner:
             for dirent in scanner:
-                if is_active_staging_path(Path(dirent.path)) or dirent.name.startswith(".tfb-tmp-"):
+                if is_active_staging_path(Path(dirent.path)):
                     continue
                 count += 1
                 if len(items) < _WATCH_MAX_ENTRIES:
@@ -441,7 +441,7 @@ class DirectoryWatcher:
 
                 if name_len > 0:
                     name_bytes = raw_name.split(b"\x00", 1)[0]
-                    if name_bytes.startswith(b".tfb-tmp-"):
+                    if name_bytes and is_active_staging_path(target / os.fsdecode(name_bytes)):
                         continue
 
                 if mask & _IN_STRUCT_MASK:

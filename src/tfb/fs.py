@@ -75,7 +75,11 @@ MEDIA_MIME_PREFIXES = ("video/", "audio/")
 
 
 def _fs_staging_key(path: Path) -> str:
-    return os.path.normcase(os.path.abspath(str(path)))
+    try:
+        resolved = path.parent.resolve() / path.name
+    except OSError:
+        resolved = Path(os.path.abspath(str(path)))
+    return os.path.normcase(os.path.abspath(str(resolved)))
 
 
 def register_staging_path(path: Path) -> None:
