@@ -178,6 +178,7 @@ class E2EBaseCase(unittest.TestCase):
         allow_console_errors: bool = False,
         reduced_motion: str = "no-preference",
         has_touch: bool = False,
+        expected_http_error_statuses: tuple[int, ...] = (),
     ):
         ctx = self._browser.new_context(
             viewport={"width": viewport[0], "height": viewport[1]},
@@ -204,7 +205,21 @@ class E2EBaseCase(unittest.TestCase):
             self.assertEqual(native_dialogs, [], f"Unexpected native browser dialogs: {native_dialogs}")
             self.assertEqual(page_errors, [], f"Uncaught page errors: {page_errors}")
             if not allow_console_errors:
-                self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+                if expected_http_error_statuses:
+                    allowed_markers = tuple(
+                        f"Failed to load resource: the server responded with a status of {code} "
+                        for code in expected_http_error_statuses
+                    )
+                    unexpected_console_errors = [
+                        msg for msg in console_errors if not any(marker in msg for marker in allowed_markers)
+                    ]
+                    self.assertEqual(
+                        unexpected_console_errors,
+                        [],
+                        f"Unexpected console errors: {unexpected_console_errors}",
+                    )
+                else:
+                    self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
 
         self.addCleanup(_cleanup)
         return page

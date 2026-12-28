@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 from .e2e_harness import E2EBaseCase, _is_allowed_browser_request_url
 
@@ -914,3 +917,413 @@ class E2EPreviewDiffTests(E2EBaseCase):
             self.assertEqual(page.locator(".version-badge").inner_text().strip(), f"v{self._version}")
             overflow = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
             self.assertLessEqual(overflow, 0, f"horizontal overflow detected for {kwargs}: {overflow}px")
+
+    def test_v224_e2e_witness01_witness02_bom_crlf_symlink_and_readonly(self) -> None:
+        root = self._make_temp_dir()
+        content_768k = "0123456789abcdef" * 49152  # 786,432 B
+        (root / "log_768k.txt").write_bytes(content_768k.encode("utf-8"))
+        (root / "huge_over_2m.txt").write_bytes(b"x" * (2 * 1024 * 1024 + 32))
+        (root / "a%20b.txt").write_text("pct-original", encoding="utf-8")
+        (root / "a b.txt").write_text("spc-original", encoding="utf-8")
+        pct_dir = root / "dir%20one"
+        spc_dir = root / "dir one"
+        pct_dir.mkdir()
+        spc_dir.mkdir()
+        (pct_dir / "inside.txt").write_text("in-pct", encoding="utf-8")
+        (spc_dir / "other.txt").write_text("in-spc", encoding="utf-8")
+        (root / "bom_crlf.txt").write_bytes(b"\xef\xbb\xbfline1\r\nline2\r\n")
+        (root / "mixed.txt").write_bytes(b"a\r\nb\nc\n")
+        (root / "bad_utf8.txt").write_bytes((b"a" * 9000) + b"\xff\xfe")
+        (root / "sym_note.txt").symlink_to(root / "bom_crlf.txt")
+        (root / "preflight.txt").write_text("small", encoding="utf-8")
+
+        rw_srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{rw_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Witness 01: 768 KiB truncated preview -> full load via ?mode=edit -> exact 786,433 B saved
+        page.locator('.name-link:has-text("log_768k.txt")').dblclick()
+        page.wait_for_selector("#preview-notice:not([hidden])")
+        self.assertIn("Click Edit to load the full file.", page.locator("#preview-notice").text_content() or "")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        self.assertEqual(
+            page.evaluate("() => document.getElementById('preview-editor-textarea').value.length"),
+            786432,
+        )
+        page.evaluate("() => { const ta = document.getElementById('preview-editor-textarea'); ta.value += '!'; ta.dispatchEvent(new Event('input')); }")
+        page.click("#preview-save-btn")
+        page.wait_for_selector("pre.preview-code")
+        self.assertEqual((root / "log_768k.txt").stat().st_size, 786433)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # > 2 MiB file shows read-only notice with Edit hidden
+        page.locator('.name-link:has-text("huge_over_2m.txt")').dblclick()
+        page.wait_for_selector("#preview-notice:not([hidden])")
+        self.assertIn("Exceeds edit limit (read-only).", page.locator("#preview-notice").text_content() or "")
+        self.assertTrue(page.locator("#preview-edit-btn").is_hidden())
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Witness 02: literal %20 directory navigation, reload, edit, rename, delete without touching space sibling
+        page.locator('.name-link[title="dir%20one"]').dblclick()
+        page.wait_for_selector('.name-link[title="inside.txt"]')
+        self.assertEqual(page.evaluate("() => window.location.pathname"), "/dir%2520one")
+        page.reload(wait_until="networkidle")
+        self._wait_ready(page)
+        page.wait_for_selector('.name-link[title="inside.txt"]')
+        page.click("#back-btn")
+        page.wait_for_selector('.name-link[title="a%20b.txt"]')
+
+        page.locator('.name-link[title="a%20b.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "pct-edited")
+        page.click("#preview-save-btn")
+        page.wait_for_selector("pre.preview-code")
+        self.assertEqual((root / "a%20b.txt").read_text(encoding="utf-8"), "pct-edited")
+        self.assertEqual((root / "a b.txt").read_text(encoding="utf-8"), "spc-original")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        page.click('button[aria-label="Actions for a%20b.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Rename")').click()
+        page.fill("#prompt-input", "a%20b_renamed.txt")
+        page.click("#prompt-submit-btn")
+        page.wait_for_selector('.name-link[title="a%20b_renamed.txt"]')
+        page.click('button[aria-label="Actions for a%20b_renamed.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Delete")').click()
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => !document.querySelector('.name-link[title=\"a%20b_renamed.txt\"]')")
+        self.assertFalse((root / "a%20b_renamed.txt").exists())
+        self.assertEqual((root / "a b.txt").read_text(encoding="utf-8"), "spc-original")
+        self.assertEqual((spc_dir / "other.txt").read_text(encoding="utf-8"), "in-spc")
+
+        # Findings 07, 08, 40: BOM+CRLF round-trip without false dirty, mixed/bad_utf8/symlink read-only
+        page.locator('.name-link[title="bom_crlf.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_hidden())
+        page.evaluate("() => { const ta = document.getElementById('preview-editor-textarea'); ta.value += 'line3\\n'; ta.dispatchEvent(new Event('input')); }")
+        page.click("#preview-save-btn")
+        page.wait_for_selector("pre.preview-code")
+        self.assertEqual((root / "bom_crlf.txt").read_bytes(), b"\xef\xbb\xbfline1\r\nline2\r\nline3\r\n")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        for fname, expected_fragment in (
+            ("mixed.txt", "Mixed line endings"),
+            ("bad_utf8.txt", "Invalid UTF-8 bytes"),
+            ("sym_note.txt", "Read-only symlink"),
+        ):
+            page.locator(f'.name-link[title^="{fname}"]').dblclick()
+            page.wait_for_selector("#preview-notice:not([hidden])")
+            self.assertIn(expected_fragment, page.locator("#preview-notice").text_content() or "", fname)
+            self.assertTrue(page.locator("#preview-edit-btn").is_hidden(), fname)
+            page.click("#preview-close-btn")
+            page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Finding 09: client-side > 2 MiB UTF-8 preflight toast preserves draft and sends zero save POST
+        save_posts: list[str] = []
+        page.on("request", lambda r: save_posts.append(r.url) if r.method == "POST" and "/_tfb/api/save" in r.url else None)
+        page.locator('.name-link[title="preflight.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        page.evaluate("() => { const ta = document.getElementById('preview-editor-textarea'); ta.value = 'x'.repeat(2 * 1024 * 1024 + 5); ta.dispatchEvent(new Event('input')); }")
+        page.click("#preview-save-btn")
+        page.wait_for_selector("#toast-container.in-modal .toast")
+        self.assertIn("exceeds inline edit limit", (page.locator("#toast-container.in-modal .toast").last.text_content() or "").lower())
+        self.assertEqual(save_posts, [])
+        self.assertEqual(
+            page.evaluate("() => document.getElementById('preview-editor-textarea').value.length"),
+            2 * 1024 * 1024 + 5,
+        )
+        page.click("#preview-cancel-edit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("pre.preview-code")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # --read-only + 360x640 mobile Dark + prefers-reduced-motion: reduce
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('.name-link[title="log_768k.txt"]').dblclick()
+        mob.wait_for_selector("#preview-dialog[open]")
+        self.assertTrue(mob.locator("#preview-edit-btn").is_hidden())
+        ov = mob.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+        self.assertLessEqual(ov, 0)
+        dlg_ov = mob.evaluate("() => { const d = document.getElementById('preview-dialog'); return d.scrollWidth - d.clientWidth; }")
+        self.assertLessEqual(dlg_ov, 1)
+
+    def test_v224_e2e_conflict_modal_hardlink_delete_guard_and_save_queue(self) -> None:
+        root = self._make_temp_dir()
+        conflict_f = root / "conflict.txt"
+        conflict_f.write_text("orig", encoding="utf-8")
+        hl_a = root / "hl_a.txt"
+        hl_b = root / "hl_b.txt"
+        hl_a.write_text("shared", encoding="utf-8")
+        os.link(hl_a, hl_b)
+        victim = root / "victim"
+        victim.write_text("file-before", encoding="utf-8")
+        q_file = root / "q.txt"
+        q_file.write_text("v0", encoding="utf-8")
+        ht_file = root / "ht.txt"
+        ht_file.write_text("HEAD_START\n" + ("m" * 600000) + "\nTAIL_END\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Finding 04: Conflict recovery modal (Keep editing, Save as copy, Reload latest)
+        page.locator('.name-link[title="conflict.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "my draft")
+        conflict_f.write_text("external change", encoding="utf-8")
+        page.click("#preview-save-btn")
+        page.wait_for_selector('#confirm-dialog[open]')
+        self.assertEqual(page.locator("#confirm-title").text_content(), "File changed on disk")
+        page.click("#confirm-cancel-btn")
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "my draft")
+
+        page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => document.querySelectorAll('#toast-container .toast').length > 0")
+        page.wait_for_selector('.name-link[title="conflict (conflict copy).txt"]')
+        self.assertEqual((root / "conflict (conflict copy).txt").read_text(encoding="utf-8"), "my draft")
+
+        page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_function("() => document.querySelector('#preview-body pre.preview-code')?.textContent === 'external change'")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 360x640 Dark conflict modal zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", expected_http_error_statuses=(409,))
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('.name-link[title="conflict.txt"]').dblclick()
+        mob.wait_for_selector("#preview-edit-btn:not([hidden])")
+        mob.click("#preview-edit-btn")
+        mob.fill("#preview-editor-textarea", "mobile draft")
+        conflict_f.write_text("external mobile change", encoding="utf-8")
+        mob.click("#preview-save-btn")
+        mob.wait_for_selector("#confirm-dialog[open]")
+        self.assertLessEqual(
+            mob.evaluate("() => { const d = document.getElementById('confirm-dialog'); return d.scrollWidth - d.clientWidth; }"),
+            1,
+        )
+        mob.click("#confirm-cancel-btn")
+        mob.click("#preview-close-btn")
+        mob.wait_for_selector("#confirm-dialog[open]")
+        mob.click("#confirm-alt-btn")
+        mob.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Finding 03: Hard-linked file split confirmation
+        page.locator('.name-link[title="hl_a.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "broken")
+        page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertEqual(page.locator("#confirm-title").text_content(), "Hard-linked file")
+        page.click("#confirm-cancel-btn")
+        self.assertEqual(hl_a.stat().st_nlink, 2)
+        self.assertEqual(hl_a.read_text(encoding="utf-8"), "shared")
+
+        page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => document.querySelector('#preview-body pre.preview-code')?.textContent === 'broken'")
+        self.assertEqual(hl_a.read_text(encoding="utf-8"), "broken")
+        self.assertEqual(hl_b.read_text(encoding="utf-8"), "shared")
+        self.assertEqual(hl_a.stat().st_nlink, 1)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Witness 38: File replaced by directory after Delete dialog opened -> 409 preserves directory & child
+        page.click('button[aria-label="Actions for victim"]')
+        page.locator('#row-menu .menu-item:has-text("Delete")').click()
+        page.wait_for_selector("#confirm-dialog[open]")
+        victim.unlink()
+        victim.mkdir()
+        (victim / "precious.txt").write_text("keep", encoding="utf-8")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+        page.wait_for_selector("#toast-container .toast:has-text('changed on disk')")
+        self.assertEqual((victim / "precious.txt").read_text(encoding="utf-8"), "keep")
+
+        # Findings 05 & 06: held-route save snapshot dirty tracking and serialized queue
+        held_saves: list[object] = []
+        save_payloads: list[dict[str, object]] = []
+
+        def _hold_save(route) -> None:
+            if route.request.method == "POST":
+                save_payloads.append(json.loads(route.request.post_data or "{}"))
+                held_saves.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/_tfb/api/save", _hold_save)
+        page.locator('.name-link[title="q.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "v1")
+        page.click("#preview-save-btn")
+        page.wait_for_function("() => document.getElementById('preview-save-btn').disabled")
+        self.assertEqual(len(held_saves), 1)
+        # Finding 05: typing while save #1 is in flight keeps dirty badge visible after save #1 resolves
+        page.fill("#preview-editor-textarea", "v1+more")
+        held_saves.pop(0).continue_()
+        page.wait_for_function("() => !document.getElementById('preview-save-btn').disabled")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "v1+more")
+
+        # Finding 06: queued save #2 fires strictly after save #1 finishes and carries save #1's new rev
+        save_payloads.clear()
+        page.fill("#preview-editor-textarea", "s1")
+        page.keyboard.press("Control+s")
+        page.wait_for_function("() => document.getElementById('preview-save-btn').disabled")
+        self.assertEqual(len(held_saves), 1)
+        page.fill("#preview-editor-textarea", "s2")
+        page.keyboard.press("Control+s")
+        self._wait_raf(page, 2)
+        self.assertEqual(len(held_saves), 1)
+        held_saves.pop(0).continue_()
+        page.wait_for_function("() => document.getElementById('preview-save-btn').disabled")
+        # Wait until queued #2 request hits our route handler
+        deadline_count = 0
+        while len(held_saves) < 1 and deadline_count < 40:
+            page.wait_for_timeout(50)
+            deadline_count += 1
+        self.assertEqual(len(held_saves), 1)
+        self.assertEqual(len(save_payloads), 2)
+        self.assertEqual(save_payloads[0]["content"], "s1")
+        self.assertEqual(save_payloads[1]["content"], "s2")
+        self.assertNotEqual(save_payloads[0]["expected_rev"], save_payloads[1]["expected_rev"])
+        held_saves.pop(0).continue_()
+        page.wait_for_function("() => document.querySelector('#preview-body pre.preview-code')?.textContent === 's2'")
+        self.assertEqual(q_file.read_text(encoding="utf-8"), "s2")
+        page.unroute("**/_tfb/api/save", _hold_save)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Finding 10: stale Head response released after Tail renders must not overwrite Tail
+        page.locator('.name-link[title="ht.txt"]').dblclick()
+        page.wait_for_selector("#preview-tail-btn:not([hidden])")
+        held_head: list[object] = []
+
+        def _hold_head(route) -> None:
+            if "tail=0" in route.request.url:
+                held_head.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/_tfb/api/text*", _hold_head)
+        page.click("#preview-head-btn")
+        ticks = 0
+        while len(held_head) < 1 and ticks < 40:
+            page.wait_for_timeout(25)
+            ticks += 1
+        self.assertEqual(len(held_head), 1)
+        page.click("#preview-tail-btn")
+        page.wait_for_function("() => (document.querySelector('#preview-body pre.preview-code')?.textContent || '').includes('TAIL_END')")
+        held_head.pop(0).continue_()
+        page.wait_for_load_state("networkidle")
+        self._wait_raf(page, 3)
+        self.assertIn("TAIL_END", page.locator("#preview-body pre.preview-code").text_content() or "")
+        page.unroute("**/_tfb/api/text*", _hold_head)
+
+    def test_v224_defect_editor_discard_during_inflight_save_isolates_session(self) -> None:
+        # DEF-v2.2.4-01: discarding during an in-flight save must bump previewSessionId and reset
+        # previewSaveInFlight so late save completion cannot overwrite Hex view or disable Save in a new edit.
+        root = self._make_temp_dir()
+        target = root / "discard_race.txt"
+        target.write_text("v0", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        held_saves: list[object] = []
+
+        def _hold_save(route) -> None:
+            held_saves.append(route)
+
+        page.route("**/_tfb/api/save", _hold_save)
+
+        # Case 1: Discard -> switch to Hex while save is in flight -> late save must not wipe .hex-row
+        page.locator('.name-link[title="discard_race.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "v1")
+        page.click("#preview-save-btn")
+        page.wait_for_function("() => document.getElementById('preview-save-btn').disabled")
+        self.assertEqual(len(held_saves), 1)
+
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector(".hex-row")
+
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.request.method == "POST"):
+            held_saves.pop(0).continue_()
+        self._wait_raf(page, 4)
+        self.assertGreater(page.locator(".hex-row").count(), 0, "stale discarded save overwrote active Hex viewer")
+        self.assertEqual(page.locator("pre.preview-code").count(), 0, "stale discarded save rendered preview-code over Hex")
+
+        # Case 2: Cancel -> Discard during in-flight save -> re-entering Edit must leave Save enabled
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "v2")
+        page.click("#preview-save-btn")
+        page.wait_for_function("() => document.getElementById('preview-save-btn').disabled")
+        self.assertEqual(len(held_saves), 1)
+
+        page.click("#preview-cancel-edit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("pre.preview-code")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        self.assertFalse(
+            page.locator("#preview-save-btn").is_disabled(),
+            "Save button remained disabled in new edit session after discarding in-flight save",
+        )
+        page.fill("#preview-editor-textarea", "v3-fresh")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.request.method == "POST"):
+            held_saves.pop(0).continue_()
+        self._wait_raf(page, 4)
+        self.assertTrue(page.locator("#preview-editor-textarea").is_visible())
+        self.assertEqual(
+            page.locator("#preview-editor-textarea").input_value(),
+            "v3-fresh",
+            "stale discarded save clobbered draft in new edit session",
+        )
+        self.assertFalse(
+            page.locator("#preview-save-btn").is_disabled(),
+            "Save button became disabled after stale discarded save completed",
+        )
+        self.assertTrue(
+            page.locator("#preview-dirty-badge").is_visible(),
+            "dirty badge cleared after stale discarded save completed",
+        )
+        self.assertEqual(target.read_text(encoding="utf-8"), "v2")
+        page.unroute("**/_tfb/api/save", _hold_save)
+

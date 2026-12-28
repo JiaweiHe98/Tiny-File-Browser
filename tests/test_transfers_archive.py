@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import tarfile
+import threading
+from unittest import mock
+from urllib.parse import quote
 import zipfile
 
-from .helpers import ServerCase
+from .helpers import BUNDLE, ServerCase
 
 
 class TransferAndArchiveTests(ServerCase):
@@ -343,3 +347,236 @@ class TransferAndArchiveTests(ServerCase):
                 BUNDLE.build_archive_basename(root, [p1, p2], now=fixed_now),
                 "workspace_2-items_20261225-1930",
             )
+
+    def test_v224_witness15_concurrent_uploads_no_clobber_and_hard_link_overwrite(self) -> None:
+        # Witness 15: concurrent uploads under conflict=rename preserve both payloads cleanly
+        payload_a = b"ALPHA" * 4096
+        payload_b = b"BETA_" * 4096
+        for round_idx in range(3):
+            target_name = f"race_{round_idx}.bin"
+            barrier = threading.Barrier(2)
+            results: list[tuple[int, dict[str, object]]] = []
+            lock = threading.Lock()
+
+            def _upload_worker(body: bytes) -> None:
+                barrier.wait(timeout=5)
+                st, _h, data = self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/&conflict=rename",
+                    body,
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": target_name},
+                )
+                with lock:
+                    results.append((st, data))
+
+            t1 = threading.Thread(target=_upload_worker, args=(payload_a,))
+            t2 = threading.Thread(target=_upload_worker, args=(payload_b,))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            self.assertEqual(len(results), 2)
+            self.assertEqual([r[0] for r in results], [200, 200])
+            saved_paths = [str(r[1]["saved"][0]) for r in results]
+            self.assertEqual(len(set(saved_paths)), 2)
+            disk_payloads = sorted((self.root / p.lstrip("/")).read_bytes() for p in saved_paths)
+            self.assertEqual(disk_payloads, sorted([payload_a, payload_b]))
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()))
+
+        # Witness 15: concurrent uploads under conflict=skip save exactly one and skip the other
+        skip_barrier = threading.Barrier(2)
+        skip_results: list[tuple[int, dict[str, object]]] = []
+        skip_lock = threading.Lock()
+
+        def _skip_worker(body: bytes) -> None:
+            skip_barrier.wait(timeout=5)
+            st, _h, data = self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/&conflict=skip",
+                body,
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "skip_race.bin"},
+            )
+            with skip_lock:
+                skip_results.append((st, data))
+
+        t3 = threading.Thread(target=_skip_worker, args=(payload_a,))
+        t4 = threading.Thread(target=_skip_worker, args=(payload_b,))
+        t3.start()
+        t4.start()
+        t3.join(timeout=10)
+        t4.join(timeout=10)
+        self.assertEqual([r[0] for r in skip_results], [200, 200])
+        total_saved = sum(len(r[1]["saved"]) for r in skip_results)
+        total_skipped = sum(len(r[1]["skipped"]) for r in skip_results)
+        self.assertEqual((total_saved, total_skipped), (1, 1))
+        self.assertIn((self.root / "skip_race.bin").read_bytes(), (payload_a, payload_b))
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()))
+
+        # Finding 03: overwrite preserves safe mode (0o755) and strips setuid/setgid/sticky (0o1750 -> 0o750)
+        exec_file = self.root / "script.sh"
+        exec_file.write_bytes(b"old-exec")
+        os.chmod(exec_file, 0o755)
+        st_ex, _h, _d = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/&conflict=overwrite",
+            b"new-exec",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "script.sh"},
+        )
+        self.assertEqual(st_ex, 200)
+        self.assertEqual(exec_file.stat().st_mode & 0o7777, 0o755)
+
+        sticky_file = self.root / "sticky.txt"
+        sticky_file.write_bytes(b"old-sticky")
+        os.chmod(sticky_file, 0o1750)
+        st_sk, _h, _d = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/&conflict=overwrite",
+            b"new-sticky",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "sticky.txt"},
+        )
+        self.assertEqual(st_sk, 200)
+        self.assertEqual(sticky_file.stat().st_mode & 0o7777, 0o750)
+
+        # Finding 03: raw upload overwrite refuses hard-linked split unless X-TFB-Break-Hard-Links: 1
+        hl_a = self.root / "hl_a.txt"
+        hl_b = self.root / "hl_b.txt"
+        hl_a.write_bytes(b"linked-original")
+        os.link(hl_a, hl_b)
+        st_hl, _h, d_hl = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/&conflict=overwrite",
+            b"overwrite-attempt",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "hl_a.txt"},
+        )
+        self.assertEqual(st_hl, 409)
+        self.assertEqual(d_hl.get("code"), "hard_link_split")
+        self.assertEqual(d_hl.get("hard_link_count"), 2)
+        self.assertEqual(hl_a.read_bytes(), b"linked-original")
+        self.assertEqual(hl_b.read_bytes(), b"linked-original")
+        self.assertEqual(hl_a.stat().st_nlink, 2)
+
+        st_brk, _h, _d = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/&conflict=overwrite",
+            b"overwrite-confirmed",
+            {
+                "Content-Type": "application/octet-stream",
+                "X-TFB-Filename": "hl_a.txt",
+                "X-TFB-Break-Hard-Links": "1",
+            },
+        )
+        self.assertEqual(st_brk, 200)
+        self.assertEqual(hl_a.read_bytes(), b"overwrite-confirmed")
+        self.assertEqual(hl_b.read_bytes(), b"linked-original")
+        self.assertEqual(hl_a.stat().st_nlink, 1)
+
+        # Multipart overwrite reports prior saved/skipped/created_dirs on hard_link_split 409
+        os.unlink(hl_a)
+        os.link(hl_b, hl_a)
+        mp_body, mp_hdrs = self.multipart([
+            ("files", "first.txt", b"1"),
+            ("files", "hl_a.txt", b"2"),
+        ])
+        st_mp, _h, d_mp = self.json_request("POST", "/_tfb/api/upload?path=/&conflict=overwrite", mp_body, mp_hdrs)
+        self.assertEqual(st_mp, 409)
+        self.assertEqual(d_mp.get("code"), "hard_link_split")
+        self.assertEqual(d_mp.get("hard_link_count"), 2)
+        self.assertEqual(d_mp.get("saved"), ["/first.txt"])
+        self.assertEqual(d_mp.get("skipped"), [])
+        self.assertEqual(d_mp.get("created_dirs"), [])
+
+    def test_v224_witness43_44_strong_etag_and_strict_if_range(self) -> None:
+        target = self.root / "small.bin"
+        target.write_bytes(b"AAAA")
+        st0 = target.stat()
+        s1, h1, b1 = self.request("GET", "/_tfb/download/small.bin")
+        self.assertEqual((s1, b1), (200, b"AAAA"))
+        etag1 = h1["etag"]
+        self.assertTrue(etag1.startswith('"') and etag1.endswith('"'))
+
+        # Overwrite with same size and restored atime_ns/mtime_ns -> content-hashed ETag still changes
+        target.write_bytes(b"BBBB")
+        os.utime(target, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+        s2, h2, b2 = self.request("GET", "/_tfb/download/small.bin")
+        self.assertEqual((s2, b2), (200, b"BBBB"))
+        etag2 = h2["etag"]
+        self.assertNotEqual(etag1, etag2)
+
+        # Weak If-None-Match still returns 304 for normal GET
+        s_304, _h, b_304 = self.request("GET", "/_tfb/download/small.bin", headers={"If-None-Match": f"W/{etag2}"})
+        self.assertEqual((s_304, b_304), (304, b""))
+
+        # Witness 44: If-Range authorizes 206 ONLY on exact strong quoted ETag match
+        s_ok, _h, b_ok = self.request(
+            "GET",
+            "/_tfb/download/small.bin",
+            headers={"Range": "bytes=0-1", "If-Range": etag2},
+        )
+        self.assertEqual((s_ok, b_ok), (206, b"BB"))
+
+        for bad_if_range in (
+            f"W/{etag2}",
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            '"stale-etag"',
+            "unquoted-garbage",
+        ):
+            s_full, _h, b_full = self.request(
+                "GET",
+                "/_tfb/download/small.bin",
+                headers={"Range": "bytes=0-1", "If-Range": bad_if_range},
+            )
+            self.assertEqual((s_full, b_full), (200, b"BBBB"), f"If-Range={bad_if_range!r} must serve full 200")
+
+        # Unstable read produces weak ETag; If-Range with that weak ETag serves full 200
+        def _unstable_hash(file_obj, chunk_size: int = 512 * 1024):
+            return "0" * 64, os.fstat(file_obj.fileno()), False
+
+        with mock.patch.object(BUNDLE, "compute_open_file_sha256", side_effect=_unstable_hash):
+            s_u, h_u, _b_u = self.request("GET", "/_tfb/download/small.bin")
+            self.assertEqual(s_u, 200)
+            weak_tag = h_u["etag"]
+            self.assertTrue(weak_tag.startswith('W/"'))
+            s_uw, _hw, b_uw = self.request(
+                "GET",
+                "/_tfb/download/small.bin",
+                headers={"Range": "bytes=0-1", "If-Range": weak_tag},
+            )
+            self.assertEqual((s_uw, b_uw), (200, b"BBBB"))
+
+    def test_v224_archive_staging_exclusion_and_percent_filenames(self) -> None:
+        arc = self.root / "arc"
+        arc.mkdir()
+        (arc / ".tfb-tmp-user.txt").write_bytes(b"user-tmp-data")
+        active = arc / ".tfb-tmp-active.txt"
+        active.write_bytes(b"in-flight-data")
+        (arc / "a%20b.txt").write_bytes(b"percent-name")
+        (arc / "a b.txt").write_bytes(b"space-name")
+
+        BUNDLE.register_staging_path(active)
+        try:
+            s_z, _hz, z_bytes = self.request("GET", "/_tfb/archive/arc?format=zip")
+            self.assertEqual(s_z, 200)
+            with zipfile.ZipFile(io.BytesIO(z_bytes), "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("arc/.tfb-tmp-user.txt", names)
+                self.assertNotIn("arc/.tfb-tmp-active.txt", names)
+                self.assertEqual(zf.read("arc/a%20b.txt"), b"percent-name")
+                self.assertEqual(zf.read("arc/a b.txt"), b"space-name")
+
+            s_t, _ht, t_bytes = self.request("GET", "/_tfb/archive/arc?format=tar")
+            self.assertEqual(s_t, 200)
+            with tarfile.open(fileobj=io.BytesIO(t_bytes), mode="r:") as tf:
+                tnames = set(tf.getnames())
+                self.assertIn("arc/.tfb-tmp-user.txt", tnames)
+                self.assertNotIn("arc/.tfb-tmp-active.txt", tnames)
+                self.assertIn("arc/a%20b.txt", tnames)
+                self.assertIn("arc/a b.txt", tnames)
+        finally:
+            BUNDLE.unregister_staging_path(active)
+
+        # Direct archive GET with encoded=True distinguishes %2520 vs %20
+        s_pct, _hp, pct_zip = self.request("GET", f"/_tfb/archive/{quote('arc/a%20b.txt', safe='/')}?format=zip")
+        self.assertEqual(s_pct, 200)
+        with zipfile.ZipFile(io.BytesIO(pct_zip), "r") as zf:
+            self.assertEqual(zf.read("a%20b.txt"), b"percent-name")
+

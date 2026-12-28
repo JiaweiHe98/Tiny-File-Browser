@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import struct
 import tempfile
+from unittest import mock
+from urllib.parse import quote
 
 from .helpers import BUNDLE, ServerCase
 
 
 class HttpApiFeatureTests(ServerCase):
+    def _entry_spec(self, rel_path: str) -> dict[str, str]:
+        """Look up {kind, rev} for a path via /_tfb/api/list using its parent folder."""
+        clean = rel_path if rel_path.startswith("/") else "/" + rel_path
+        idx = clean.rfind("/")
+        parent = "/" if idx <= 0 else clean[:idx]
+        name = clean[idx + 1 :]
+        status, _h, payload = self.json_request("GET", f"/_tfb/api/list?path={quote(parent, safe='')}")
+        self.assertEqual(status, 200, f"failed to list {parent}: {payload}")
+        entry = next(e for e in payload["entries"] if e["name"] == name)
+        return {"kind": str(entry["kind"]), "rev": str(entry["rev"])}
+
     def test_spa_shell_and_api_info(self) -> None:
         status, headers, html_bytes = self.request("GET", "/")
         html = html_bytes.decode("utf-8")
@@ -62,8 +76,16 @@ class HttpApiFeatureTests(ServerCase):
         link.symlink_to(real_dir)
 
         # Rename symlink -> renames the link itself
+        alias_spec = self._entry_spec("/alias_dir")
         r_status, _h, r_payload = self.json_request(
-            "POST", "/_tfb/api/rename", {"path": "/alias_dir", "new_name": "renamed_link"}
+            "POST",
+            "/_tfb/api/rename",
+            {
+                "path": "/alias_dir",
+                "new_name": "renamed_link",
+                "expected_rev": alias_spec["rev"],
+                "expected_kind": alias_spec["kind"],
+            },
         )
         self.assertEqual(r_status, 200)
         self.assertTrue(r_payload["ok"])
@@ -71,7 +93,12 @@ class HttpApiFeatureTests(ServerCase):
         self.assertTrue(real_dir.is_dir())
 
         # Delete symlink -> unlinks symlink ONLY, target directory remains intact!
-        d_status, _h, d_payload = self.json_request("POST", "/_tfb/api/delete", {"paths": ["/renamed_link"]})
+        renamed_spec = self._entry_spec("/renamed_link")
+        d_status, _h, d_payload = self.json_request(
+            "POST",
+            "/_tfb/api/delete",
+            {"paths": ["/renamed_link"], "expected": {"/renamed_link": renamed_spec}},
+        )
         self.assertEqual(d_status, 200)
         self.assertTrue(d_payload["ok"])
         self.assertFalse((self.root / "renamed_link").exists())
@@ -102,21 +129,32 @@ class HttpApiFeatureTests(ServerCase):
 
         # prevent moving folder into itself
         (self.root / "folderA" / "sub").mkdir()
+        fa_spec = self._entry_spec("/folderA")
         s_self, _h, _p = self.json_request(
-            "POST", "/_tfb/api/move", {"sources": ["/folderA"], "destination": "/folderA/sub"}
+            "POST",
+            "/_tfb/api/move",
+            {"sources": ["/folderA"], "destination": "/folderA/sub", "expected": {"/folderA": fa_spec}},
         )
         self.assertEqual(s_self, 400)
 
         # move a.txt into folderB
+        a_spec = self._entry_spec("/a.txt")
         s_mv, _h, p_mv = self.json_request(
-            "POST", "/_tfb/api/move", {"sources": ["/a.txt"], "destination": "/folderB"}
+            "POST",
+            "/_tfb/api/move",
+            {"sources": ["/a.txt"], "destination": "/folderB", "expected": {"/a.txt": a_spec}},
         )
         self.assertEqual(s_mv, 200)
         self.assertFalse((self.root / "a.txt").exists())
         self.assertTrue((self.root / "folderB" / "a.txt").exists())
 
         # batch delete
-        s_del, _h, p_del = self.json_request("POST", "/_tfb/api/delete", {"paths": ["/folderA", "/folderB"]})
+        fb_spec = self._entry_spec("/folderB")
+        s_del, _h, p_del = self.json_request(
+            "POST",
+            "/_tfb/api/delete",
+            {"paths": ["/folderA", "/folderB"], "expected": {"/folderA": fa_spec, "/folderB": fb_spec}},
+        )
         self.assertEqual(s_del, 200)
         self.assertEqual(p_del["deleted"], 2)
         self.assertFalse((self.root / "folderA").exists())
@@ -134,10 +172,13 @@ class HttpApiFeatureTests(ServerCase):
 
         # Atomic edit save
         s_save, _h, p_save = self.json_request(
-            "POST", "/_tfb/api/save", {"path": "/config.ini", "content": "key=new\n"}
+            "POST",
+            "/_tfb/api/save",
+            {"path": "/config.ini", "content": "key=new\n", "expected_rev": p["rev"]},
         )
         self.assertEqual(s_save, 200)
         self.assertTrue(p_save["ok"])
+        self.assertTrue(p_save.get("rev"))
         self.assertEqual(note.read_text(encoding="utf-8"), "key=new\n")
 
         # Percent-encoded %2F query paths (exact format browser encodeURIComponent sends)
@@ -180,17 +221,22 @@ class HttpApiFeatureTests(ServerCase):
 
     def test_legacy_v1_post_actions_still_work(self) -> None:
         (self.root / "old.txt").write_text("v1", encoding="utf-8")
+        old_spec = self._entry_spec("/old.txt")
         s_ren, _h, p_ren = self.json_request(
             "POST",
             "/old.txt?action=rename",
-            "name=new.txt",
+            f"name=new.txt&expected_rev={quote(old_spec['rev'], safe='')}&expected_kind={old_spec['kind']}",
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
         self.assertEqual(s_ren, 200)
         self.assertTrue(p_ren["ok"])
         self.assertTrue((self.root / "new.txt").exists())
 
-        s_del, _h, p_del = self.json_request("POST", "/new.txt?action=delete")
+        new_spec = self._entry_spec("/new.txt")
+        s_del, _h, p_del = self.json_request(
+            "POST",
+            f"/new.txt?action=delete&expected_rev={quote(new_spec['rev'], safe='')}&expected_kind={new_spec['kind']}",
+        )
         self.assertEqual(s_del, 200)
         self.assertFalse((self.root / "new.txt").exists())
 
@@ -204,11 +250,20 @@ class HttpApiFeatureTests(ServerCase):
         (self.root / "dst" / "taken.txt").write_text("existing", encoding="utf-8")
         (self.root / "a" / "taken.txt").write_text("incoming", encoding="utf-8")
 
+        ok_spec = self._entry_spec("/a/ok.txt")
+        taken_spec = self._entry_spec("/a/taken.txt")
+        a_dup_spec = self._entry_spec("/a/dup.txt")
+        b_dup_spec = self._entry_spec("/b/dup.txt")
+
         # Item #1 valid + Item #2 409 conflict -> item #1 NOT moved on disk!
         s1, _h1, p1 = self.json_request(
             "POST",
             "/_tfb/api/move",
-            {"sources": ["/a/ok.txt", "/a/taken.txt"], "destination": "/dst"},
+            {
+                "sources": ["/a/ok.txt", "/a/taken.txt"],
+                "destination": "/dst",
+                "expected": {"/a/ok.txt": ok_spec, "/a/taken.txt": taken_spec},
+            },
         )
         self.assertEqual(s1, 409)
         self.assertTrue((self.root / "a" / "ok.txt").exists())
@@ -218,7 +273,11 @@ class HttpApiFeatureTests(ServerCase):
         s2, _h2, p2 = self.json_request(
             "POST",
             "/_tfb/api/move",
-            {"sources": ["/a/dup.txt", "/b/dup.txt"], "destination": "/dst"},
+            {
+                "sources": ["/a/dup.txt", "/b/dup.txt"],
+                "destination": "/dst",
+                "expected": {"/a/dup.txt": a_dup_spec, "/b/dup.txt": b_dup_spec},
+            },
         )
         self.assertEqual(s2, 409)
         self.assertIn("duplicate", str(p2["error"]))
@@ -228,10 +287,15 @@ class HttpApiFeatureTests(ServerCase):
         # Item #1 valid + Item #2 real dir into itself -> 400 and item #1 untouched
         (self.root / "sub").mkdir()
         (self.root / "sub" / "child").mkdir()
+        sub_spec = self._entry_spec("/sub")
         s3, _h3, _p3 = self.json_request(
             "POST",
             "/_tfb/api/move",
-            {"sources": ["/a/ok.txt", "/sub"], "destination": "/sub/child"},
+            {
+                "sources": ["/a/ok.txt", "/sub"],
+                "destination": "/sub/child",
+                "expected": {"/a/ok.txt": ok_spec, "/sub": sub_spec},
+            },
         )
         self.assertEqual(s3, 400)
         self.assertTrue((self.root / "a" / "ok.txt").exists())
@@ -241,7 +305,7 @@ class HttpApiFeatureTests(ServerCase):
         s4, _h4, p4 = self.json_request(
             "POST",
             "/_tfb/api/move",
-            {"sources": ["/a/ok.txt"], "destination": "/a"},
+            {"sources": ["/a/ok.txt"], "destination": "/a", "expected": {"/a/ok.txt": ok_spec}},
         )
         self.assertEqual(s4, 200)
         self.assertEqual(p4["count"], 0)
@@ -270,10 +334,11 @@ class HttpApiFeatureTests(ServerCase):
         # Symlink-to-dir is allowed to move into sibling without false self-nesting error
         link_dir = self.root / "link_to_sub"
         link_dir.symlink_to(self.root / "sub")
+        link_spec = self._entry_spec("/link_to_sub")
         s7, _h7, p7 = self.json_request(
             "POST",
             "/_tfb/api/move",
-            {"sources": ["/link_to_sub"], "destination": "/sub"},
+            {"sources": ["/link_to_sub"], "destination": "/sub", "expected": {"/link_to_sub": link_spec}},
         )
         self.assertEqual(s7, 200)
         self.assertTrue((self.root / "sub" / "link_to_sub").is_symlink())
@@ -286,7 +351,11 @@ class HttpApiFeatureTests(ServerCase):
             s8, _h8, _p8 = self.json_request(
                 "POST",
                 "/_tfb/api/move",
-                {"sources": ["/a/ok.txt", "/outside_dir_link/secret.txt"], "destination": "/dst"},
+                {
+                    "sources": ["/a/ok.txt", "/outside_dir_link/secret.txt"],
+                    "destination": "/dst",
+                    "expected": {"/a/ok.txt": ok_spec},
+                },
             )
             self.assertEqual(s8, 403)
             self.assertTrue((self.root / "a" / "ok.txt").exists())
@@ -299,7 +368,7 @@ class HttpApiFeatureTests(ServerCase):
             s10, _h10, _p10 = self.json_request(
                 "POST",
                 "/_tfb/api/move",
-                {"sources": ["/a/ok.txt"], "destination": "/outside_dir_link"},
+                {"sources": ["/a/ok.txt"], "destination": "/outside_dir_link", "expected": {"/a/ok.txt": ok_spec}},
             )
             self.assertEqual(s10, 403)
             s11, _h11, _p11 = self.json_request(
@@ -308,6 +377,698 @@ class HttpApiFeatureTests(ServerCase):
                 {"sources": ["/a/ok.txt"], "destination": "/outside_dir_link"},
             )
             self.assertEqual(s11, 403)
+
+    def test_v224_witness01_full_file_edit_mode_and_save_limits(self) -> None:
+        # Witness 01: 768 KiB file is truncated in preview with can_load_full_edit=True,
+        # loads completely under ?mode=edit, and saves exact 786,433 bytes.
+        content_768k = "0123456789abcdef" * 49152  # 786,432 bytes
+        big_edit = self.root / "log_768k.txt"
+        big_edit.write_bytes(content_768k.encode("utf-8"))
+
+        sp, _hp, prev = self.json_request("GET", "/_tfb/api/text?path=/log_768k.txt")
+        self.assertEqual(sp, 200)
+        self.assertTrue(prev["truncated"])
+        self.assertFalse(prev["editable"])
+        self.assertTrue(prev["can_load_full_edit"])
+        self.assertEqual(len(str(prev["content"])), 524288)
+
+        se, _he, edit = self.json_request("GET", "/_tfb/api/text?path=/log_768k.txt&mode=edit")
+        self.assertEqual(se, 200)
+        self.assertFalse(edit["truncated"])
+        self.assertTrue(edit["editable"])
+        self.assertEqual(edit["size"], 786432)
+        self.assertEqual(edit["content"], content_768k)
+        self.assertEqual(edit["eol"], "None")
+        self.assertFalse(edit["bom"])
+
+        updated_768k = content_768k + "!"
+        ss, _hs, saved = self.json_request(
+            "POST",
+            "/_tfb/api/save",
+            {
+                "path": "/log_768k.txt",
+                "content": updated_768k,
+                "expected_rev": edit["rev"],
+                "eol": "None",
+                "bom": False,
+            },
+        )
+        self.assertEqual(ss, 200)
+        self.assertEqual(saved["size"], 786433)
+        disk_bytes = big_edit.read_bytes()
+        self.assertEqual(len(disk_bytes), 786433)
+        self.assertEqual(disk_bytes, updated_768k.encode("utf-8"))
+        self.assertEqual(saved["rev"], BUNDLE.make_content_rev(big_edit.lstat(), hashlib.sha256(disk_bytes).hexdigest()))
+
+        # File > 2 MiB is blocked from edit mode with too_large / 413
+        over_2m = self.root / "huge_over_2m.txt"
+        over_2m.write_bytes(b"x" * (2 * 1024 * 1024 + 32))
+        so_p, _ho, p_over = self.json_request("GET", "/_tfb/api/text?path=/huge_over_2m.txt")
+        self.assertEqual(so_p, 200)
+        self.assertFalse(p_over["editable"])
+        self.assertFalse(p_over["can_load_full_edit"])
+        self.assertEqual(p_over["edit_blocked_reason"], "too_large")
+        self.assertEqual(self.json_request("GET", "/_tfb/api/text?path=/huge_over_2m.txt&mode=edit")[0], 413)
+        over_spec = self._entry_spec("/huge_over_2m.txt")
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/save",
+                {"path": "/huge_over_2m.txt", "content": "a" * (2 * 1024 * 1024 + 1), "expected_rev": over_spec["rev"]},
+            )[0],
+            413,
+        )
+        self.assertEqual(over_2m.stat().st_size, 2 * 1024 * 1024 + 32)
+
+        # Finding 09: escaped JSON save body (~2.4 MB) > max_json_body_bytes succeeds when UTF-8 payload <= max_edit_bytes
+        esc_file = self.root / "esc.txt"
+        esc_file.write_bytes(b"init")
+        esc_edit = self.json_request("GET", "/_tfb/api/text?path=/esc.txt&mode=edit")[2]
+        esc_content = "\x1b" * 400000
+        s_esc, _h_esc, d_esc = self.json_request(
+            "POST",
+            "/_tfb/api/save",
+            {"path": "/esc.txt", "content": esc_content, "expected_rev": esc_edit["rev"], "eol": "None", "bom": False},
+        )
+        self.assertEqual(s_esc, 200, d_esc)
+        self.assertEqual(esc_file.read_bytes(), esc_content.encode("utf-8"))
+
+        # Finding 08: invalid Unicode lone surrogate rejected with 400, disk untouched
+        small = self.root / "small.txt"
+        small.write_bytes(b"safe")
+        small_edit = self.json_request("GET", "/_tfb/api/text?path=/small.txt&mode=edit")[2]
+        raw_surrogate = f'{{"path":"/small.txt","content":"\\ud800","expected_rev":"{small_edit["rev"]}"}}'
+        s_sur, _h_sur, _d_sur = self.json_request(
+            "POST",
+            "/_tfb/api/save",
+            raw_surrogate,
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(s_sur, 400)
+        self.assertEqual(small.read_bytes(), b"safe")
+
+    def test_v224_witness02_percent_and_space_siblings_across_all_routes(self) -> None:
+        import io
+        import zipfile
+
+        pct_f = self.root / "a%20b.txt"
+        spc_f = self.root / "a b.txt"
+        plus_f = self.root / "a+b.txt"
+        pct_d = self.root / "dir%20one"
+        spc_d = self.root / "dir one"
+        pct_d.mkdir()
+        spc_d.mkdir()
+        pct_f.write_text("pct-content", encoding="utf-8")
+        spc_f.write_text("spc-content", encoding="utf-8")
+        plus_f.write_text("plus-content", encoding="utf-8")
+        (pct_d / "in_pct.txt").write_text("pct-dir", encoding="utf-8")
+        (spc_d / "in_spc.txt").write_text("spc-dir", encoding="utf-8")
+
+        # List, search, text, checksum, diff
+        s_lst, _h, d_lst = self.json_request("GET", f"/_tfb/api/list?path={quote('/dir%20one', safe='')}")
+        self.assertEqual(s_lst, 200)
+        self.assertEqual([e["name"] for e in d_lst["entries"]], ["in_pct.txt"])
+
+        s_srch, _h, d_srch = self.json_request("GET", f"/_tfb/api/search?path={quote('/dir%20one', safe='')}&q=in_")
+        self.assertEqual(s_srch, 200)
+        self.assertEqual([e["name"] for e in d_srch["entries"]], ["in_pct.txt"])
+
+        s_txt, _h, d_txt = self.json_request("GET", f"/_tfb/api/text?path={quote('/a%20b.txt', safe='')}")
+        self.assertEqual((s_txt, d_txt["content"]), (200, "pct-content"))
+
+        s_chk, _h, d_chk = self.json_request("GET", f"/_tfb/api/checksum?path={quote('/a%20b.txt', safe='')}")
+        self.assertEqual((s_chk, d_chk["digest"]), (200, hashlib.sha256(b"pct-content").hexdigest()))
+
+        s_dif, _h, d_dif = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a={quote('/a%20b.txt', safe='')}&b={quote('/a b.txt', safe='')}",
+        )
+        self.assertEqual(s_dif, 200)
+        self.assertFalse(d_dif["identical"])
+
+        # Direct GET, download, raw, GET archive, POST archive
+        for url in ("/a%2520b.txt", "/_tfb/download/a%2520b.txt", "/_tfb/raw/a%2520b.txt"):
+            st, _h, raw = self.request("GET", url)
+            self.assertEqual((st, raw), (200, b"pct-content"), url)
+
+        s_ga, _h, ga_zip = self.request("GET", "/_tfb/archive/a%2520b.txt?format=zip")
+        self.assertEqual(s_ga, 200)
+        with zipfile.ZipFile(io.BytesIO(ga_zip), "r") as zf:
+            self.assertEqual(zf.read("a%20b.txt"), b"pct-content")
+
+        s_pa, _h, pa_zip = self.request(
+            "POST",
+            "/_tfb/api/archive",
+            '{"paths":["/a%20b.txt"],"format":"zip"}',
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(s_pa, 200)
+        with zipfile.ZipFile(io.BytesIO(pa_zip), "r") as zf:
+            self.assertEqual(zf.read("a%20b.txt"), b"pct-content")
+
+        # Save, copy, move, rename, delete, legacy rename/delete operate strictly on a%20b.txt
+        s_sv, _h, _d = self.json_request(
+            "POST",
+            "/_tfb/api/save",
+            {"path": "/a%20b.txt", "content": "pct-updated", "expected_rev": d_txt["rev"]},
+        )
+        self.assertEqual(s_sv, 200)
+        self.assertEqual(pct_f.read_text(encoding="utf-8"), "pct-updated")
+        self.assertEqual(spc_f.read_text(encoding="utf-8"), "spc-content")
+
+        self.assertEqual(
+            self.json_request("POST", "/_tfb/api/copy", {"sources": ["/a%20b.txt"], "destination": "/dir%20one"})[0],
+            200,
+        )
+        copied_spec = self._entry_spec("/dir%20one/a%20b.txt")
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/dir%20one/a%20b.txt"],
+                    "destination": "/dir one",
+                    "expected": {"/dir%20one/a%20b.txt": copied_spec},
+                },
+            )[0],
+            200,
+        )
+        moved_spec = self._entry_spec("/dir one/a%20b.txt")
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {
+                    "path": "/dir one/a%20b.txt",
+                    "new_name": "renamed%20x.txt",
+                    "expected_rev": moved_spec["rev"],
+                    "expected_kind": moved_spec["kind"],
+                },
+            )[0],
+            200,
+        )
+        ren_spec = self._entry_spec("/dir one/renamed%20x.txt")
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/delete",
+                {"paths": ["/dir one/renamed%20x.txt"], "expected": {"/dir one/renamed%20x.txt": ren_spec}},
+            )[0],
+            200,
+        )
+
+        # Legacy POST /a%2520b.txt?action=rename and delete
+        pct_spec = self._entry_spec("/a%20b.txt")
+        s_lr, _h, _d = self.json_request(
+            "POST",
+            "/a%2520b.txt?action=rename",
+            f"name=a%2520b_leg.txt&expected_rev={quote(pct_spec['rev'], safe='')}&expected_kind={pct_spec['kind']}",
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(s_lr, 200)
+        leg_name = "a%20b_leg.txt"
+        self.assertTrue((self.root / leg_name).exists())
+        leg_spec = self._entry_spec(f"/{leg_name}")
+        s_ld, _h, _d = self.json_request(
+            "POST",
+            f"/{quote(leg_name, safe='')}?action=delete&expected_rev={quote(leg_spec['rev'], safe='')}&expected_kind={leg_spec['kind']}",
+        )
+        self.assertEqual(s_ld, 200)
+        self.assertFalse((self.root / leg_name).exists())
+
+        # Untouched siblings
+        self.assertEqual(spc_f.read_text(encoding="utf-8"), "spc-content")
+        self.assertEqual(plus_f.read_text(encoding="utf-8"), "plus-content")
+        self.assertEqual((spc_d / "in_spc.txt").read_text(encoding="utf-8"), "spc-dir")
+
+    def test_v224_text_eol_bom_lossy_utf8_and_symlink_edit_guards(self) -> None:
+        # Finding 07: round-trip BOM+CRLF, bare CR, LF, no-trailing-NL
+        cases = (
+            ("bom_crlf.txt", b"\xef\xbb\xbfone\r\ntwo\r\n", b"\xef\xbb\xbfone\r\ntwo\r\nthree\r\n", "CRLF", True),
+            ("bare_cr.txt", b"one\rtwo", b"one\rtwo\rthree", "CR", False),
+            ("lf_nonl.txt", b"alpha\nbeta", b"alpha\nbeta\ngamma", "LF", False),
+        )
+        for fname, initial, expected, exp_eol, exp_bom in cases:
+            fp = self.root / fname
+            fp.write_bytes(initial)
+            st_t, _h, info = self.json_request("GET", f"/_tfb/api/text?path=/{fname}")
+            self.assertEqual(st_t, 200)
+            self.assertTrue(info["editable"], fname)
+            self.assertEqual(info["eol"], exp_eol, fname)
+            self.assertEqual(info["bom"], exp_bom, fname)
+            norm_text = str(info["content"]).replace("\r\n", "\n").replace("\r", "\n")
+            if fname == "bom_crlf.txt":
+                norm_text += "three\n"
+            elif fname == "lf_nonl.txt":
+                norm_text += "\ngamma"
+            else:
+                norm_text += "\nthree"
+            st_s, _h, _d = self.json_request(
+                "POST",
+                "/_tfb/api/save",
+                {
+                    "path": f"/{fname}",
+                    "content": norm_text,
+                    "expected_rev": info["rev"],
+                    "eol": info["eol"],
+                    "bom": info["bom"],
+                },
+            )
+            self.assertEqual(st_s, 200, fname)
+            self.assertEqual(fp.read_bytes(), expected, fname)
+
+        # Mixed EOL blocked in preview and mode=edit
+        mixed = self.root / "mixed.txt"
+        mixed.write_bytes(b"a\r\nb\nc\n")
+        _sm, _h, pm = self.json_request("GET", "/_tfb/api/text?path=/mixed.txt")
+        self.assertFalse(pm["editable"])
+        self.assertEqual(pm["edit_blocked_reason"], "mixed_eol")
+        sm_e, _h, em = self.json_request("GET", "/_tfb/api/text?path=/mixed.txt&mode=edit")
+        self.assertEqual(sm_e, 409)
+        self.assertEqual(em.get("code"), "mixed_eol")
+
+        # Finding 08: late invalid UTF-8 bytes blocked as lossy_utf8 / not_utf8_editable
+        lossy_f = self.root / "lossy.txt"
+        lossy_f.write_bytes((b"a" * 9000) + b"\xff\xfe")
+        _sl, _h, pl = self.json_request("GET", "/_tfb/api/text?path=/lossy.txt")
+        self.assertTrue(pl["lossy"])
+        self.assertFalse(pl["editable"])
+        self.assertEqual(pl["edit_blocked_reason"], "lossy_utf8")
+        sl_e, _h, el = self.json_request("GET", "/_tfb/api/text?path=/lossy.txt&mode=edit")
+        self.assertEqual(sl_e, 400)
+        self.assertEqual(el.get("code"), "not_utf8_editable")
+
+        # Finding 40: leaf symlink edit refused in preview, mode=edit, and save
+        real_f = self.root / "real_target.txt"
+        real_f.write_text("original target", encoding="utf-8")
+        sym_f = self.root / "sym_note.txt"
+        sym_f.symlink_to(real_f)
+        _ss, _h, ps = self.json_request("GET", "/_tfb/api/text?path=/sym_note.txt")
+        self.assertFalse(ps["editable"])
+        self.assertEqual(ps["edit_blocked_reason"], "symlink")
+        self.assertEqual(ps["symlink_target"], str(real_f))
+
+        ss_e, _h, es = self.json_request("GET", "/_tfb/api/text?path=/sym_note.txt&mode=edit")
+        self.assertEqual(ss_e, 403)
+        self.assertEqual(es.get("code"), "symlink_edit_blocked")
+
+        sym_spec = self._entry_spec("/sym_note.txt")
+        ss_sv, _h, es_sv = self.json_request(
+            "POST",
+            "/_tfb/api/save",
+            {"path": "/sym_note.txt", "content": "hacked", "expected_rev": sym_spec["rev"]},
+        )
+        self.assertEqual(ss_sv, 403)
+        self.assertEqual(es_sv.get("code"), "symlink_edit_blocked")
+        self.assertEqual(real_f.read_text(encoding="utf-8"), "original target")
+
+        # Read-only mode blocks mode=edit and sets edit_blocked_reason="read_only"
+        self.config.read_only = True
+        try:
+            _sr, _h, pr = self.json_request("GET", "/_tfb/api/text?path=/real_target.txt")
+            self.assertFalse(pr["editable"])
+            self.assertEqual(pr["edit_blocked_reason"], "read_only")
+            self.assertEqual(self.json_request("GET", "/_tfb/api/text?path=/real_target.txt&mode=edit")[0], 403)
+        finally:
+            self.config.read_only = False
+
+    def test_v224_mode_preservation_hard_link_split_and_precondition_conflicts(self) -> None:
+        # Finding 03: mode preservation (0o755 kept, sticky 0o1750 stripped to 0o750)
+        sh = self.root / "run.sh"
+        sh.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+        os.chmod(sh, 0o755)
+        sh_info = self.json_request("GET", "/_tfb/api/text?path=/run.sh")[2]
+        self.assertEqual(
+            self.json_request("POST", "/_tfb/api/save", {"path": "/run.sh", "content": "#!/bin/sh\necho new\n", "expected_rev": sh_info["rev"]})[0],
+            200,
+        )
+        self.assertEqual(sh.stat().st_mode & 0o7777, 0o755)
+
+        stk = self.root / "sticky_note.txt"
+        stk.write_text("old", encoding="utf-8")
+        os.chmod(stk, 0o1750)
+        stk_info = self.json_request("GET", "/_tfb/api/text?path=/sticky_note.txt")[2]
+        self.assertEqual(
+            self.json_request("POST", "/_tfb/api/save", {"path": "/sticky_note.txt", "content": "new", "expected_rev": stk_info["rev"]})[0],
+            200,
+        )
+        self.assertEqual(stk.stat().st_mode & 0o7777, 0o750)
+
+        # Finding 03: hard-linked save returns 409 hard_link_split until break_hard_links=True
+        hl1 = self.root / "hl1.txt"
+        hl2 = self.root / "hl2.txt"
+        hl1.write_text("shared", encoding="utf-8")
+        os.link(hl1, hl2)
+        hl_info = self.json_request("GET", "/_tfb/api/text?path=/hl1.txt")[2]
+        s_hl, _h, d_hl = self.json_request(
+            "POST",
+            "/_tfb/api/save",
+            {"path": "/hl1.txt", "content": "changed", "expected_rev": hl_info["rev"]},
+        )
+        self.assertEqual(s_hl, 409)
+        self.assertEqual(d_hl.get("code"), "hard_link_split")
+        self.assertEqual(d_hl.get("hard_link_count"), 2)
+        self.assertTrue(d_hl.get("current_rev"))
+        self.assertEqual(hl1.read_text(encoding="utf-8"), "shared")
+        self.assertEqual(hl2.read_text(encoding="utf-8"), "shared")
+
+        s_brk, _h, _d = self.json_request(
+            "POST",
+            "/_tfb/api/save",
+            {"path": "/hl1.txt", "content": "changed", "expected_rev": hl_info["rev"], "break_hard_links": True},
+        )
+        self.assertEqual(s_brk, 200)
+        self.assertEqual(hl1.read_text(encoding="utf-8"), "changed")
+        self.assertEqual(hl2.read_text(encoding="utf-8"), "shared")
+        self.assertEqual(hl1.stat().st_nlink, 1)
+
+        # Finding 04: stale expected_rev / If-Match / expected_kind -> 409 conflict with current_rev
+        dst = self.root / "mv_dst"
+        dst.mkdir()
+        doc = self.root / "doc.txt"
+        doc.write_text("v1", encoding="utf-8")
+        stale = "v1:file:0:0:0:0:0"
+
+        for url, body, hdrs in (
+            ("/_tfb/api/save", {"path": "/doc.txt", "content": "x", "expected_rev": stale}, {}),
+            ("/_tfb/api/save", {"path": "/doc.txt", "content": "x"}, {"If-Match": stale}),
+            ("/_tfb/api/rename", {"path": "/doc.txt", "new_name": "doc2.txt", "expected_rev": stale, "expected_kind": "file"}, {}),
+            ("/_tfb/api/rename", {"path": "/doc.txt", "new_name": "doc2.txt", "expected_kind": "dir"}, {}),
+            ("/doc.txt?action=rename", f"name=doc2.txt&expected_rev={stale}&expected_kind=file", {"Content-Type": "application/x-www-form-urlencoded"}),
+            ("/_tfb/api/move", {"sources": ["/doc.txt"], "destination": "/mv_dst", "expected": {"/doc.txt": {"kind": "file", "rev": stale}}}, {}),
+            ("/_tfb/api/delete", {"paths": ["/doc.txt"], "expected": {"/doc.txt": {"kind": "file", "rev": stale}}}, {}),
+            (f"/doc.txt?action=delete&expected_rev={stale}&expected_kind=file", b"", {}),
+        ):
+            st_c, _h, d_c = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st_c, 409, f"expected 409 for {url}")
+            self.assertEqual(d_c.get("code"), "conflict", f"expected conflict code for {url}: {d_c}")
+            self.assertTrue(d_c.get("current_rev"), f"expected current_rev for {url}: {d_c}")
+        self.assertEqual(doc.read_text(encoding="utf-8"), "v1")
+
+        # Witness 38: file replaced by directory before delete -> 409 conflict, directory & child preserved
+        victim = self.root / "victim"
+        victim.write_text("file-before", encoding="utf-8")
+        victim_spec = self._entry_spec("/victim")
+        victim.unlink()
+        victim.mkdir()
+        precious = victim / "precious.txt"
+        precious.write_text("do not destroy", encoding="utf-8")
+        s_v, _h, d_v = self.json_request(
+            "POST",
+            "/_tfb/api/delete",
+            {"paths": ["/victim"], "expected": {"/victim": victim_spec}},
+        )
+        self.assertEqual(s_v, 409)
+        self.assertEqual(d_v.get("code"), "conflict")
+        self.assertEqual(d_v.get("current_kind"), "dir")
+        self.assertEqual(precious.read_text(encoding="utf-8"), "do not destroy")
+
+    def test_v224_witness37_case_insensitive_move_collision_staging_and_checksum_race(self) -> None:
+        m1 = self.root / "m1"
+        m2 = self.root / "m2"
+        dst = self.root / "dst"
+        for d in (m1, m2, dst):
+            d.mkdir()
+        (m1 / "Cat.txt").write_text("upper", encoding="utf-8")
+        (m2 / "cat.txt").write_text("lower", encoding="utf-8")
+        (m1 / "cafe\u0301.txt").write_text("nfd", encoding="utf-8")
+        (m2 / "caf\u00e9.txt").write_text("nfc", encoding="utf-8")
+        cat_u = self._entry_spec("/m1/Cat.txt")
+        cat_l = self._entry_spec("/m2/cat.txt")
+        nfd_s = self._entry_spec("/m1/cafe\u0301.txt")
+        nfc_s = self._entry_spec("/m2/caf\u00e9.txt")
+
+        # Simulated case-insensitive destination rejects Cat.txt + cat.txt AND NFD + NFC pairs
+        with mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=True):
+            s_ci, _h, _d = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/m1/Cat.txt", "/m2/cat.txt"], "destination": "/dst", "expected": {"/m1/Cat.txt": cat_u, "/m2/cat.txt": cat_l}},
+            )
+            self.assertEqual(s_ci, 409)
+            self.assertTrue((m1 / "Cat.txt").exists())
+            self.assertTrue((m2 / "cat.txt").exists())
+
+            s_uni, _h, _d = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/m1/cafe\u0301.txt", "/m2/caf\u00e9.txt"], "destination": "/dst", "expected": {"/m1/cafe\u0301.txt": nfd_s, "/m2/caf\u00e9.txt": nfc_s}},
+            )
+            self.assertEqual(s_uni, 409)
+            self.assertTrue((m1 / "cafe\u0301.txt").exists())
+            self.assertTrue((m2 / "caf\u00e9.txt").exists())
+
+        # Native case-sensitive Linux moves both cleanly
+        s_cs, _h, d_cs = self.json_request(
+            "POST",
+            "/_tfb/api/move",
+            {"sources": ["/m1/Cat.txt", "/m2/cat.txt"], "destination": "/dst", "expected": {"/m1/Cat.txt": cat_u, "/m2/cat.txt": cat_l}},
+        )
+        self.assertEqual((s_cs, d_cs["count"]), (200, 2))
+        self.assertEqual((dst / "Cat.txt").read_text(encoding="utf-8"), "upper")
+        self.assertEqual((dst / "cat.txt").read_text(encoding="utf-8"), "lower")
+
+        # Finding 20: .tfb-tmp-user.txt visible in list/search while registered active staging is hidden
+        user_tmp = self.root / ".tfb-tmp-user.txt"
+        user_tmp.write_text("user", encoding="utf-8")
+        active = BUNDLE.make_staging_path(self.root)
+        try:
+            active.write_text("staging", encoding="utf-8")
+            names_list = {e["name"] for e in self.json_request("GET", "/_tfb/api/list?path=/")[2]["entries"]}
+            self.assertIn(".tfb-tmp-user.txt", names_list)
+            self.assertNotIn(active.name, names_list)
+            names_srch = {e["name"] for e in self.json_request("GET", "/_tfb/api/search?path=/&q=.tfb-tmp-")[2]["entries"]}
+            self.assertIn(".tfb-tmp-user.txt", names_srch)
+            self.assertNotIn(active.name, names_srch)
+        finally:
+            active.unlink(missing_ok=True)
+            BUNDLE.unregister_staging_path(active)
+
+        # Finding 45: checksum includes rev and returns 409 file_changed on unstable read
+        chk_data = self.json_request("GET", "/_tfb/api/checksum?path=/dst/Cat.txt")[2]
+        exp_rev = BUNDLE.make_content_rev((dst / "Cat.txt").stat(), hashlib.sha256(b"upper").hexdigest())
+        self.assertEqual(chk_data["rev"], exp_rev)
+
+        def _unstable_sha(file_obj, chunk_size: int = 512 * 1024):
+            return "0" * 64, os.fstat(file_obj.fileno()), False
+
+        with mock.patch.object(BUNDLE, "compute_open_file_sha256", side_effect=_unstable_sha):
+            sc, _hc, dc = self.json_request("GET", "/_tfb/api/checksum?path=/dst/Cat.txt")
+            self.assertEqual(sc, 409)
+            self.assertEqual(dc.get("code"), "file_changed")
+
+    def test_v224_defect_rename_hard_link_to_existing_sibling_must_conflict(self) -> None:
+        # DEF-v2.2.4-02: renaming a hard-linked file onto an existing hard-linked sibling
+        # shares (st_dev, st_ino) and must return 409 Conflict instead of unlinking source.
+        a = self.root / "a.txt"
+        b = self.root / "b.txt"
+        a.write_text("shared", encoding="utf-8")
+        os.link(a, b)
+        spec_a = self._entry_spec("/a.txt")
+        st_r, _h, d_r = self.json_request(
+            "POST",
+            "/_tfb/api/rename",
+            {"path": "/a.txt", "new_name": "b.txt", "expected_rev": spec_a["rev"], "expected_kind": spec_a["kind"]},
+        )
+        self.assertEqual(st_r, 409, f"expected 409 renaming hard-linked sibling: {d_r}")
+        self.assertEqual(d_r.get("code"), "conflict")
+        self.assertTrue(a.exists(), "source hard link a.txt must still exist")
+        self.assertTrue(b.exists(), "sibling hard link b.txt must still exist")
+        self.assertEqual(a.stat().st_nlink, 2)
+
+        # Identical-name rename must return 409 with code="conflict".
+        st_same, _hs, d_same = self.json_request(
+            "POST",
+            "/_tfb/api/rename",
+            {"path": "/a.txt", "new_name": "a.txt", "expected_rev": spec_a["rev"], "expected_kind": spec_a["kind"]},
+        )
+        self.assertEqual(st_same, 409)
+        self.assertEqual(d_same.get("code"), "conflict")
+        self.assertTrue(a.exists())
+
+        # Same-casefold hard-linked siblings must conflict instead of triggering case_only rename.
+        foo_low = self.root / "foo.txt"
+        foo_up = self.root / "FOO.txt"
+        foo_low.write_text("fold-shared", encoding="utf-8")
+        os.link(foo_low, foo_up)
+        spec_foo = self._entry_spec("/foo.txt")
+        st_fold, _hf, d_fold = self.json_request(
+            "POST",
+            "/_tfb/api/rename",
+            {"path": "/foo.txt", "new_name": "FOO.txt", "expected_rev": spec_foo["rev"], "expected_kind": spec_foo["kind"]},
+        )
+        self.assertEqual(st_fold, 409)
+        self.assertEqual(d_fold.get("code"), "conflict")
+        self.assertTrue(foo_low.exists())
+        self.assertTrue(foo_up.exists())
+        self.assertEqual(foo_low.stat().st_nlink, 2)
+
+        # NFC/NFD hard-linked siblings must conflict instead of triggering case_only rename.
+        nfd = self.root / "cafe\u0301.txt"
+        nfc = self.root / "caf\u00e9.txt"
+        nfd.write_text("uni-shared", encoding="utf-8")
+        os.link(nfd, nfc)
+        spec_nfd = self._entry_spec("/cafe\u0301.txt")
+        st_uni, _hu, d_uni = self.json_request(
+            "POST",
+            "/_tfb/api/rename",
+            {"path": "/cafe\u0301.txt", "new_name": "caf\u00e9.txt", "expected_rev": spec_nfd["rev"], "expected_kind": spec_nfd["kind"]},
+        )
+        self.assertEqual(st_uni, 409)
+        self.assertEqual(d_uni.get("code"), "conflict")
+        self.assertTrue(nfd.exists())
+        self.assertTrue(nfc.exists())
+        self.assertEqual(nfd.stat().st_nlink, 2)
+
+        # Simulated case_only rename: mid-flight FileExistsError rollback + happy path.
+        case_src = self.root / "case_src.txt"
+        case_dst = self.root / "CASE_SRC.txt"
+        case_src.write_text("case-only-body", encoding="utf-8")
+        case_spec = self._entry_spec("/case_src.txt")
+        orig_lstat = Path.lstat
+
+        def _ci_lstat(path_obj: Path, *args, **kwargs):
+            if path_obj == case_dst:
+                try:
+                    return os.lstat(path_obj)
+                except FileNotFoundError:
+                    return orig_lstat(case_src, *args, **kwargs)
+            return orig_lstat(path_obj, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "lstat", _ci_lstat),
+            mock.patch.object(BUNDLE, "move_entry_no_clobber", side_effect=FileExistsError("race")),
+        ):
+            st_race, _hr, d_race = self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {"path": "/case_src.txt", "new_name": "CASE_SRC.txt", "expected_rev": case_spec["rev"], "expected_kind": case_spec["kind"]},
+            )
+        self.assertEqual(st_race, 409)
+        self.assertEqual(d_race.get("code"), "conflict")
+        self.assertTrue(case_src.exists())
+        self.assertEqual(case_src.read_text(encoding="utf-8"), "case-only-body")
+        self.assertFalse(case_dst.exists())
+        self.assertEqual(list(self.root.glob(".tfb-tmp-ren-*")), [])
+        with BUNDLE._FS_STAGING_LOCK:
+            self.assertFalse(any(".tfb-tmp-ren-" in k for k in BUNDLE._FS_ACTIVE_STAGING))
+
+        case_spec_after = self._entry_spec("/case_src.txt")
+        with mock.patch.object(Path, "lstat", _ci_lstat):
+            st_ok, _ho, d_ok = self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {"path": "/case_src.txt", "new_name": "CASE_SRC.txt", "expected_rev": case_spec_after["rev"], "expected_kind": case_spec_after["kind"]},
+            )
+        self.assertEqual(st_ok, 200, f"expected 200 on happy-path case_only rename: {d_ok}")
+        self.assertTrue(d_ok.get("ok"))
+        self.assertTrue(case_dst.exists())
+        self.assertEqual(case_dst.read_text(encoding="utf-8"), "case-only-body")
+        self.assertFalse(case_src.exists())
+        self.assertEqual(list(self.root.glob(".tfb-tmp-ren-*")), [])
+        with BUNDLE._FS_STAGING_LOCK:
+            self.assertFalse(any(".tfb-tmp-ren-" in k for k in BUNDLE._FS_ACTIVE_STAGING))
+
+    def test_v224_defect_move_expected_raw_key_and_target_conflict_code(self) -> None:
+        # DEF-v2.2.4-04: (1) api_move must match raw source key without leading slash in expected map;
+        # (2) mid-flight target FileExistsError must emit code="conflict".
+        dst = self.root / "dst"
+        dst.mkdir()
+        src = self.root / "a.txt"
+        src.write_text("move-me", encoding="utf-8")
+
+        st1, _h1, d1 = self.json_request(
+            "POST",
+            "/_tfb/api/move",
+            {
+                "sources": ["a.txt"],
+                "destination": "/dst",
+                "expected": {"a.txt": {"kind": "file", "rev": "v1:file:stale"}},
+            },
+        )
+        self.assertEqual(st1, 409, f"raw key expected mismatch should return 409: {d1}")
+        self.assertEqual(d1.get("code"), "conflict")
+        self.assertTrue(src.exists(), "source file must remain unmoved on stale raw-key expected")
+
+        # rel_key.lstrip("/") fallback when caller sends leading slash in sources but omits it in expected.
+        st_strip, _hs, d_strip = self.json_request(
+            "POST",
+            "/_tfb/api/move",
+            {
+                "sources": ["/a.txt"],
+                "destination": "/dst",
+                "expected": {"a.txt": {"kind": "file", "rev": "v1:file:stale"}},
+            },
+        )
+        self.assertEqual(st_strip, 409)
+        self.assertEqual(d_strip.get("code"), "conflict")
+        self.assertTrue(src.exists())
+
+        spec = self._entry_spec("/a.txt")
+
+        # plan_move_operations 409 conflict when destination already contains a.txt.
+        dst_existing = dst / "a.txt"
+        dst_existing.write_text("dest-orig", encoding="utf-8")
+        try:
+            st_plan, _hp, d_plan = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/a.txt"], "destination": "/dst", "expected": {"/a.txt": spec}},
+            )
+            self.assertEqual(st_plan, 409)
+            self.assertEqual(d_plan.get("code"), "conflict")
+            self.assertEqual(src.read_text(encoding="utf-8"), "move-me")
+            self.assertEqual(dst_existing.read_text(encoding="utf-8"), "dest-orig")
+        finally:
+            dst_existing.unlink()
+
+        with mock.patch.object(BUNDLE, "move_entry_no_clobber", side_effect=FileExistsError("exists")):
+            st2, _h2, d2 = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/a.txt"], "destination": "/dst", "expected": {"/a.txt": spec}},
+            )
+        self.assertEqual(st2, 409)
+        self.assertEqual(d2.get("code"), "conflict", f"target conflict response missing code='conflict': {d2}")
+        self.assertEqual(d2.get("moved"), [])
+        self.assertEqual(d2.get("count"), 0)
+
+    def test_v224_defect_text_preview_late_nul_consistent_binary_flag(self) -> None:
+        # DEF-v2.2.4-05: a file with NUL bytes after the initial 8 KiB sample must report
+        # binary=True and content="" consistently with edit_blocked_reason="binary".
+        late_nul = self.root / "late_nul.txt"
+        late_nul.write_bytes((b"A" * 8200) + b"\x00\x01\x02\x03")
+        st, _h, payload = self.json_request("GET", "/_tfb/api/text?path=/late_nul.txt")
+        self.assertEqual(st, 200)
+        self.assertFalse(payload["editable"])
+        self.assertEqual(payload["edit_blocked_reason"], "binary")
+        self.assertTrue(payload["binary"], f"expected binary=True for late NUL payload: { {k: payload[k] for k in ('binary','editable','edit_blocked_reason')} }")
+        self.assertEqual(payload["content"], "")
+
+        # mode=edit must reject the late-NUL file with 400 not_utf8_editable.
+        st_edit, _he, p_edit = self.json_request("GET", "/_tfb/api/text?path=/late_nul.txt&mode=edit")
+        self.assertEqual(st_edit, 400)
+        self.assertEqual(p_edit.get("code"), "not_utf8_editable")
+
+        # Late high-control-byte payload (>2% control bytes past initial 8 KiB sample).
+        late_ctrl = self.root / "late_ctrl.txt"
+        late_ctrl.write_bytes((b"A" * 8200) + (b"\x01" * 500))
+        st_ctrl, _hc, p_ctrl = self.json_request("GET", "/_tfb/api/text?path=/late_ctrl.txt")
+        self.assertEqual(st_ctrl, 200)
+        self.assertTrue(p_ctrl["binary"])
+        self.assertEqual(p_ctrl["content"], "")
+        self.assertFalse(p_ctrl["editable"])
+        self.assertEqual(p_ctrl["edit_blocked_reason"], "binary")
+
+        # Leaf symlink pointing to late_nul.txt must also return consistent binary metadata.
+        late_sym = self.root / "late_nul_link.txt"
+        late_sym.symlink_to(late_nul)
+        st_sym, _hsy, p_sym = self.json_request("GET", "/_tfb/api/text?path=/late_nul_link.txt")
+        self.assertEqual(st_sym, 200)
+        self.assertTrue(p_sym["binary"])
+        self.assertEqual(p_sym["content"], "")
+        self.assertFalse(p_sym["editable"])
+        self.assertEqual(p_sym["edit_blocked_reason"], "binary")
 
     @staticmethod
     def _build_synthetic_tiff_exif(endian: str = "<") -> bytes:
