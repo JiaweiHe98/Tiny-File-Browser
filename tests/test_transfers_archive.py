@@ -1315,5 +1315,95 @@ class TransferAndArchiveTests(ServerCase):
         self.assertTrue((self.root / "sub" / "early_dir").is_dir())
         self.assertIn("/sub", ab_paths, f"aborted raw nested upload omitted /sub WS broadcast; got {ab_paths}")
 
+    def test_v224_wave3_if_match_strong_precondition_before_if_none_match_and_range(self) -> None:
+        pin = self.root / "pin.bin"
+        pin.write_bytes(b"0123456789ABCDEF")
+
+        for route in ("/_tfb/download/pin.bin", "/_tfb/raw/pin.bin", "/pin.bin"):
+            for method in ("GET", "HEAD"):
+                s0, h0, _b0 = self.request(method, route)
+                self.assertEqual(s0, 200, (method, route))
+                etag = h0.get("etag", "")
+                self.assertTrue(etag.startswith('"') and etag.endswith('"'), f"expected strong ETag for {route}, got {etag!r}")
+
+                # Exact strong match -> 200
+                sm, _hm, bm = self.request(method, route, headers={"If-Match": etag})
+                self.assertEqual(sm, 200, (method, route))
+                if method == "GET":
+                    self.assertEqual(bm, b"0123456789ABCDEF")
+
+                # Strong match + Range -> 206
+                sr, _hr, br = self.request(method, route, headers={"If-Match": etag, "Range": "bytes=0-3"})
+                self.assertEqual(sr, 206, (method, route))
+                if method == "GET":
+                    self.assertEqual(br, b"0123")
+
+                # Comma-list match and wildcard match -> 200
+                sl, _hl, _bl = self.request(method, route, headers={"If-Match": f'"other", {etag}'})
+                self.assertEqual(sl, 200, (method, route))
+                sw, _hw, _bw = self.request(method, route, headers={"If-Match": "*"})
+                self.assertEqual(sw, 200, (method, route))
+
+                # Mismatched, weak, and precedence cases -> 412 with current ETag
+                for hdrs, label in (
+                    ({"If-Match": '"wrong"'}, "mismatch"),
+                    ({"If-Match": f"W/{etag}"}, "weak-client-tag"),
+                    ({"If-Match": '"wrong"', "If-None-Match": etag}, "before-if-none-match"),
+                    ({"If-Match": '"wrong"', "Range": "bytes=0-3"}, "before-range-206"),
+                    ({"If-Match": '"wrong"', "Range": "bytes=9999-10000"}, "before-range-416"),
+                ):
+                    sf, hf, bf = self.request(method, route, headers=hdrs)
+                    self.assertEqual(sf, 412, (method, route, label))
+                    self.assertEqual(hf.get("etag"), etag, (method, route, label))
+                    self.assertEqual(hf.get("content-length"), "0", (method, route, label))
+                    self.assertEqual(bf, b"", (method, route, label))
+
+        # File modification invalidates old strong ETag and 412 returns the new ETag
+        s_old, h_old, _ = self.request("GET", "/_tfb/raw/pin.bin")
+        self.assertEqual(s_old, 200)
+        old_etag = h_old["etag"]
+        pin.write_bytes(b"NEW_REVISION_DATA")
+        s_chg, h_chg, b_chg = self.request("GET", "/_tfb/raw/pin.bin", headers={"If-Match": old_etag})
+        self.assertEqual(s_chg, 412)
+        self.assertEqual(b_chg, b"")
+        new_etag = h_chg.get("etag", "")
+        self.assertTrue(new_etag.startswith('"') and new_etag.endswith('"'))
+        self.assertNotEqual(new_etag, old_etag)
+
+        # Weak server ETag never matches If-Match even when textually identical
+        fake_st = pin.stat()
+        with mock.patch.object(BUNDLE, "compute_open_file_sha256", return_value=("0" * 64, fake_st, False)):
+            s_wk, h_wk, _ = self.request("GET", "/_tfb/raw/pin.bin")
+            self.assertEqual(s_wk, 200)
+            weak_etag = h_wk["etag"]
+            self.assertTrue(weak_etag.startswith('W/"'), weak_etag)
+            s_wk_im, h_wk_im, b_wk_im = self.request("GET", "/_tfb/raw/pin.bin", headers={"If-Match": weak_etag})
+            self.assertEqual(s_wk_im, 412)
+            self.assertEqual(h_wk_im.get("etag"), weak_etag)
+            self.assertEqual(b_wk_im, b"")
+
+        # Archive transfer accounting: preflight 403/404 and HEAD must leave active_transfers at 0
+        locked = self.root / "locked_arch.bin"
+        locked.write_bytes(b"secret")
+        os.chmod(locked, 0o000)
+        self.addCleanup(lambda: os.chmod(locked, 0o644) if locked.exists() else None)
+
+        s_g404, _, _ = self.request("GET", "/_tfb/archive/does_not_exist.bin?format=zip")
+        self.assertEqual(s_g404, 404)
+        self.assertEqual(self.server.active_transfers, 0)
+
+        s_p404, _, _ = self.json_request("POST", "/_tfb/api/archive", {"paths": ["/does_not_exist.bin"], "format": "zip"})
+        self.assertEqual(s_p404, 404)
+        self.assertEqual(self.server.active_transfers, 0)
+
+        s_p403, _, _ = self.json_request("POST", "/_tfb/api/archive", {"paths": ["/locked_arch.bin"], "format": "zip"})
+        self.assertEqual(s_p403, 403)
+        self.assertEqual(self.server.active_transfers, 0)
+
+        s_h200, _, _ = self.request("HEAD", "/_tfb/archive/pin.bin?format=zip")
+        self.assertEqual(s_h200, 200)
+        self.assertEqual(self.server.active_transfers, 0)
+
+
 
 

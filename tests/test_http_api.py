@@ -2244,6 +2244,52 @@ class HttpApiFeatureTests(ServerCase):
                         received.append((str(event.get("action")), str(event.get("path"))))
             self.assertEqual(sorted(received), sorted(expected_events), f"{action} WS events mismatch")
 
+    def test_v224_wave3_list_watch_freshness_and_search_include_hidden_api(self) -> None:
+        st_list, _h_list, list_payload = self.json_request("GET", "/_tfb/api/list?path=/")
+        self.assertEqual(st_list, 200)
+        self.assertIn(list_payload.get("watch_backend"), ("inotify", "polling", "none"))
+        self.assertEqual(list_payload.get("watch_freshness"), "live")
+
+        hidden_dir = self.root / ".hidden_dir"
+        hidden_dir.mkdir()
+        for idx in range(210):
+            (hidden_dir / f"hit_{idx:03d}.txt").write_text("h", encoding="utf-8")
+        (self.root / "hit_vis.txt").write_text("v", encoding="utf-8")
+
+        # Default omitted include_hidden -> True
+        st_def, _h_def, d_def = self.json_request("GET", "/_tfb/api/search?path=/&q=hit")
+        self.assertEqual(st_def, 200)
+        self.assertIs(d_def.get("include_hidden"), True)
+        self.assertIs(d_def.get("truncated"), True)
+        self.assertEqual(len(d_def["entries"]), 200)
+
+        # Explicit include_hidden=1
+        st_one, _h_one, d_one = self.json_request("GET", "/_tfb/api/search?path=/&q=hit&include_hidden=1")
+        self.assertEqual(st_one, 200)
+        self.assertIs(d_one.get("include_hidden"), True)
+        self.assertIs(d_one.get("truncated"), True)
+        self.assertTrue(any(".hidden_dir" in str(e["path"]) for e in d_one["entries"]))
+
+        # Falsy values prune hidden subtrees before applying the 200-item cap
+        for val in ("0", "false", "no"):
+            st_off, _h_off, d_off = self.json_request(
+                "GET",
+                f"/_tfb/api/search?path=/&q=hit&include_hidden={val}",
+            )
+            self.assertEqual(st_off, 200, val)
+            self.assertIs(d_off.get("include_hidden"), False, val)
+            self.assertIs(d_off.get("truncated"), False, val)
+            self.assertEqual([str(e["path"]) for e in d_off["entries"]], ["/hit_vis.txt"], val)
+
+        # Confinement & error cases with include_hidden=0
+        with tempfile.TemporaryDirectory() as out_tmp:
+            out_dir = Path(out_tmp).resolve()
+            (self.root / "esc_dir").symlink_to(out_dir)
+            st_esc, _h_esc, _d_esc = self.json_request("GET", "/_tfb/api/search?path=/esc_dir&q=hit&include_hidden=0")
+            self.assertEqual(st_esc, 403)
+        st_miss, _h_miss, _d_miss = self.json_request("GET", "/_tfb/api/search?path=/does_not_exist&q=hit&include_hidden=0")
+        self.assertEqual(st_miss, 400)
+
 
 def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:
     """Build a minimal JPEG containing an APP1 EXIF IFD0 -> IFD1 embedded thumbnail."""
@@ -2550,6 +2596,217 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
             p.write_bytes(data)
             self.assertIsNone(BUNDLE.extract_jpeg_thumbnail(p), name)
 
+    def test_v224_wave3_diff_api_verdicts_patch_gate_and_rev_409_conflict(self) -> None:
+        (self.root / "eq_a.txt").write_bytes(b"hello\nworld\n")
+        (self.root / "eq_b.txt").write_bytes(b"hello\nworld\n")
+        (self.root / "ws_a.txt").write_bytes(b"a  b\n")
+        (self.root / "ws_b.txt").write_bytes(b"a b\n")
+        (self.root / "bom_a.txt").write_bytes(b"\xef\xbb\xbfabc\n")
+        (self.root / "bom_b.txt").write_bytes(b"abc\n")
+        (self.root / "cr_a.txt").write_bytes(b"a\rb\r")
+        (self.root / "cr_b.txt").write_bytes(b"a\rc\r")
+        (self.root / "bad_a.txt").write_bytes(b"ok\n" * 3000 + b"\xff\xfe\n")
+        (self.root / "bad_b.txt").write_bytes(b"ok\n" * 3000 + b"\xff\xfd\n")
+        (self.root / "tnl_a.txt").write_bytes(b"one\ntwo\n")
+        (self.root / "tnl_b.txt").write_bytes(b"one\ntwo")
+        (self.root / "bin_a.bin").write_bytes(b"\x00\x01\x02")
+        (self.root / "bin_b.bin").write_bytes(b"\x00\x01\x03")
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90\x77\x53\xde"
+        (self.root / "im_a.png").write_bytes(png)
+        (self.root / "im_b.png").write_bytes(png)
+
+        s_eq, _, d_eq = self.json_request("GET", "/_tfb/api/diff?a=/eq_a.txt&b=/eq_b.txt")
+        self.assertEqual(s_eq, 200)
+        self.assertEqual(d_eq["verdict"], "identical")
+        self.assertTrue(d_eq["patch_exportable"])
+        self.assertEqual(d_eq["patch_block_reason"], "")
+        self.assertIsNone(d_eq["trailing_nl_hunk"])
+        self.assertTrue(str(d_eq["a"]["rev"]).startswith("v1:file:"))
+        self.assertEqual(str(d_eq["a"]["rev"]).count(":"), 7)
+        self.assertTrue(str(d_eq["b"]["rev"]).startswith("v1:file:"))
+        self.assertEqual(str(d_eq["b"]["rev"]).count(":"), 7)
+
+        s_ws, _, d_ws = self.json_request("GET", "/_tfb/api/diff?a=/ws_a.txt&b=/ws_b.txt&ignore_ws=1")
+        self.assertEqual(s_ws, 200)
+        self.assertEqual(d_ws["verdict"], "equivalent_ignore_ws")
+        self.assertFalse(d_ws["patch_exportable"])
+
+        s_bom, _, d_bom = self.json_request("GET", "/_tfb/api/diff?a=/bom_a.txt&b=/bom_b.txt")
+        self.assertEqual(s_bom, 200)
+        self.assertEqual(d_bom["verdict"], "text_identical")
+        self.assertFalse(d_bom["patch_exportable"])
+
+        s_cr, _, d_cr = self.json_request("GET", "/_tfb/api/diff?a=/cr_a.txt&b=/cr_b.txt")
+        self.assertEqual(s_cr, 200)
+        self.assertEqual(d_cr["verdict"], "different")
+        self.assertEqual(d_cr["a"]["eol"], "CR")
+        self.assertEqual(d_cr["b"]["eol"], "CR")
+        self.assertFalse(d_cr["patch_exportable"])
+
+        s_bad, _, d_bad = self.json_request("GET", "/_tfb/api/diff?a=/bad_a.txt&b=/bad_b.txt")
+        self.assertEqual(s_bad, 200)
+        self.assertTrue(d_bad["lossy_decode"])
+        self.assertFalse(d_bad["patch_exportable"])
+
+        s_tnl, _, d_tnl = self.json_request("GET", "/_tfb/api/diff?a=/tnl_a.txt&b=/tnl_b.txt")
+        self.assertEqual(s_tnl, 200)
+        self.assertTrue(d_tnl["trailing_nl_differs"])
+        self.assertTrue(d_tnl["patch_exportable"])
+        self.assertIsNotNone(d_tnl["trailing_nl_hunk"])
+
+        s_bin, _, d_bin = self.json_request("GET", "/_tfb/api/diff?a=/bin_a.bin&b=/bin_b.bin")
+        self.assertEqual(s_bin, 200)
+        self.assertEqual(d_bin["verdict"], "different")
+        self.assertTrue(str(d_bin["a"]["rev"]).startswith("v1:file:"))
+        self.assertEqual(str(d_bin["a"]["rev"]).count(":"), 7)
+
+        s_im, _, d_im = self.json_request("GET", "/_tfb/api/diff?a=/im_a.png&b=/im_b.png")
+        self.assertEqual(s_im, 200)
+        self.assertEqual(d_im["verdict"], "identical")
+        self.assertTrue(str(d_im["a"]["rev"]).startswith("v1:file:"))
+        self.assertEqual(str(d_im["a"]["rev"]).count(":"), 7)
+
+        # Gap-slice rev_a/rev_b validation and 409 Conflict
+        pa = self.root / "gap_a.txt"
+        pb = self.root / "gap_b.txt"
+        pa.write_text("".join(f"row {i}\n" for i in range(30)), encoding="utf-8")
+        pb.write_text("".join(f"row {i}\n" for i in range(30)), encoding="utf-8")
+        s_g0, _, d_g0 = self.json_request("GET", "/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt")
+        self.assertEqual(s_g0, 200)
+        rev_a = quote(str(d_g0["a"]["rev"]), safe="")
+        rev_b = quote(str(d_g0["b"]["rev"]), safe="")
+
+        s_ok, _, d_ok = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&slice_a=0:5&slice_b=0:5&rev_a={rev_a}&rev_b={rev_b}",
+        )
+        self.assertEqual(s_ok, 200)
+        self.assertEqual(len(d_ok["rows"]), 5)
+
+        pa.write_text("edited\n" + "".join(f"row {i}\n" for i in range(29)), encoding="utf-8")
+        s_409a, _, d_409a = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&slice_a=0:5&slice_b=0:5&rev_a={rev_a}&rev_b={rev_b}",
+        )
+        self.assertEqual(s_409a, 409)
+        self.assertFalse(d_409a.get("ok"))
+        self.assertEqual(d_409a.get("code"), "file_changed")
+
+        # Refresh rev_a, then mutate B -> 409 file_changed
+        s_g1, _, d_g1 = self.json_request("GET", "/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt")
+        rev_a2 = quote(str(d_g1["a"]["rev"]), safe="")
+        pb.write_text("edited_b\n" + "".join(f"row {i}\n" for i in range(29)), encoding="utf-8")
+        s_409b, _, d_409b = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/gap_a.txt&b=/gap_b.txt&slice_a=0:5&slice_b=0:5&rev_a={rev_a2}&rev_b={rev_b}",
+        )
+        self.assertEqual(s_409b, 409)
+        self.assertFalse(d_409b.get("ok"))
+        self.assertEqual(d_409b.get("code"), "file_changed")
+
+        # Full /_tfb/api/diff mid-read DiffFileChangedError -> 409 file_changed
+        with mock.patch.object(BUNDLE, "_diff_read_window", side_effect=BUNDLE.DiffFileChangedError("simulated mid-read change")):
+            s_mid, _, d_mid = self.json_request("GET", "/_tfb/api/diff?a=/eq_a.txt&b=/eq_b.txt")
+        self.assertEqual(s_mid, 409)
+        self.assertFalse(d_mid.get("ok"))
+        self.assertEqual(d_mid.get("code"), "file_changed")
+
+    def test_v224_defect_truncated_diff_outside_window_must_not_claim_text_identical(self) -> None:
+        # DEF-v2.2.4-16: When lines 1..15,000 match and lines 15,001..15,010 differ, full-file
+        # SHA-256 proves the files differ, so verdict/text_identical must not claim text_identical
+        # or equivalent_ignore_ws.
+        prefix = "".join(["same line\n"] * 15000)
+        (self.root / "trunc_a.txt").write_text(prefix + "".join(["tail A\n"] * 10), encoding="utf-8")
+        (self.root / "trunc_b.txt").write_text(prefix + "".join(["tail B\n"] * 10), encoding="utf-8")
+
+        for extra in ("", "&ignore_ws=1"):
+            status, _, payload = self.json_request("GET", f"/_tfb/api/diff?a=/trunc_a.txt&b=/trunc_b.txt{extra}")
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["truncated"])
+            self.assertFalse(payload["identical"])
+            self.assertFalse(payload["full_identical"])
+            self.assertFalse(payload["patch_exportable"])
+            # text_identical stays window-level (matching line 2475 contract), while whole-file verdict must be "different".
+            self.assertTrue(payload["text_identical"], f"expected window-level text_identical=True (extra={extra!r})")
+            self.assertEqual(payload["verdict"], "different", f"truncated diff returned wrong verdict (extra={extra!r}): {payload['verdict']}")
+
+    def test_v224_defect_diff_trailing_nl_hunk_when_hunks_nonempty_and_eof_in_gap(self) -> None:
+        # DEF-v2.2.4-15 (backend): When a real change exists at line 1 and the trailing newline
+        # differs on line 20 (inside gap_after under context=3), either a hunk must cover line 20
+        # or trailing_nl_hunk must be provided so unified patch export does not silently drop the
+        # trailing newline difference.
+        lines = [f"line {i:02d}" for i in range(1, 21)]
+        (self.root / "nl_a.txt").write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+        lines_b = list(lines)
+        lines_b[0] = "line 01 MOD"
+        (self.root / "nl_b.txt").write_bytes(("\n".join(lines_b)).encode("utf-8"))
+
+        status, _, payload = self.json_request("GET", "/_tfb/api/diff?a=/nl_a.txt&b=/nl_b.txt&context=3")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["trailing_nl_differs"])
+        self.assertTrue(payload["patch_exportable"])
+        self.assertGreaterEqual(len(payload["hunks"]), 1)
+        covers_eof = any(
+            (r.get("ln_a") == 20 or r.get("ln_b") == 20)
+            for h in payload["hunks"]
+            for r in h.get("rows", [])
+        )
+        self.assertTrue(
+            covers_eof or payload.get("trailing_nl_hunk") is not None,
+            "diff omitted EOF line 20 from hunks and left trailing_nl_hunk=None despite trailing_nl_differs=True",
+        )
+
+    def test_v224_defect_diff_gap_slice_over_1mb_unchanged_must_not_409(self) -> None:
+        # DEF-v2.2.4-19 (backend): slice_diff_gap() checks startswith("v1:content:") instead of
+        # "v1:file:" (the prefix emitted by make_content_rev()), so gap expansion on unchanged
+        # 1 MB..100 MB files skips SHA-256 computation and always returns 409 file_changed.
+        lines = [f"row {i:06d} " + ("x" * 100) for i in range(10000)]
+        lines_b = list(lines)
+        lines_b[0] = "row 000000 CHANGED " + ("x" * 100)
+        lines_b[50] = "row 000050 CHANGED " + ("x" * 100)
+        big_a = self.root / "big_a.txt"
+        big_b = self.root / "big_b.txt"
+        big_a.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        big_b.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+
+        s0, _, d0 = self.json_request("GET", "/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt")
+        self.assertEqual(s0, 200)
+        self.assertTrue(d0["truncated"])
+        rev_a = str(d0["a"]["rev"])
+        rev_b = str(d0["b"]["rev"])
+        self.assertTrue(rev_a.startswith("v1:file:"))
+        self.assertTrue(rev_b.startswith("v1:file:"))
+
+        s_sl, _, d_sl = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt&slice_a=10:20&slice_b=10:20&rev_a={quote(rev_a, safe='')}&rev_b={quote(rev_b, safe='')}",
+        )
+        self.assertEqual(s_sl, 200, f"unchanged >1 MB gap slice returned {s_sl}: {d_sl}")
+        self.assertEqual(len(d_sl["rows"]), 10)
+
+        # Mutating big_b.txt must invalidate old rev_b -> 409 file_changed
+        lines_b[1] = "row 000001 MUTATED_B " + ("x" * 100)
+        big_b.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+        s_409b, _, d_409b = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt&slice_a=10:20&slice_b=10:20&rev_a={quote(rev_a, safe='')}&rev_b={quote(rev_b, safe='')}",
+        )
+        self.assertEqual(s_409b, 409)
+        self.assertEqual(d_409b.get("code"), "file_changed")
+
+        # Refresh rev_b, then mutate big_a.txt -> 409 file_changed on old rev_a
+        s1, _, d1 = self.json_request("GET", "/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt")
+        self.assertEqual(s1, 200)
+        rev_b2 = str(d1["b"]["rev"])
+        lines[1] = "row 000001 MUTATED_A " + ("x" * 100)
+        big_a.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        s_409a, _, d_409a = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/big_a.txt&b=/big_b.txt&slice_a=10:20&slice_b=10:20&rev_a={quote(rev_a, safe='')}&rev_b={quote(rev_b2, safe='')}",
+        )
+        self.assertEqual(s_409a, 409)
+        self.assertEqual(d_409a.get("code"), "file_changed")
+
 
 class V221AuthAndReadOnlyApiTests(ServerCase):
     token = "secret-v221-tok"
@@ -2568,5 +2825,22 @@ class V221AuthAndReadOnlyApiTests(ServerCase):
         ):
             self.assertEqual(self.request("GET", ep)[0], 401, ep)
             self.assertEqual(self.request("GET", ep, headers={"X-TFB-Token": self.token})[0], 200, ep)
+
+    def test_v224_wave3_search_and_diff_slice_require_auth_and_work_readonly(self) -> None:
+        (self.root / "x.txt").write_text("alpha\n", encoding="utf-8")
+        (self.root / "y.txt").write_text("beta\n", encoding="utf-8")
+
+        search_ep = "/_tfb/api/search?path=/&q=x.txt&include_hidden=0"
+        self.assertEqual(self.request("GET", search_ep)[0], 401)
+        st_s, _, d_s = self.json_request("GET", search_ep, headers={"X-TFB-Token": self.token})
+        self.assertEqual(st_s, 200)
+        self.assertEqual([str(e["path"]) for e in d_s["entries"]], ["/x.txt"])
+
+        slice_ep = "/_tfb/api/diff?a=/x.txt&b=/y.txt&slice_a=0:1&slice_b=0:1&rev_a=stale"
+        self.assertEqual(self.request("GET", slice_ep)[0], 401)
+        st_d, _, d_d = self.json_request("GET", slice_ep, headers={"X-TFB-Token": self.token})
+        self.assertEqual(st_d, 409)
+        self.assertEqual(d_d.get("code"), "file_changed")
+
 
 

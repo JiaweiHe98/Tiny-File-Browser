@@ -743,5 +743,176 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertIsNotNone(err_fifo)
             self.assertEqual(err_fifo[0], 400, f"expected 400 for FIFO move into root, got {err_fifo}")
 
+    def test_v224_wave3_search_entries_hidden_pruning_and_incremental_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hidden_dir = root / ".hidden_dir"
+            hidden_dir.mkdir()
+            for idx in range(210):
+                (hidden_dir / f"match_{idx:03d}.txt").write_text("h", encoding="utf-8")
+            (root / ".match_root.txt").write_text("hr", encoding="utf-8")
+            (root / "visible_match.txt").write_text("v", encoding="utf-8")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "match_nested.txt").write_text("n", encoding="utf-8")
+
+            # Finding 27: include_hidden=False prunes hidden subtrees before applying the 200-item cap
+            vis_results, vis_trunc = BUNDLE.search_entries(root, root, "match", limit=200, include_hidden=False)
+            self.assertFalse(vis_trunc)
+            vis_paths = [str(r["path"]) for r in vis_results]
+            self.assertEqual(vis_paths, ["/sub/match_nested.txt", "/visible_match.txt"])
+            for p in vis_paths:
+                self.assertFalse(any(seg.startswith(".") for seg in p.strip("/").split("/")), p)
+
+            # Explicit include_hidden=True and default omitted include hidden matches and hit cap=200
+            for kwargs in ({"include_hidden": True}, {}):
+                all_results, all_trunc = BUNDLE.search_entries(root, root, "match", limit=200, **kwargs)
+                self.assertTrue(all_trunc, f"expected truncation for kwargs={kwargs}")
+                self.assertEqual(len(all_results), 200)
+                self.assertTrue(
+                    any(any(seg.startswith(".") for seg in str(r["path"]).strip("/").split("/")) for r in all_results),
+                    f"expected hidden entries for kwargs={kwargs}",
+                )
+
+        # Finding 28: incremental os.scandir cooperative soft deadline + unreadable subdir resilience + no fd leak
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for idx in range(50):
+                (root / f"item_{idx:02d}.txt").write_text("x", encoding="utf-8")
+            locked = root / "locked_dir"
+            locked.mkdir()
+            (locked / "item_hidden_perm.txt").write_text("no", encoding="utf-8")
+            os.chmod(locked, 0o000)
+            self.addCleanup(lambda: os.chmod(locked, 0o755) if locked.exists() else None)
+            ok_dir = root / "ok_dir"
+            ok_dir.mkdir()
+            (ok_dir / "item_ok.txt").write_text("ok", encoding="utf-8")
+
+            ok_results, ok_trunc = BUNDLE.search_entries(root, root, "item", limit=200, max_seconds=5.0)
+            self.assertFalse(ok_trunc)
+            self.assertIn("/ok_dir/item_ok.txt", [str(r["path"]) for r in ok_results])
+
+            proc_fd = Path("/proc/self/fd")
+            fds_before = len(list(proc_fd.iterdir())) if proc_fd.exists() else -1
+            calls = {"n": 0}
+
+            def _fake_monotonic() -> float:
+                calls["n"] += 1
+                return 100.0 if calls["n"] <= 5 else 200.0
+
+            with mock.patch.object(BUNDLE.time, "monotonic", side_effect=_fake_monotonic):
+                dl_results, dl_trunc = BUNDLE.search_entries(root, root, "item", limit=200, max_seconds=1.0)
+            self.assertTrue(dl_trunc)
+            self.assertLess(len(dl_results), 50)
+            if fds_before >= 0:
+                fds_after = len(list(proc_fd.iterdir()))
+                self.assertLessEqual(fds_after, fds_before, f"fd leak: before={fds_before} after={fds_after}")
+
+    def test_v224_wave3_diff_engine_verdicts_eol_lossy_patch_gate_and_rev_stability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+
+            def _diff(name_a: str, data_a: bytes, name_b: str, data_b: bytes, **kwargs) -> dict[str, object]:
+                pa = root / name_a
+                pb = root / name_b
+                pa.write_bytes(data_a)
+                pb.write_bytes(data_b)
+                return BUNDLE.compute_file_diff(root, pa, pb, **kwargs)
+
+            # Bare CR EOL detection and patch block
+            d_cr = _diff("cr_a.txt", b"a\rb\r", "cr_b.txt", b"a\rc\r")
+            self.assertEqual(d_cr["a"]["eol"], "CR")
+            self.assertEqual(d_cr["b"]["eol"], "CR")
+            self.assertFalse(d_cr["patch_exportable"])
+            self.assertTrue(d_cr["patch_block_reason"])
+            self.assertEqual(d_cr["verdict"], "different")
+            self.assertTrue(str(d_cr["a"]["rev"]).startswith("v1:file:"))
+            self.assertEqual(str(d_cr["a"]["rev"]).count(":"), 7)
+            self.assertTrue(str(d_cr["b"]["rev"]).startswith("v1:file:"))
+            self.assertEqual(str(d_cr["b"]["rev"]).count(":"), 7)
+
+            # Mixed EOL with differing line ending positions
+            d_mix_diff = _diff("mix_a.txt", b"a\r\nb\nc\n", "mix_b.txt", b"a\nb\r\nc\n")
+            self.assertEqual(d_mix_diff["a"]["eol"], "Mixed")
+            self.assertEqual(d_mix_diff["b"]["eol"], "Mixed")
+            self.assertTrue(d_mix_diff["line_endings_differ"])
+            self.assertFalse(d_mix_diff["identical"])
+            self.assertEqual(d_mix_diff["verdict"], "text_identical")
+            self.assertFalse(d_mix_diff["patch_exportable"])
+
+            # Identical Mixed EOL bytes
+            d_mix_eq = _diff("mix_eq_a.txt", b"a\r\nb\nc\n", "mix_eq_b.txt", b"a\r\nb\nc\n")
+            self.assertTrue(d_mix_eq["identical"])
+            self.assertEqual(d_mix_eq["verdict"], "identical")
+            self.assertFalse(d_mix_eq["line_endings_differ"])
+            self.assertFalse(d_mix_eq["patch_exportable"])
+
+            # Lossy UTF-8 decode (>8 KB valid ASCII prefix so is_binary_bytes treats file as text)
+            d_lossy = _diff("lossy_a.txt", b"ok\n" * 3000 + b"\xff\xfe\n", "lossy_b.txt", b"ok\n" * 3000 + b"\xff\xfd\n")
+            self.assertTrue(d_lossy["lossy_decode"])
+            self.assertTrue(d_lossy["a"]["lossy"])
+            self.assertTrue(d_lossy["b"]["lossy"])
+            self.assertFalse(d_lossy["patch_exportable"])
+
+            # ignore_ws whitespace-only diff vs exact identical bytes
+            d_ws_eq = _diff("ws_a.txt", b"a  b\n", "ws_b.txt", b"a b\n", ignore_ws=True)
+            self.assertEqual(d_ws_eq["verdict"], "equivalent_ignore_ws")
+            self.assertFalse(d_ws_eq["identical"])
+            self.assertTrue(d_ws_eq["text_identical"])
+            self.assertFalse(d_ws_eq["patch_exportable"])
+
+            d_ws_exact = _diff("wse_a.txt", b"a b\n", "wse_b.txt", b"a b\n", ignore_ws=True)
+            self.assertEqual(d_ws_exact["verdict"], "identical")
+            self.assertTrue(d_ws_exact["identical"])
+            self.assertFalse(d_ws_exact["patch_exportable"])
+
+            # BOM-only diff
+            d_bom = _diff("bom_a.txt", b"\xef\xbb\xbfhello\n", "bom_b.txt", b"hello\n")
+            self.assertTrue(d_bom["bom_differs"])
+            self.assertFalse(d_bom["identical"])
+            self.assertEqual(d_bom["verdict"], "text_identical")
+            self.assertFalse(d_bom["patch_exportable"])
+
+            # Trailing-NL-only diff
+            d_tnl = _diff("tnl_a.txt", b"a\nb\n", "tnl_b.txt", b"a\nb")
+            self.assertTrue(d_tnl["trailing_nl_differs"])
+            self.assertFalse(d_tnl["identical"])
+            self.assertEqual(d_tnl["verdict"], "text_identical")
+            self.assertTrue(d_tnl["patch_exportable"])
+            th = d_tnl["trailing_nl_hunk"]
+            self.assertIsNotNone(th)
+            self.assertEqual(th["header"], "@@ -1,2 +1,2 @@")
+            self.assertEqual(th["rows"][-1]["type"], "rep")
+
+            # Tail mode blocks patch export
+            d_tail = _diff("tail_a.txt", b"a\nb\n", "tail_b.txt", b"a\nc\n", tail=True)
+            self.assertFalse(d_tail["patch_exportable"])
+
+            # slice_diff_gap revision pinning (Risk R6)
+            pa = root / "sl_a.txt"
+            pb = root / "sl_b.txt"
+            pa.write_text("".join(f"line {i}\n" for i in range(20)), encoding="utf-8")
+            pb.write_text("".join(f"line {i}\n" for i in range(20)), encoding="utf-8")
+            d_sl = BUNDLE.compute_file_diff(root, pa, pb)
+            rev_a = str(d_sl["a"]["rev"])
+            rev_b = str(d_sl["b"]["rev"])
+            self.assertTrue(rev_a.startswith("v1:file:"))
+            self.assertEqual(rev_a.count(":"), 7)
+            self.assertTrue(rev_b.startswith("v1:file:"))
+            self.assertEqual(rev_b.count(":"), 7)
+            sres, serr = BUNDLE.slice_diff_gap(pa, pb, (0, 3), (0, 3), expected_rev_a=rev_a, expected_rev_b=rev_b)
+            self.assertIsNone(serr)
+            self.assertEqual(len(sres["rows"]), 3)
+
+            with self.assertRaises(BUNDLE.DiffFileChangedError):
+                BUNDLE.slice_diff_gap(pa, pb, (0, 3), (0, 3), expected_rev_a="v1:file:wrong", expected_rev_b=rev_b)
+            with self.assertRaises(BUNDLE.DiffFileChangedError):
+                BUNDLE.slice_diff_gap(pa, pb, (0, 3), (0, 3), expected_rev_a=rev_a, expected_rev_b="v1:file:wrong")
+
+            pa.write_text("changed\n" + "".join(f"line {i}\n" for i in range(19)), encoding="utf-8")
+            with self.assertRaises(BUNDLE.DiffFileChangedError):
+                BUNDLE.slice_diff_gap(pa, pb, (0, 3), (0, 3), expected_rev_a=rev_a, expected_rev_b=rev_b)
+
+
 
 

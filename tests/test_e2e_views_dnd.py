@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import threading
 
 from .e2e_harness import E2EBaseCase
+from .helpers import BUNDLE
 
 
 class E2EViewsDndTests(E2EBaseCase):
@@ -1036,4 +1038,303 @@ class E2EViewsDndTests(E2EBaseCase):
             ro_page.click("#bulk-zip-btn")
         self.assertTrue(ro_dl.value.suggested_filename.endswith(".zip"))
         ro_page.wait_for_function("() => !document.getElementById('bulk-zip-btn')?.textContent?.includes('Cancel ZIP')")
+
+    def test_v224_wave3_e2e_recursive_search_race_refresh_hidden_pruning_and_selection_disclosure(self) -> None:
+        root = self._make_temp_dir()
+        (root / "alpha_hit.txt").write_text("alpha", encoding="utf-8")
+        (root / "beta_hit.txt").write_text("beta", encoding="utf-8")
+        sub = root / "sub"
+        sub.mkdir()
+        (sub / "beta_deep.txt").write_text("deep", encoding="utf-8")
+        hidden_dir = root / ".hidden_dir"
+        hidden_dir.mkdir()
+        for idx in range(210):
+            (hidden_dir / f"beta_hid_{idx:03d}.txt").write_text("hid", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+
+        search_urls: list[str] = []
+        hold_state = {"refresh": False}
+        held_refresh: list[object] = []
+
+        def _search_route(route) -> None:
+            url = route.request.url
+            search_urls.append(url)
+            if hold_state["refresh"]:
+                held_refresh.append(route)
+                return
+            route.continue_()
+
+        page.add_init_script(
+            """(() => {
+                const origFetch = window.fetch.bind(window);
+                window.__holdAlphaSearch = true;
+                window.__alphaStarted = false;
+                window.__abortedSearchUrls = [];
+                window.fetch = (input, init) => {
+                    const url = typeof input === "string" ? input : (input && input.url) || "";
+                    if (url.includes("/_tfb/api/search")) {
+                        const sig = init && init.signal;
+                        if (sig) {
+                            sig.addEventListener("abort", () => {
+                                window.__abortedSearchUrls.push(url);
+                            }, { once: true });
+                        }
+                        if (window.__holdAlphaSearch && url.includes("q=alpha")) {
+                            window.__alphaStarted = true;
+                            return new Promise((resolve, reject) => {
+                                if (sig && sig.aborted) {
+                                    reject(new DOMException("Aborted", "AbortError"));
+                                    return;
+                                }
+                                if (sig) {
+                                    sig.addEventListener("abort", () => {
+                                        reject(new DOMException("Aborted", "AbortError"));
+                                    }, { once: true });
+                                }
+                                window.__releaseAlpha = () => resolve(origFetch(input, init));
+                            });
+                        }
+                    }
+                    return origFetch(input, init);
+                };
+            })();"""
+        )
+        page.route("**/_tfb/api/search*", _search_route)
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Finding 25: AbortController aborts stale q=alpha search when user types q=beta
+        page.check("#recursive-toggle")
+        page.fill("#filter-input", "alpha")
+        page.wait_for_function("() => window.__alphaStarted === true")
+        page.evaluate("() => { window.__holdAlphaSearch = false; }")
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=beta" in r.url and r.status == 200):
+            page.fill("#filter-input", "beta")
+        page.wait_for_selector('.name-link[title="beta_hit.txt"]')
+        page.wait_for_selector('.name-link[title="beta_deep.txt"]')
+        self.assertEqual(page.locator('.name-link[title="alpha_hit.txt"]').count(), 0)
+        aborted_urls = page.evaluate("() => window.__abortedSearchUrls")
+        self.assertTrue(any("q=alpha" in u for u in aborted_urls), f"expected q=alpha abort in {aborted_urls}")
+
+        # Finding 27: Hidden-subtree pruning via include_hidden=0|1
+        self.assertTrue(any("include_hidden=0" in u and "q=beta" in u for u in search_urls), search_urls)
+        self.assertNotIn("search truncated", page.locator("#footer-stats").text_content() or "")
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "include_hidden=1" in r.url and r.status == 200):
+            page.check("#hidden-toggle")
+        page.wait_for_function("() => (document.getElementById('footer-stats')?.textContent || '').includes('search truncated')")
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "include_hidden=0" in r.url and r.status == 200):
+            page.uncheck("#hidden-toggle")
+        page.wait_for_function("() => !(document.getElementById('footer-stats')?.textContent || '').includes('search truncated')")
+        page.wait_for_selector('.name-link[title="beta_deep.txt"]')
+
+        # Finding 26: Recursive search refresh keeps stale dimming & reconciles selection
+        page.locator('input[aria-label="Select beta_deep.txt"]').click()
+        page.wait_for_selector("#bulk-bar:not([hidden])")
+        hold_state["refresh"] = True
+        with page.expect_request(lambda r: "/_tfb/api/search" in r.url and "q=beta" in r.url):
+            page.click("#refresh-btn")
+        page.wait_for_selector("#table-shell.is-search-stale")
+        self.assertIn("refreshing...", page.locator("#footer-stats").text_content() or "")
+        hold_state["refresh"] = False
+        self.assertEqual(len(held_refresh), 1)
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=beta" in r.url and r.status == 200):
+            held_refresh.pop(0).continue_()
+        page.wait_for_selector("#table-shell:not(.is-search-stale)")
+        self.assertTrue(page.locator('input[aria-label="Select beta_deep.txt"]').is_checked())
+
+        # External create + delete under nested dir updates recursive search on refresh and prunes selection
+        (sub / "beta_ws_new.txt").write_text("new", encoding="utf-8")
+        (sub / "beta_deep.txt").unlink()
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=beta" in r.url and r.status == 200):
+            page.click("#refresh-btn")
+        page.wait_for_selector('.name-link[title="beta_ws_new.txt"]', timeout=5000)
+        page.wait_for_function("() => !document.querySelector('.name-link[title=\"beta_deep.txt\"]')", timeout=5000)
+        page.wait_for_selector("#bulk-bar[hidden]", state="attached", timeout=5000)
+        page.unroute("**/_tfb/api/search*", _search_route)
+
+        # Risk R4: Hidden-by-filter selection disclosure (Desktop, 360px Dark reduced_motion, --read-only)
+        page.uncheck("#recursive-toggle")
+        page.fill("#filter-input", "")
+        page.wait_for_selector('.name-link[title="alpha_hit.txt"]')
+        page.locator('input[aria-label="Select alpha_hit.txt"]').click()
+        page.locator('input[aria-label="Select beta_hit.txt"]').click()
+        page.fill("#filter-input", "alpha")
+        page.wait_for_selector("#bulk-hidden-badge:not([hidden])")
+        self.assertTrue((page.locator("#bulk-summary").text_content() or "").startswith("2 selected"))
+        self.assertIn("1 hidden by filter", page.locator("#bulk-summary").get_attribute("title") or "")
+        self.assertEqual(page.locator("#bulk-hidden-badge").text_content(), "1 hidden by filter")
+
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn(
+            "Includes 1 item currently hidden by active filters or search.",
+            page.locator("#confirm-dialog").text_content() or "",
+        )
+        page.click("#confirm-cancel-btn")
+
+        page.click("#bulk-move-btn")
+        page.wait_for_selector("#picker-dialog[open]")
+        self.assertIn("(1 hidden by filter)", page.locator("#picker-subtitle").text_content() or "")
+        page.click("#picker-cancel-btn")
+
+        # 360px Dark reduced_motion: zero horizontal overflow + visible badge & dialog
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('input[aria-label="Select alpha_hit.txt"]').click()
+        mob.locator('input[aria-label="Select beta_hit.txt"]').click()
+        mob.fill("#filter-input", "alpha")
+        mob.wait_for_selector("#bulk-hidden-badge:not([hidden])")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click("#bulk-delete-btn")
+        mob.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn(
+            "Includes 1 item currently hidden by active filters or search.",
+            mob.locator("#confirm-dialog").text_content() or "",
+        )
+        mob.click("#confirm-cancel-btn")
+
+        # --read-only compatibility
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('input[aria-label="Select alpha_hit.txt"]').click()
+        ro_page.locator('input[aria-label="Select beta_hit.txt"]').click()
+        ro_page.fill("#filter-input", "alpha")
+        ro_page.wait_for_selector("#bulk-hidden-badge:not([hidden])")
+        self.assertEqual(ro_page.locator("#bulk-hidden-badge").text_content(), "1 hidden by filter")
+        ro_page.fill("#filter-input", "beta")
+        with ro_page.expect_response(lambda r: "/_tfb/api/search" in r.url and "include_hidden=0" in r.url and r.status == 200):
+            ro_page.check("#recursive-toggle")
+        ro_page.wait_for_selector('.name-link[title="beta_ws_new.txt"]')
+
+    def _start_polling_bundle_server(self, root: Path, *, poll_interval: float = 30.0) -> str:
+        cfg = BUNDLE.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+        srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+        srv.fs_watcher.stop()
+        srv.fs_watcher = BUNDLE.DirectoryWatcher(
+            root,
+            srv._on_external_fs_change,
+            poll_interval=poll_interval,
+            force_polling=True,
+        )
+        srv.fs_watcher.start()
+        host, port = srv.server_address[:2]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+
+        def _stop() -> None:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+        self.addCleanup(_stop)
+        return f"http://{host}:{port}"
+
+    def test_v224_wave3_e2e_ws_reconnect_reconcile_and_uncertain_freshness_ui(self) -> None:
+        # Risk R4: WS disconnect -> reconnect triggers automatic directory reconciliation
+        root = self._make_temp_dir()
+        (root / "seed.txt").write_text("seed", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.add_init_script(
+            """(() => {
+                const OrigWS = window.WebSocket;
+                window.__lastWs = null;
+                window.WebSocket = function(url, protocols) {
+                    const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+                    window.__lastWs = ws;
+                    return ws;
+                };
+                window.WebSocket.prototype = OrigWS.prototype;
+                Object.assign(window.WebSocket, OrigWS);
+            })();"""
+        )
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.evaluate("() => window.__lastWs.close()")
+        page.wait_for_selector("#sync-status.offline")
+        self.assertEqual(page.locator("#sync-status .sync-label").text_content(), "Offline")
+        (root / "created_during_outage.txt").write_text("offline-drop", encoding="utf-8")
+        page.wait_for_selector("#sync-status.live", timeout=5000)
+        page.wait_for_selector('.name-link[title="created_during_outage.txt"]', timeout=5000)
+
+        # Finding 47: Polling >2,000 entries displays Uncertain badge, footer hint, and click-to-refresh
+        big_root = self._make_temp_dir()
+        big = big_root / "big"
+        big.mkdir()
+        for idx in range(2001):
+            (big / f"f_{idx:04d}.txt").write_text("x", encoding="utf-8")
+        poll_url = self._start_polling_bundle_server(big_root, poll_interval=30.0)
+
+        pp = self._open_page(viewport=(1280, 800))
+        pp.goto(f"{poll_url}/big", wait_until="networkidle")
+        pp.wait_for_selector("#file-tbody tr")
+        pp.wait_for_selector("#sync-status.uncertain", timeout=5000)
+        self.assertEqual(pp.locator("#sync-status .sync-label").text_content(), "Uncertain")
+        self.assertIn("freshness uncertain (>2,000 items)", pp.locator("#footer-stats").text_content() or "")
+
+        (big / "zz_after_click.txt").write_text("fresh", encoding="utf-8")
+        with pp.expect_response(lambda r: "/_tfb/api/list" in r.url and r.status == 200):
+            pp.click("#sync-status")
+        pp.wait_for_selector('.name-link[title="zz_after_click.txt"]', timeout=5000)
+
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{poll_url}/big", wait_until="networkidle")
+        mob.wait_for_selector("#file-tbody tr")
+        mob.wait_for_selector("#sync-status.uncertain", timeout=5000)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+    def test_v224_defect_e2e_polling_crossing_2000_keeps_uncertain_badge(self) -> None:
+        # DEF-v2.2.4-17 (E2E): After a polled folder crosses from 2,000 to 2,002 entries and the
+        # user clicks Refresh, the subsequent WS watch_status frame must not revert #sync-status
+        # back from .uncertain to .live.
+        big_root = self._make_temp_dir()
+        grow = big_root / "grow"
+        grow.mkdir()
+        for idx in range(2000):
+            (grow / f"f_{idx:04d}.txt").write_text("x", encoding="utf-8")
+        poll_url = self._start_polling_bundle_server(big_root, poll_interval=30.0)
+
+        page = self._open_page(viewport=(1280, 800))
+        page.add_init_script(
+            """(() => {
+                const OrigWS = window.WebSocket;
+                window.__wsStatusCount = 0;
+                window.WebSocket = function(url, protocols) {
+                    const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+                    ws.addEventListener("message", (ev) => {
+                        try {
+                            const msg = JSON.parse(ev.data || "{}");
+                            if (msg.type === "watch_status") window.__wsStatusCount += 1;
+                        } catch (_) {}
+                    });
+                    return ws;
+                };
+                window.WebSocket.prototype = OrigWS.prototype;
+                Object.assign(window.WebSocket, OrigWS);
+            })();"""
+        )
+        page.goto(f"{poll_url}/grow", wait_until="networkidle")
+        page.wait_for_selector("#file-tbody tr")
+        page.wait_for_selector("#sync-status.live", timeout=5000)
+        page.wait_for_function("() => window.__wsStatusCount >= 1")
+        before_cnt = int(page.evaluate("() => window.__wsStatusCount"))
+
+        (grow / "f_2000.txt").write_text("x", encoding="utf-8")
+        (grow / "f_2001.txt").write_text("x", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/list" in r.url and r.status == 200):
+            page.click("#refresh-btn")
+        page.wait_for_function(f"() => window.__wsStatusCount > {before_cnt}", timeout=5000)
+        self._wait_raf(page, 4)
+        self.assertTrue(
+            page.locator("#sync-status").evaluate("el => el.classList.contains('uncertain')"),
+            f"WS watch_status reverted badge after crossing >2,000 entries: label={page.locator('#sync-status .sync-label').text_content()!r}, cls={page.locator('#sync-status').get_attribute('class')!r}",
+        )
+        self.assertEqual(page.locator("#sync-status .sync-label").text_content(), "Uncertain")
+
 

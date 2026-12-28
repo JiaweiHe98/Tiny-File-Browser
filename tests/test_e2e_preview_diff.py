@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 from urllib.parse import quote
 
 from .e2e_harness import E2EBaseCase, _is_allowed_browser_request_url
@@ -636,11 +637,6 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self.assertTrue(page.locator(".diff-table").evaluate("el => el.classList.contains('select-side-a')"))
         page.keyboard.press("]")
         self.assertTrue((page.locator("#diff-hunk-pos").text_content() or "").startswith("1/"))
-        page.click("#diff-copy-patch-btn")
-        page.wait_for_selector("#diff-copy-patch-btn.is-copied")
-        with page.expect_download() as patch_dl:
-            page.click("#diff-dl-patch-btn")
-        self.assertTrue(patch_dl.value.suggested_filename.endswith(".patch"))
 
         # Live WebSocket stale banner + Reload diff
         (root / "v1.txt").write_bytes(("\r\n".join(lines_a) + "\r\nextra line\r\n").encode("utf-8"))
@@ -658,8 +654,8 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.wait_for_function("() => !document.getElementById('diff-dialog').open")
         page.click("#bulk-clear-btn")
 
-        # 2. Cross-folder Compare with... via #picker-dialog mode="file"
-        page.click('button[aria-label="Actions for v1.txt"]')
+        # 2. Cross-folder Compare with... via #picker-dialog mode="file" (matching LF pair v2.txt vs other/v3.txt)
+        page.click('button[aria-label="Actions for v2.txt"]')
         page.locator('#row-menu .menu-item:has-text("Compare with...")').click()
         page.wait_for_selector("#picker-dialog[open]")
         page.locator('.picker-row:has-text("other")').click()
@@ -668,6 +664,14 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.click("#picker-submit-btn")
         page.wait_for_selector("#diff-dialog[open]")
         page.wait_for_function("() => document.getElementById('diff-title').textContent.includes('v3.txt')")
+        if page.locator("#diff-ws-btn.active").count() > 0:
+            page.click("#diff-ws-btn")
+            page.wait_for_selector("#diff-ws-btn:not(.active)")
+        page.click("#diff-copy-patch-btn")
+        page.wait_for_selector("#diff-copy-patch-btn.is-copied")
+        with page.expect_download() as patch_dl:
+            page.click("#diff-dl-patch-btn")
+        self.assertTrue(patch_dl.value.suggested_filename.endswith(".patch"))
         page.click("#diff-close-btn")
 
         # Dedicated context for intentional 404 reload error (keeps main page strict on console errors)
@@ -1326,4 +1330,476 @@ class E2EPreviewDiffTests(E2EBaseCase):
         )
         self.assertEqual(target.read_text(encoding="utf-8"), "v2")
         page.unroute("**/_tfb/api/save", _hold_save)
+
+    def _apply_patch_binary(self, a_bytes: bytes, patch_bytes: bytes, name: str) -> tuple[int, bytes, str]:
+        tmp = self._make_temp_dir()
+        target = tmp / name
+        target.write_bytes(a_bytes)
+        patch_file = tmp / "change.patch"
+        patch_file.write_bytes(patch_bytes)
+        proc = subprocess.run(
+            ["patch", "--binary", "-u", "-f", str(target), str(patch_file)],
+            capture_output=True,
+            check=False,
+        )
+        out_bytes = target.read_bytes()
+        diag = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        return proc.returncode, out_bytes, diag
+
+    def _open_diff_pair(self, page, name_a: str, name_b: str) -> None:
+        if page.locator("#diff-dialog[open]").count() > 0:
+            page.click("#diff-close-btn")
+            page.wait_for_function("() => !document.getElementById('diff-dialog').open")
+        if page.locator("#bulk-bar:not([hidden])").count() > 0:
+            page.click("#bulk-clear-btn")
+            page.wait_for_selector("#bulk-bar[hidden]", state="attached")
+        page.locator(f'input[aria-label="Select {name_a}"]').click()
+        page.locator(f'input[aria-label="Select {name_b}"]').click()
+        page.wait_for_selector("#bulk-diff-btn:not([hidden])")
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and r.status == 200):
+            page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open]")
+        page.wait_for_selector("#diff-summary-bar:not([hidden])")
+
+    def _download_patch_bytes(self, page) -> bytes:
+        with page.expect_download() as dl_info:
+            page.click("#diff-dl-patch-btn")
+        p_path = dl_info.value.path()
+        self.assertIsNotNone(p_path)
+        return Path(p_path).read_bytes()
+
+    def test_v224_wave3_e2e_diff_verdicts_emoji_marks_patch_roundtrip_and_rev_409(self) -> None:
+        root = self._make_temp_dir()
+        (root / "eq_a.txt").write_bytes(b"same\ntext\n")
+        (root / "eq_b.txt").write_bytes(b"same\ntext\n")
+        (root / "ws_a.txt").write_bytes(b"foo  bar\n")
+        (root / "ws_b.txt").write_bytes(b"foo bar\n")
+        (root / "bom_a.txt").write_bytes(b"\xef\xbb\xbfhello\n")
+        (root / "bom_b.txt").write_bytes(b"hello\n")
+        (root / "lossy_a.txt").write_bytes(b"line\n" * 2000 + b"\xff\xfe\n")
+        (root / "lossy_b.txt").write_bytes(b"line\n" * 2000 + b"\xff\xfd\n")
+        (root / "emo_a.txt").write_text("\U0001f680\U0001f9ea prefix old_token suffix\n", encoding="utf-8")
+        (root / "emo_b.txt").write_text("\U0001f680\U0001f9ea prefix new_token suffix\n", encoding="utf-8")
+
+        # Patch round-trip fixtures
+        sp_lines_a = [f"s{i:02d}" for i in range(25)]
+        sp_lines_b = list(sp_lines_a)
+        sp_lines_b[1] = "s01 MOD"
+        sp_lines_b[22] = "s22 MOD"
+        sp_a = ("\n".join(sp_lines_a) + "\n").encode("utf-8")
+        sp_b = ("\n".join(sp_lines_b) + "\n").encode("utf-8")
+        (root / "my file a.txt").write_bytes(sp_a)
+        (root / "my file b.txt").write_bytes(sp_b)
+
+        tnl_yes = b"alpha\nbeta\n"
+        tnl_no = b"alpha\nbeta"
+        (root / "tnl_yes.txt").write_bytes(tnl_yes)
+        (root / "tnl_no.txt").write_bytes(tnl_no)
+
+        eq_eof_a = b"a\nb\nc\n"
+        eq_eof_b = b"aX\nb\nc"
+        (root / "eqeof_a.txt").write_bytes(eq_eof_a)
+        (root / "eqeof_b.txt").write_bytes(eq_eof_b)
+
+        both_nonl_a = b"a\nb"
+        both_nonl_b = b"aX\nb"
+        (root / "bnl_a.txt").write_bytes(both_nonl_a)
+        (root / "bnl_b.txt").write_bytes(both_nonl_b)
+
+        crlf_a = b"one\r\ntwo\r\n"
+        crlf_b = b"oneX\r\ntwo\r\n"
+        (root / "crlf_a.txt").write_bytes(crlf_a)
+        (root / "crlf_b.txt").write_bytes(crlf_b)
+
+        gap_lines = [f"g{i:02d}" for i in range(40)]
+        gap_b = list(gap_lines)
+        gap_b[0] = "g00 A"
+        gap_b[39] = "g39 Z"
+        (root / "gap_a.txt").write_bytes(("\n".join(gap_lines) + "\n").encode("utf-8"))
+        (root / "gap_b.txt").write_bytes(("\n".join(gap_b) + "\n").encode("utf-8"))
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Identical LF
+        self._open_diff_pair(page, "eq_a.txt", "eq_b.txt")
+        self.assertIn("Identical", page.locator("#diff-summary-bar").text_content() or "")
+        self.assertIn("Files are identical.", page.locator("#diff-body").text_content() or "")
+
+        # Whitespace-only diff with ignore_ws ON
+        self._open_diff_pair(page, "ws_a.txt", "ws_b.txt")
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and "ignore_ws=1" in r.url):
+            page.click("#diff-ws-btn")
+        page.wait_for_function("() => (document.getElementById('diff-summary-bar')?.textContent || '').includes('Equivalent')")
+        ws_sum = page.locator("#diff-summary-bar").text_content() or ""
+        self.assertIn("Equivalent (whitespace ignored)", ws_sum)
+        self.assertNotIn("\u2713 Identical", ws_sum)
+        self.assertIn("No differences when ignoring whitespace (bytes differ).", page.locator("#diff-body").text_content() or "")
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and "ignore_ws=0" in r.url):
+            page.click("#diff-ws-btn")
+
+        # BOM-only diff -> warning + patch buttons disabled
+        self._open_diff_pair(page, "bom_a.txt", "bom_b.txt")
+        bom_sum = page.locator("#diff-summary-bar").text_content() or ""
+        self.assertIn("Text identical (bytes differ)", bom_sum)
+        self.assertIn("BOM differs", bom_sum)
+        self.assertTrue(page.locator("#diff-copy-patch-btn").is_disabled())
+        self.assertTrue(page.locator("#diff-dl-patch-btn").is_disabled())
+
+        # Invalid UTF-8 (lossy decode) -> warning + patch buttons disabled
+        self._open_diff_pair(page, "lossy_a.txt", "lossy_b.txt")
+        self.assertIn("Invalid UTF-8 (lossy)", page.locator("#diff-summary-bar").text_content() or "")
+        self.assertTrue(page.locator("#diff-copy-patch-btn").is_disabled())
+        self.assertTrue(page.locator("#diff-dl-patch-btn").is_disabled())
+
+        # Emoji code-point highlight marks (Finding 33)
+        self._open_diff_pair(page, "emo_a.txt", "emo_b.txt")
+        del_mark = page.locator(".diff-mark-del").first.text_content() or ""
+        add_mark = page.locator(".diff-mark-add").first.text_content() or ""
+        self.assertIn(del_mark, ("old", "old_token"))
+        self.assertIn(add_mark, ("new", "new_token"))
+        self.assertIn("\U0001f680\U0001f9ea", page.locator(".diff-code-a").first.text_content() or "")
+        self.assertIn("\U0001f680\U0001f9ea", page.locator(".diff-code-b").first.text_content() or "")
+        has_lone_surrogate = page.evaluate(
+            """() => {
+                const txt = document.getElementById('diff-body').textContent || '';
+                for (let i = 0; i < txt.length; i += 1) {
+                    const c = txt.charCodeAt(i);
+                    if (c >= 0xD800 && c <= 0xDBFF) {
+                        const n = txt.charCodeAt(i + 1);
+                        if (!(n >= 0xDC00 && n <= 0xDFFF)) return true;
+                        i += 1;
+                    } else if (c >= 0xDC00 && c <= 0xDFFF) return true;
+                }
+                return false;
+            }"""
+        )
+        self.assertFalse(has_lone_surrogate)
+
+        # Real patch --binary round-trips (Finding 31)
+        self._open_diff_pair(page, "my file a.txt", "my file b.txt")
+        sp_patch = self._download_patch_bytes(page)
+        self.assertIn(b"--- a/my file a.txt\t\n", sp_patch)
+        self.assertIn(b"+++ b/my file b.txt\t\n", sp_patch)
+        rc, out, diag = self._apply_patch_binary(sp_a, sp_patch, "my file a.txt")
+        self.assertEqual(rc, 0, diag)
+        self.assertEqual(out, sp_b)
+
+        for name_a, data_a, name_b, data_b, expect_marker, expect_crlf in (
+            ("tnl_yes.txt", tnl_yes, "tnl_no.txt", tnl_no, True, False),
+            ("tnl_no.txt", tnl_no, "tnl_yes.txt", tnl_yes, True, False),
+            ("eqeof_a.txt", eq_eof_a, "eqeof_b.txt", eq_eof_b, True, False),
+            ("bnl_a.txt", both_nonl_a, "bnl_b.txt", both_nonl_b, True, False),
+            ("crlf_a.txt", crlf_a, "crlf_b.txt", crlf_b, False, True),
+        ):
+            self._open_diff_pair(page, name_a, name_b)
+            patch_bytes = self._download_patch_bytes(page)
+            if expect_marker:
+                self.assertIn(b"\\ No newline at end of file", patch_bytes, (name_a, name_b))
+            if expect_crlf:
+                self.assertIn(b"\r\n", patch_bytes, (name_a, name_b))
+            rc, out, diag = self._apply_patch_binary(data_a, patch_bytes, name_a)
+            self.assertEqual(rc, 0, f"{name_a}->{name_b}: {diag}")
+            self.assertEqual(out, data_b, f"{name_a}->{name_b}")
+
+        # Revision-bound gap expansion 409 (Risk R6)
+        self._open_diff_pair(page, "gap_a.txt", "gap_b.txt")
+        page.wait_for_selector(".diff-gap-btn")
+        (root / "gap_a.txt").write_bytes(("MUTATED\n" + "\n".join(gap_lines[1:]) + "\n").encode("utf-8"))
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and "slice_a=" in r.url and r.status == 409):
+            page.locator(".diff-gap-btn").first.click()
+        page.wait_for_selector("#diff-stale-banner:not([hidden])")
+        self.assertTrue(page.locator("#diff-copy-patch-btn").is_disabled())
+        self.assertTrue(page.locator("#diff-dl-patch-btn").is_disabled())
+        self.assertTrue(page.locator("#diff-dialog #toast-container.in-modal .toast.error").is_visible())
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and r.status == 200):
+            page.click("#diff-stale-reload-btn")
+        page.wait_for_selector("#diff-stale-banner[hidden]", state="attached")
+        self.assertFalse(page.locator("#diff-copy-patch-btn").is_disabled())
+        self.assertFalse(page.locator("#diff-dl-patch-btn").is_disabled())
+
+        # 360px Dark reduced_motion + --read-only zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        self._open_diff_pair(mob, "gap_a.txt", "gap_b.txt")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self._open_diff_pair(ro_page, "gap_a.txt", "gap_b.txt")
+        self.assertFalse(ro_page.locator("#diff-copy-patch-btn").is_disabled())
+
+    def test_v224_wave3_e2e_hex_53bit_sparse_4gib_and_if_match_412_reload(self) -> None:
+        root = self._make_temp_dir()
+        huge = root / "huge_5g.bin"
+        with huge.open("wb") as f:
+            f.write(b"HEAD0123")
+            f.seek(0x100000000)
+            f.write(b"OVER4GIB_MARK!!")
+            f.seek(5 * 1024**3 + 48)
+            f.write(b"TAIL_5GIB_END!\x00\x01")
+        mut = root / "mut.bin"
+        mut.write_bytes(b"A" * 16384 + b"B" * 16384)
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(412,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Finding 46: 53-bit safe Hex offsets above 4 GiB + BigInt Go-to validation
+        page.locator('.name-link[title="huge_5g.bin"]').dblclick()
+        page.wait_for_selector("#preview-open-hex-btn")
+        page.click("#preview-open-hex-btn")
+        page.wait_for_selector(".hex-row")
+        self.assertEqual(page.locator(".hex-off").first.text_content(), "00000000")
+        self.assertIn("HEAD0123", page.locator(".hex-ascii").first.text_content() or "")
+
+        page.fill(".hex-goto-input", "0x100000000")
+        with page.expect_response(lambda r: "/_tfb/raw/" in r.url and r.status == 206):
+            page.click('.hex-goto-form button[type="submit"]')
+        page.wait_for_function("() => document.querySelector('.hex-off')?.textContent === '100000000'")
+        self.assertTrue((page.locator(".hex-range-info").text_content() or "").startswith("0x100000000"))
+        self.assertIn("OVER4GIB_MARK!!", page.locator(".hex-ascii").first.text_content() or "")
+
+        with page.expect_response(lambda r: "/_tfb/raw/" in r.url and r.status == 206):
+            page.click('#preview-dialog .hex-toolbar button:has-text("Last")')
+        page.wait_for_function("() => (document.querySelector('.hex-off')?.textContent || '').startsWith('14000')")
+        self.assertEqual(len(page.locator(".hex-off").first.text_content() or ""), 9)
+        self.assertIn("TAIL_5GIB_END!", page.locator(".hex-view-wrap").text_content() or "")
+        saved_off = page.locator(".hex-off").first.text_content()
+
+        for bad_off in ("-1", "0xZZ", "9007199254740992", "0x20000000000000"):
+            page.fill(".hex-goto-input", bad_off)
+            page.click('.hex-goto-form button[type="submit"]')
+            page.wait_for_selector("#preview-dialog #toast-container.in-modal .toast.error")
+            self.assertIn("Invalid byte offset", page.locator("#preview-dialog #toast-container.in-modal").text_content() or "")
+            self.assertEqual(page.locator(".hex-off").first.text_content(), saved_off)
+
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Risk R6: If-Match / ETag pinning 412 stale state + Reload button
+        page.locator('.name-link[title="mut.bin"]').dblclick()
+        page.wait_for_selector("#preview-open-hex-btn")
+        page.click("#preview-open-hex-btn")
+        page.wait_for_selector(".hex-row")
+        self.assertEqual(page.locator(".hx").first.text_content(), "41")
+
+        mut.write_bytes(b"C" * 32768)
+        with page.expect_response(lambda r: "/_tfb/raw/" in r.url and r.status == 412):
+            page.click('#preview-dialog .hex-toolbar button:has-text("Next")')
+        page.wait_for_selector("#preview-notice:not([hidden])")
+        self.assertIn("File changed on disk while viewing Hex", page.locator("#preview-notice").text_content() or "")
+        self.assertEqual(page.locator(".hex-range-info").text_content(), "Revision changed")
+        self.assertTrue(
+            page.locator('#preview-dialog #toast-container.in-modal .toast.error:has-text("File changed on disk")').is_visible()
+        )
+        self.assertEqual(page.locator(".hx").first.text_content(), "41")
+
+        with page.expect_response(lambda r: "/_tfb/raw/" in r.url and r.status == 206):
+            page.click('#preview-dialog .hex-toolbar button:has-text("Reload")')
+        page.wait_for_selector("#preview-notice[hidden]", state="attached")
+        page.wait_for_function("() => document.querySelector('.hx')?.textContent === '43'")
+        with page.expect_response(lambda r: "/_tfb/raw/" in r.url and r.status == 206):
+            page.click('#preview-dialog .hex-toolbar button:has-text("Next")')
+        page.wait_for_function("() => document.querySelector('.hex-off')?.textContent === '00004000'")
+        self.assertEqual(page.locator(".hx").first.text_content(), "43")
+
+        # 360px Dark reduced_motion + --read-only zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('.name-link[title="mut.bin"]').dblclick()
+        mob.wait_for_selector("#preview-open-hex-btn")
+        mob.click("#preview-open-hex-btn")
+        mob.wait_for_selector(".hex-row")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('.name-link[title="huge_5g.bin"]').dblclick()
+        ro_page.wait_for_selector("#preview-open-hex-btn")
+        ro_page.click("#preview-open-hex-btn")
+        ro_page.wait_for_selector(".hex-row")
+        self.assertEqual(ro_page.locator(".hex-off").first.text_content(), "00000000")
+
+    def test_v224_defect_e2e_patch_buttons_must_disable_on_ignore_ws_eol_cr_mixed(self) -> None:
+        # DEF-v2.2.4-14: UI _getPatchUiBlockReason() must honor backend patch_exportable/patch_block_reason
+        # and disable Copy/Download Patch for ignore_ws, mismatched line endings, bare CR, and Mixed EOL.
+        root = self._make_temp_dir()
+        (root / "lf_a.txt").write_bytes(b"hello\nworld\n")
+        (root / "lf_b.txt").write_bytes(b"hello\nWORLD\n")
+        (root / "crlf_b.txt").write_bytes(b"hello\r\nWORLD\r\n")
+        (root / "cr_a.txt").write_bytes(b"a\rb\r")
+        (root / "cr_b.txt").write_bytes(b"a\rc\r")
+        (root / "mix_a.txt").write_bytes(b"a\r\nb\nc\n")
+        (root / "mix_b.txt").write_bytes(b"a\r\nB\nc\n")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        failures: list[str] = []
+
+        self._open_diff_pair(page, "lf_a.txt", "lf_b.txt")
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and "ignore_ws=1" in r.url):
+            page.click("#diff-ws-btn")
+        page.wait_for_selector("#diff-ws-btn.active")
+        if not (page.locator("#diff-copy-patch-btn").is_disabled() and page.locator("#diff-dl-patch-btn").is_disabled()):
+            failures.append("ignore_ws=1")
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and "ignore_ws=0" in r.url):
+            page.click("#diff-ws-btn")
+
+        for label, a_name, b_name in (
+            ("LF_vs_CRLF", "lf_a.txt", "crlf_b.txt"),
+            ("bare_CR", "cr_a.txt", "cr_b.txt"),
+            ("Mixed_EOL", "mix_a.txt", "mix_b.txt"),
+        ):
+            self._open_diff_pair(page, a_name, b_name)
+            copy_dis = page.locator("#diff-copy-patch-btn").is_disabled()
+            dl_dis = page.locator("#diff-dl-patch-btn").is_disabled()
+            if not (copy_dis and dl_dis):
+                failures.append(label)
+            else:
+                self.assertTrue(page.locator("#diff-copy-patch-btn").get_attribute("title"))
+                self.assertTrue(page.locator("#diff-dl-patch-btn").get_attribute("title"))
+
+        self.assertEqual(failures, [], f"Patch buttons remained enabled for non-exportable cases: {failures}")
+
+    def test_v224_defect_e2e_unified_patch_roundtrip_gap_trailing_nl_and_crlf_none(self) -> None:
+        # DEF-v2.2.4-15 (E2E): Unified patch export must round-trip exact bytes via `patch --binary -u`
+        # when (A) EOF trailing-newline change is in gap_after while line 1 changed (equal and
+        # asymmetric line counts), and (B) comparing eol="None" against eol="CRLF" in both directions.
+        root = self._make_temp_dir()
+        lines = [f"line {i:02d}" for i in range(1, 21)]
+        gap_nl_a = ("\n".join(lines) + "\n").encode("utf-8")
+        lines_b = list(lines)
+        lines_b[0] = "line 01 MOD"
+        gap_nl_b = ("\n".join(lines_b)).encode("utf-8")
+        (root / "gap_nl_a.txt").write_bytes(gap_nl_a)
+        (root / "gap_nl_b.txt").write_bytes(gap_nl_b)
+
+        asym_b_lines = [lines[0], "inserted 1", "inserted 2"] + lines[1:]
+        asym_nl_b = ("\n".join(asym_b_lines)).encode("utf-8")
+        (root / "asym_nl_b.txt").write_bytes(asym_nl_b)
+
+        none_a = b"hello"
+        crlf_b = b"hello\r\n"
+        (root / "none_a.txt").write_bytes(none_a)
+        (root / "crlf_b.txt").write_bytes(crlf_b)
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        self._open_diff_pair(page, "gap_nl_a.txt", "gap_nl_b.txt")
+        patch_a = self._download_patch_bytes(page)
+        rc_a, out_a, diag_a = self._apply_patch_binary(gap_nl_a, patch_a, "gap_nl_a.txt")
+        self.assertEqual(rc_a, 0, diag_a)
+        self.assertEqual(out_a, gap_nl_b, "gap_after trailing NL change was silently dropped from exported patch")
+
+        self._open_diff_pair(page, "gap_nl_a.txt", "asym_nl_b.txt")
+        patch_asym = self._download_patch_bytes(page)
+        rc_as, out_as, diag_as = self._apply_patch_binary(gap_nl_a, patch_asym, "gap_nl_a.txt")
+        self.assertEqual(rc_as, 0, diag_as)
+        self.assertEqual(out_as, asym_nl_b, "asymmetric gap_after trailing NL change failed exact round-trip")
+
+        self._open_diff_pair(page, "none_a.txt", "crlf_b.txt")
+        if not page.locator("#diff-dl-patch-btn").is_disabled():
+            patch_b = self._download_patch_bytes(page)
+            rc_b, out_b, diag_b = self._apply_patch_binary(none_a, patch_b, "none_a.txt")
+            self.assertEqual(rc_b, 0, diag_b)
+            self.assertEqual(out_b, crlf_b, "None -> CRLF patch did not reproduce exact CRLF bytes")
+
+        self._open_diff_pair(page, "crlf_b.txt", "none_a.txt")
+        if not page.locator("#diff-dl-patch-btn").is_disabled():
+            patch_r = self._download_patch_bytes(page)
+            rc_r, out_r, diag_r = self._apply_patch_binary(crlf_b, patch_r, "crlf_b.txt")
+            self.assertEqual(rc_r, 0, diag_r)
+            self.assertEqual(out_r, none_a, "CRLF -> None patch did not reproduce exact None bytes")
+
+    def test_v224_defect_e2e_truncated_diff_must_not_render_text_identical(self) -> None:
+        # DEF-v2.2.4-16 (E2E): Truncated diff whose lines 1..15,000 match while lines 15,001..15,010
+        # differ must display "Window matches (files differ)" and not "Text identical" or
+        # "Equivalent (whitespace ignored)".
+        root = self._make_temp_dir()
+        prefix = "".join(["same line\n"] * 15000)
+        (root / "trunc_a.txt").write_text(prefix + "".join(["tail A\n"] * 10), encoding="utf-8")
+        (root / "trunc_b.txt").write_text(prefix + "".join(["tail B\n"] * 10), encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        self._open_diff_pair(page, "trunc_a.txt", "trunc_b.txt")
+        sum_txt = page.locator("#diff-summary-bar").text_content() or ""
+        body_txt = page.locator("#diff-body").text_content() or ""
+        self.assertIn("Window matches (files differ)", sum_txt)
+        self.assertNotIn("Text identical", sum_txt, f"misleading summary on truncated diff: {sum_txt!r}")
+        self.assertNotIn("Text lines match, but file bytes differ", body_txt)
+
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and "ignore_ws=1" in r.url):
+            page.click("#diff-ws-btn")
+        page.wait_for_selector("#diff-ws-btn.active")
+        sum_ws = page.locator("#diff-summary-bar").text_content() or ""
+        self.assertIn("Window matches (files differ)", sum_ws)
+        self.assertNotIn("Equivalent (whitespace ignored)", sum_ws, f"misleading ignore_ws summary on truncated diff: {sum_ws!r}")
+
+    def test_v224_defect_e2e_bom_both_sides_patch_must_apply_or_block(self) -> None:
+        # DEF-v2.2.4-18: When both sides carry a UTF-8 BOM and text differs on line 1, the patch
+        # exporter strips the BOM from hunk text, so patch export must either be disabled or apply
+        # cleanly via `patch --binary -u` preserving the BOM.
+        root = self._make_temp_dir()
+        bom_a = b"\xef\xbb\xbfline1\nline2\n"
+        bom_b = b"\xef\xbb\xbfline1_mod\nline2\n"
+        (root / "boma.txt").write_bytes(bom_a)
+        (root / "bomb.txt").write_bytes(bom_b)
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        self._open_diff_pair(page, "boma.txt", "bomb.txt")
+        if not page.locator("#diff-dl-patch-btn").is_disabled():
+            patch_bytes = self._download_patch_bytes(page)
+            rc, out, diag = self._apply_patch_binary(bom_a, patch_bytes, "boma.txt")
+            self.assertEqual(rc, 0, f"BOM patch failed to apply cleanly: {diag}")
+            self.assertEqual(out, bom_b, "BOM patch did not preserve exact File B bytes")
+
+    def test_v224_defect_e2e_diff_gap_expand_over_1mb_unchanged_must_succeed(self) -> None:
+        # DEF-v2.2.4-19 (E2E): Expanding a collapsed gap on unchanged >1 MB files fails with 409
+        # file_changed because slice_diff_gap() checks startswith("v1:content:") instead of "v1:file:".
+        root = self._make_temp_dir()
+        lines = [f"row {i:06d} " + ("x" * 100) for i in range(10000)]
+        lines_b = list(lines)
+        lines_b[0] = "row 000000 CHANGED " + ("x" * 100)
+        lines_b[50] = "row 000050 CHANGED " + ("x" * 100)
+        (root / "big_a.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (root / "big_b.txt").write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        self._open_diff_pair(page, "big_a.txt", "big_b.txt")
+        page.wait_for_selector(".diff-gap-btn")
+        with page.expect_response(lambda r: "/_tfb/api/diff" in r.url and "slice_a=" in r.url) as resp_info:
+            page.locator(".diff-gap-btn").first.click()
+        resp = resp_info.value
+        self.assertEqual(resp.status, 200, f"unchanged >1 MB gap expansion returned HTTP {resp.status}")
+        self.assertTrue(page.locator("#diff-stale-banner").is_hidden())
+
+
 

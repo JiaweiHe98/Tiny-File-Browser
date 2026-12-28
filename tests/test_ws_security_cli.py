@@ -535,6 +535,149 @@ class DirectoryWatcherAndExifGuardsTests(unittest.TestCase):
                 finally:
                     watcher.stop()
 
+    def test_v224_wave3_witness47_large_dir_inotify_and_polling_freshness(self) -> None:
+        # Baseline Witness 47: 2,000 vs 2,001 entries across polling fallback and Linux inotify.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            d2000 = root / "d2000"
+            d2001 = root / "d2001"
+            d2000.mkdir()
+            d2001.mkdir()
+            for idx in range(2000):
+                (d2000 / f"f_{idx:04d}.txt").write_text("x", encoding="utf-8")
+                (d2001 / f"f_{idx:04d}.txt").write_text("x", encoding="utf-8")
+            (d2001 / "f_2000.txt").write_text("x", encoding="utf-8")
+
+            # Polling fallback: 2,000 -> live, 2,001 -> uncertain
+            p_events: list[tuple[str, str]] = []
+            pw = BUNDLE.DirectoryWatcher(
+                root,
+                lambda action, path: p_events.append((action, path)),
+                poll_interval=0.08,
+                debounce_s=0.05,
+                force_polling=True,
+            )
+            pw.start()
+            try:
+                st2000 = pw.set_client_watch("p1", "/d2000")
+                self.assertEqual(st2000["backend"], "polling")
+                self.assertEqual(st2000["freshness"], "live")
+                self.assertIs(st2000["large_dir"], False)
+                self.assertEqual(st2000["entry_limit"], 2000)
+
+                (d2000 / "f_0000.txt").write_text("modified-2000", encoding="utf-8")
+                self.assertTrue(
+                    self._wait_for_event(p_events, lambda e: e == ("external", "/d2000"), timeout=2.0),
+                    f"polling failed to detect edit at 2,000 entries: {p_events}",
+                )
+
+                st2001 = pw.set_client_watch("p1", "/d2001")
+                self.assertEqual(st2001["backend"], "polling")
+                self.assertEqual(st2001["freshness"], "uncertain")
+                self.assertIs(st2001["large_dir"], True)
+                self.assertEqual(st2001["entry_limit"], 2000)
+            finally:
+                pw.stop()
+
+            # Linux inotify: forward in-place edits past coarse ("large", ...) snapshots
+            if sys.platform.startswith("linux"):
+                i_events: list[tuple[str, str]] = []
+                iw = BUNDLE.DirectoryWatcher(
+                    root,
+                    lambda action, path: i_events.append((action, path)),
+                    debounce_s=0.25,
+                    modify_throttle_s=0.08,
+                )
+                iw.start()
+                try:
+                    self.assertEqual(iw.backend, "inotify")
+                    st_i2000 = iw.set_client_watch("i1", "/d2000")
+                    self.assertEqual(st_i2000["backend"], "inotify")
+                    self.assertEqual(st_i2000["freshness"], "live")
+                    self.assertIs(st_i2000["large_dir"], False)
+
+                    (d2000 / "f_0000.txt").write_text("inotify-2000-edit", encoding="utf-8")
+                    self.assertTrue(
+                        self._wait_for_event(i_events, lambda e: e == ("external", "/d2000"), timeout=2.0),
+                        f"inotify failed to detect edit at 2,000 entries: {i_events}",
+                    )
+                    # Verify non-large unchanged snapshot suppression still holds
+                    iw._pending_structural[d2000] = 0.0
+                    self.assertEqual(iw._collect_due_events(time.monotonic()), [])
+
+                    i_events.clear()
+                    st_i2001 = iw.set_client_watch("i1", "/d2001")
+                    self.assertEqual(st_i2001["backend"], "inotify")
+                    self.assertEqual(st_i2001["freshness"], "live")
+                    self.assertIs(st_i2001["large_dir"], True)
+
+                    snap_before = BUNDLE._watch_snapshot_dir(d2001)
+                    (d2001 / "f_0000.txt").write_text("inotify-2001-edit-A", encoding="utf-8")
+                    snap_after = BUNDLE._watch_snapshot_dir(d2001)
+                    self.assertEqual(snap_before, snap_after)
+                    self.assertTrue(
+                        self._wait_for_event(i_events, lambda e: e == ("external", "/d2001"), timeout=2.0),
+                        f"inotify suppressed in-place edit at 2,001 entries: {i_events}",
+                    )
+
+                    # Internal suppression window works (debounce_s=0.25 -> suppress_until=+0.40), then clears cleanly
+                    i_events.clear()
+                    (d2001 / "f_0000.txt").write_text("inotify-2001-internal", encoding="utf-8")
+                    iw.mark_internal_change(d2001)
+                    time.sleep(0.30)
+                    self.assertEqual([e for e in i_events if e[1] == "/d2001"], [])
+                    time.sleep(0.20)
+
+                    (d2001 / "f_0000.txt").write_text("inotify-2001-external-after", encoding="utf-8")
+                    self.assertTrue(
+                        self._wait_for_event(i_events, lambda e: e == ("external", "/d2001"), timeout=2.0),
+                        f"inotify remained suppressed after internal window expired: {i_events}",
+                    )
+                finally:
+                    iw.stop()
+
+    def test_v224_defect_watcher_set_client_watch_refreshes_freshness_on_same_path(self) -> None:
+        # DEF-v2.2.4-17: Calling set_client_watch() again on the same directory after it crosses
+        # the 2,000-entry threshold (or shrinks back to <= 2,000) under polling must refresh the
+        # cached snapshot and return up-to-date freshness/large_dir status.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            grow = root / "grow"
+            grow.mkdir()
+            for idx in range(2000):
+                (grow / f"f_{idx:04d}.txt").write_text("x", encoding="utf-8")
+
+            watcher = BUNDLE.DirectoryWatcher(
+                root,
+                lambda _action, _path: None,
+                poll_interval=30.0,
+                force_polling=True,
+            )
+            watcher.start()
+            try:
+                st1 = watcher.set_client_watch("c1", "/grow")
+                self.assertEqual(st1["freshness"], "live")
+                self.assertIs(st1["large_dir"], False)
+
+                (grow / "f_2000.txt").write_text("x", encoding="utf-8")
+                (grow / "f_2001.txt").write_text("x", encoding="utf-8")
+                st2 = watcher.set_client_watch("c1", "/grow")
+                self.assertEqual(st2["freshness"], "uncertain", f"stale status after crossing >2,000: {st2}")
+                self.assertIs(st2["large_dir"], True, f"stale large_dir after crossing >2,000: {st2}")
+
+                st2_c2 = watcher.set_client_watch("c2", "/grow")
+                self.assertEqual(st2_c2["freshness"], "uncertain", f"second client saw stale status: {st2_c2}")
+                self.assertIs(st2_c2["large_dir"], True, f"second client saw stale large_dir: {st2_c2}")
+                watcher.remove_client("c2")
+
+                (grow / "f_2000.txt").unlink()
+                (grow / "f_2001.txt").unlink()
+                st3 = watcher.set_client_watch("c1", "/grow")
+                self.assertEqual(st3["freshness"], "live", f"stale status after shrinking <=2,000: {st3}")
+                self.assertIs(st3["large_dir"], False, f"stale large_dir after shrinking <=2,000: {st3}")
+            finally:
+                watcher.stop()
+
 
 class WsWatchAndExifReadOnlyTokenTests(ServerCase):
     def test_ws_watch_receives_external_file_creation(self) -> None:
@@ -568,6 +711,116 @@ class WsWatchAndExifReadOnlyTokenTests(ServerCase):
         self.assertEqual(ev["type"], "changed")
         self.assertEqual(ev["action"], "external")
         self.assertEqual(ev["path"], "/dir%20one")
+
+    def test_v224_wave3_ws_hello_and_watch_status_frames(self) -> None:
+        sock, buf = self.connect_websocket("/_tfb/ws")
+        self.addCleanup(sock.close)
+        h_op, h_payload = self.recv_ws_frame(sock, buf)
+        self.assertEqual(h_op, 1)
+        hello = json.loads(h_payload.decode("utf-8"))
+        self.assertIn(hello.get("watch_backend"), ("inotify", "polling", "none"))
+        self.assertEqual(hello.get("watch_entry_limit"), 2000)
+
+        self.send_masked_ws_frame(
+            sock,
+            json.dumps({"type": "watch", "path": "/", "report_status": True}).encode("utf-8"),
+            opcode=1,
+        )
+        s_op, s_payload = self.recv_ws_frame(sock, buf)
+        self.assertEqual(s_op, 1)
+        status_msg = json.loads(s_payload.decode("utf-8"))
+        self.assertEqual(status_msg["type"], "watch_status")
+        self.assertEqual(status_msg["path"], "/")
+        self.assertEqual(status_msg["freshness"], "live")
+        self.assertIs(status_msg["large_dir"], False)
+        self.assertEqual(status_msg["entry_limit"], 2000)
+
+        # Polling server with >2,000 entries proactively emits watch_status(uncertain) even without report_status
+        import base64
+        import hashlib
+        import http.client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big_root = Path(tmp).resolve()
+            big = big_root / "big"
+            big.mkdir()
+            for idx in range(2001):
+                (big / f"f_{idx:04d}.txt").write_text("x", encoding="utf-8")
+            cfg = BUNDLE.ServerConfig(root=big_root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+            srv.fs_watcher.stop()
+            srv.fs_watcher = BUNDLE.DirectoryWatcher(
+                big_root,
+                srv._on_external_fs_change,
+                poll_interval=10.0,
+                force_polling=True,
+            )
+            srv.fs_watcher.start()
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    conn.request("GET", "/_tfb/api/list?path=/big")
+                    resp = conn.getresponse()
+                    list_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+                self.assertEqual(list_data["watch_backend"], "polling")
+                self.assertEqual(list_data["watch_freshness"], "uncertain")
+
+                psock = socket.create_connection((host, port), timeout=5)
+                try:
+                    key = base64.b64encode(b"wave3-polling-ws").decode("ascii")
+                    psock.sendall(
+                        (
+                            "GET /_tfb/ws HTTP/1.1\r\n"
+                            f"Host: {host}:{port}\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {key}\r\n"
+                            "Sec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    pbuf = bytearray()
+                    while b"\r\n\r\n" not in pbuf:
+                        chunk = psock.recv(4096)
+                        self.assertTrue(chunk)
+                        pbuf.extend(chunk)
+                    sep = pbuf.index(b"\r\n\r\n")
+                    expected_accept = base64.b64encode(
+                        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                    ).decode("ascii")
+                    self.assertIn(expected_accept, bytes(pbuf[:sep]).decode("ascii", "replace"))
+                    del pbuf[: sep + 4]
+
+                    _, hp = self.recv_ws_frame(psock, pbuf)
+                    p_hello = json.loads(hp.decode("utf-8"))
+                    self.assertEqual(p_hello["watch_backend"], "polling")
+                    self.assertEqual(p_hello["watch_entry_limit"], 2000)
+
+                    self.send_masked_ws_frame(
+                        psock,
+                        json.dumps({"type": "watch", "path": "/big"}).encode("utf-8"),
+                        opcode=1,
+                    )
+                    _, sp = self.recv_ws_frame(psock, pbuf)
+                    p_status = json.loads(sp.decode("utf-8"))
+                    self.assertEqual(p_status["type"], "watch_status")
+                    self.assertEqual(p_status["path"], "/big")
+                    self.assertEqual(p_status["backend"], "polling")
+                    self.assertEqual(p_status["freshness"], "uncertain")
+                    self.assertIs(p_status["large_dir"], True)
+                    self.assertEqual(p_status["entry_limit"], 2000)
+                finally:
+                    psock.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 
 class EndpointSecurityMatrixTests(unittest.TestCase):
@@ -925,5 +1178,72 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 self.assertFalse(payload_w.get("ok"))
                 if exp_st == 409:
                     self.assertEqual(payload_w.get("code"), "path_conflict")
+
+    def test_v224_wave3_security_precedence_for_if_match_search_and_diff_slice(self) -> None:
+        tok = "wave3-sec-matrix-tok"
+        auth_hdr = {"Authorization": f"Bearer {tok}"}
+        wrong_auth_hdr = {"Authorization": "Bearer wrong-token"}
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out_tmp:
+            root = Path(tmp).resolve()
+            out_dir = Path(out_tmp).resolve()
+            ext_file = out_dir / "outside.txt"
+            ext_file.write_text("secret", encoding="utf-8")
+            (root / "ok.txt").write_text("alpha\n", encoding="utf-8")
+            (root / "other.txt").write_text("beta\n", encoding="utf-8")
+            (root / "esc.txt").symlink_to(ext_file)
+            (root / "esc_dir").symlink_to(out_dir)
+
+            ro_host, ro_port = self._start_matrix_server(root, token=tok, read_only=True)
+
+            # GET/HEAD If-Match precedence: auth (401) -> confinement (403) -> If-Match (412)
+            for route in ("/_tfb/download/ok.txt", "/_tfb/raw/ok.txt", "/ok.txt"):
+                for method in ("GET", "HEAD"):
+                    im_hdr = {"If-Match": '"bad"'}
+                    self.assertEqual(self._req(ro_host, ro_port, method, route, headers=im_hdr)[0], 401, (method, route))
+                    self.assertEqual(
+                        self._req(ro_host, ro_port, method, route, headers={**im_hdr, **wrong_auth_hdr})[0],
+                        401,
+                        (method, route),
+                    )
+                    self.assertEqual(
+                        self._req(ro_host, ro_port, method, route, headers={**im_hdr, **auth_hdr})[0],
+                        412,
+                        (method, route),
+                    )
+
+            for esc_route in ("/_tfb/download/esc.txt", "/_tfb/raw/esc.txt"):
+                for method in ("GET", "HEAD"):
+                    self.assertEqual(
+                        self._req(ro_host, ro_port, method, esc_route, headers={"If-Match": '"bad"', **auth_hdr})[0],
+                        403,
+                        (method, esc_route),
+                    )
+
+            # Search include_hidden=0: auth (401) -> confinement (403) -> 200 in --read-only
+            search_ok = "/_tfb/api/search?path=/&q=ok&include_hidden=0"
+            self.assertEqual(self._req(ro_host, ro_port, "GET", search_ok)[0], 401)
+            self.assertEqual(self._req(ro_host, ro_port, "GET", search_ok, headers=wrong_auth_hdr)[0], 401)
+            self.assertEqual(
+                self._req(ro_host, ro_port, "GET", "/_tfb/api/search?path=/esc_dir&q=out&include_hidden=0", headers=auth_hdr)[0],
+                403,
+            )
+            st_s, _, d_s = self._req_json(ro_host, ro_port, "GET", search_ok, headers=auth_hdr)
+            self.assertEqual(st_s, 200)
+            self.assertEqual([str(e["path"]) for e in d_s["entries"]], ["/ok.txt"])
+
+            # Diff gap-slice with stale rev_a: auth (401) -> confinement (403) -> 409 file_changed in --read-only
+            slice_ok = "/_tfb/api/diff?a=/ok.txt&b=/other.txt&slice_a=0:1&slice_b=0:1&rev_a=stale"
+            self.assertEqual(self._req(ro_host, ro_port, "GET", slice_ok)[0], 401)
+            self.assertEqual(self._req(ro_host, ro_port, "GET", slice_ok, headers=wrong_auth_hdr)[0], 401)
+            for esc_ep in (
+                "/_tfb/api/diff?a=/esc.txt&b=/other.txt&slice_a=0:1&slice_b=0:1&rev_a=stale",
+                "/_tfb/api/diff?a=/ok.txt&b=/esc.txt&slice_a=0:1&slice_b=0:1&rev_a=stale",
+            ):
+                self.assertEqual(self._req(ro_host, ro_port, "GET", esc_ep, headers=auth_hdr)[0], 403, esc_ep)
+            st_d, _, d_d = self._req_json(ro_host, ro_port, "GET", slice_ok, headers=auth_hdr)
+            self.assertEqual(st_d, 409)
+            self.assertEqual(d_d.get("code"), "file_changed")
+
 
 
