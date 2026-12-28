@@ -40,6 +40,7 @@ Tiny-File-Browser/
 │   ├── upgrade-v2.2.4.md        # Active upgrade plan (archived when superseded)
 │   ├── waivers.json             # Canonical approved-exception registry
 │   ├── architecture/            # Living subsystem specs & budgets.json
+│   ├── audits/                  # Immutable independent audit reports (verbatim)
 │   ├── archive/                 # Immutable historical plans & upgrade notes
 │   └── screenshots/             # 4 README screenshots (1280x800 PNGs)
 ├── src/tfb/                     # 19 Python modules (16 bundled + 3 package/dev-only)

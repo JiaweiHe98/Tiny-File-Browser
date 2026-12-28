@@ -1,6 +1,6 @@
 # Documentation Index
 
-Master navigation guide for **Tiny File Browser** documentation. Documents are separated strictly into **living architecture specs**, **active upgrade plan**, **machine-readable governance registries**, **UI screenshots**, and the **immutable historical archive**.
+Master navigation guide for **Tiny File Browser** documentation. Documents are separated strictly into **living architecture specs**, **active upgrade plan**, **machine-readable governance registries**, **UI screenshots**, **independent audit reports**, and the **immutable historical archive**.
 
 ---
 
@@ -30,7 +30,8 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | Running feature dev, independent QA, PRs, or releases | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) |
 | Requesting a test/budget/security exception | [waivers.json](waivers.json) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
 | Checking `v2.2.4` data integrity upgrade plan | [upgrade-v2.2.4.md](upgrade-v2.2.4.md) |
-| Researching why a past version made a specific choice | [Historical Archive](#6-historical-archive-docsarchive) |
+| Reviewing independent audit findings & evidence | [Independent Audits](#6-independent-audits-docsaudits) |
+| Researching why a past version made a specific choice | [Historical Archive](#7-historical-archive-docsarchive) |
 
 ---
 
@@ -45,6 +46,7 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | Approved exceptions & ceiling waivers | [waivers.json](waivers.json) | Cite `WAIVER-vX.Y.Z-NN` IDs only; no ad-hoc inline waivers |
 | 4-role ownership, 3-branch Git & Two-Pass QA | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) | Skills reference workflow/templates without duplicating prose |
 | Multi-step procedural runbooks | `.agents/skills/<name>/SKILL.md` | Keep concise (`< 500` lines); invoke scripts as black-box CLIs |
+| Independent audit reports & handoffs | `docs/audits/*.md` | Immutable verbatim audit records; reference by filename/ID in upgrade plans |
 | Historical release notes & past plans | `docs/archive/*.md`, `CHANGELOG.md` | Immutable historical records; excluded from live stale-term checks |
 
 ---
@@ -68,7 +70,16 @@ All 4 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated
 
 ---
 
-## 6. Historical Archive (`docs/archive/`)
+## 6. Independent Audits (`docs/audits/`)
+
+Immutable independent audit and handoff reports preserved verbatim for baseline traceability:
+
+- [audits/audit-v2.2.4.md](audits/audit-v2.2.4.md) — `v2.2.4` (`84e4a0c`) independent data integrity audit & handoff (`26` A/C findings: `11 P0`, `11 P1`, `4 P2`; `6` risk boundaries)
+- [audits/audit-v2.2.2.md](audits/audit-v2.2.2.md) — `v2.2.2` (`2511f5c`) data integrity requirements audit (`47` findings: `13 P0`, `26 P1`, `8 P2`; `6` risk investigations; baseline for `v2.2.4`)
+
+---
+
+## 7. Historical Archive (`docs/archive/`)
 
 These documents are preserved verbatim as **immutable historical records**. Do not treat their paths, metrics, or checklists as current architecture specifications.
 
