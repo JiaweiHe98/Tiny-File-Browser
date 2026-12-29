@@ -541,10 +541,9 @@ class _HttpWriteApiMixin:
                         and dest_lstat.st_ino == cur_lstat.st_ino
                     )
                     if same_inode:
-                        fold_match = (
-                            unicodedata.normalize("NFC", entry.name).casefold()
-                            == unicodedata.normalize("NFC", destination.name).casefold()
-                        )
+                        src_nfc = unicodedata.normalize("NFC", entry.name)
+                        dst_nfc = unicodedata.normalize("NFC", destination.name)
+                        fold_match = src_nfc != dst_nfc and src_nfc.casefold() == dst_nfc.casefold()
                         dest_literal_exists = True
                         if fold_match:
                             try:
