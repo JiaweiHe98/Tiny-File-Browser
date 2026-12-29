@@ -1360,6 +1360,70 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in root.iterdir()), ["hello.txt", "sub"])
             self.assertEqual(list((root / "sub").iterdir()), [])
 
+    def test_v225_wave2_c04_guard_ordering_and_readonly_archive_staging_filter(self) -> None:
+        import io
+        import json
+        import os
+        import zipfile
 
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            updir = root / "updir"
+            updir.mkdir()
+            staged = updir / ".tfb-tmp-active-ro"
+            fd = os.open(str(staged), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, b"partial-staging")
+                st_f = os.fstat(fd)
+            finally:
+                os.close(fd)
 
+            ro_host, ro_port = self._start_matrix_server(root, token="sec-tok", read_only=True)
+            auth_hdr = {"X-TFB-Token": "sec-tok"}
+            ro_same = {**auth_hdr, "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+            up_ancestors = BUNDLE.track_active_upload_ancestors(root, updir)
+            up_ino = BUNDLE.register_staging_inode(staged, st_f)
+            try:
+                st_ls, _h, d_ls = self._req_json(ro_host, ro_port, "GET", "/_tfb/api/list?path=/", headers=auth_hdr)
+                self.assertEqual(st_ls, 200)
+                up_ent = next(e for e in d_ls["entries"] if e["name"] == "updir")
+                body = json.dumps({"path": "/updir", "new_name": "renamed", "expected_kind": "dir", "expected_rev": up_ent["rev"]})
+                hdrs = {"Content-Type": "application/json"}
 
+                # Auth (401) and CSRF (403) must fire BEFORE active_upload_in_parent (409)
+                self.assertEqual(self._req(ro_host, ro_port, "POST", "/_tfb/api/rename", body=body, headers=hdrs)[0], 401)
+                self.assertEqual(
+                    self._req(ro_host, ro_port, "POST", "/_tfb/api/rename", body=body, headers={**hdrs, **auth_hdr, "Origin": "http://evil.example"})[0],
+                    403,
+                )
+
+                # Read-only (403) must fire BEFORE active_upload_in_parent (409) on rename/move/delete
+                st_rn, _h, b_rn = self._req(ro_host, ro_port, "POST", "/_tfb/api/rename", body=body, headers={**hdrs, **ro_same})
+                self.assertEqual(st_rn, 403, b_rn)
+                st_mv, _h, b_mv = self._req(
+                    ro_host, ro_port, "POST", "/_tfb/api/move",
+                    body=json.dumps({"sources": ["/updir"], "destination": "/", "expected": {"/updir": {"kind": "dir", "rev": up_ent["rev"]}}, "expected_dest_id": BUNDLE.make_dir_id(root)}),
+                    headers={**hdrs, **ro_same},
+                )
+                self.assertEqual(st_mv, 403, b_mv)
+                st_del, _h, b_del = self._req(
+                    ro_host, ro_port, "POST", "/_tfb/api/delete",
+                    body=json.dumps({"paths": ["/updir"], "expected": {"/updir": {"kind": "dir", "rev": up_ent["rev"]}}}),
+                    headers={**hdrs, **ro_same},
+                )
+                self.assertEqual(st_del, 403, b_del)
+
+                # Read-only-safe POST /_tfb/api/archive excludes active staging even after external parent rename
+                moved_dir = root / "updir_moved"
+                os.rename(updir, moved_dir)
+                st_arc, _h, arc_bytes = self._req(
+                    ro_host, ro_port, "POST", "/_tfb/api/archive",
+                    body=json.dumps({"paths": ["/updir_moved"], "format": "zip"}),
+                    headers={**hdrs, **ro_same},
+                )
+                self.assertEqual(st_arc, 200)
+                with zipfile.ZipFile(io.BytesIO(arc_bytes)) as zf:
+                    self.assertEqual(zf.namelist(), ["updir_moved/"])
+            finally:
+                BUNDLE.unregister_staging_path(staged, up_ino)
+                BUNDLE.release_active_upload_ancestors(up_ancestors)
