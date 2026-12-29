@@ -11,7 +11,6 @@ from urllib.parse import quote
 
 from .archive import (
     ArchiveUnsupportedMemberError,
-    _archive_stat_sig,
     build_archive_basename,
     preflight_archive_items,
     stream_tar_archive,
@@ -19,14 +18,19 @@ from .archive import (
 )
 from .fs import (
     _FS_ETAG_HASH_MAX_BYTES,
-    _fs_is_coarse_timestamp_dev,
-    compute_open_file_sha256,
     guess_mime,
     make_etag,
     parse_range_header,
     resolve_browse_path,
 )
 from .http_base import _etag_matches
+from .integrity import (
+    _fs_is_coarse_timestamp_dev,
+    _fs_stat_sig,
+    compute_open_file_sha256,
+    should_double_pass_verify,
+    verify_open_range_sha256,
+)
 
 
 SANDBOXED_INLINE_EXTENSIONS = frozenset({".html", ".htm", ".xhtml", ".svg", ".xml"})
@@ -34,6 +38,23 @@ SANDBOXED_INLINE_EXTENSIONS = frozenset({".html", ".htm", ".xhtml", ".svg", ".xm
 
 class _HttpTransferModifiedError(OSError):
     pass
+
+
+def _http_transfer_read_bounded(file_obj: object, limit: int) -> bytes:
+    """Read up to limit bytes from an unbuffered or buffered binary stream until limit or EOF."""
+    if limit <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = limit
+    while remaining > 0:
+        part = file_obj.read(remaining)  # type: ignore[attr-defined]
+        if not part:
+            break
+        chunks.append(part)
+        remaining -= len(part)
+    if not chunks:
+        return b""
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 class _HttpTransferMixin:
@@ -60,28 +81,42 @@ class _HttpTransferMixin:
         snap: bytes | None = None
         csha: str | None = None
         coarse = False
+        file_obj = None
         try:
-            file_obj = target.open("rb")
+            file_obj = target.open("rb", buffering=0)
             st = os.fstat(file_obj.fileno())
             file_size = st.st_size
+            coarse = _fs_is_coarse_timestamp_dev(target.parent, allow_probe=False)
             if file_size <= _FS_ETAG_HASH_MAX_BYTES:
-                coarse = _fs_is_coarse_timestamp_dev(target.parent, allow_probe=False)
                 sha, st2, ok = compute_open_file_sha256(file_obj, chunk_size=self.cfg.chunk_size)
                 file_obj.seek(0)
-                if (if_match or if_range) and ok:
-                    raw = file_obj.read(_FS_ETAG_HASH_MAX_BYTES + 1)
+                if ok and (if_match or if_range or coarse):
+                    raw = _http_transfer_read_bounded(file_obj, _FS_ETAG_HASH_MAX_BYTES + 1)
                     st3 = os.fstat(file_obj.fileno())
-                    ok = len(raw) == st2.st_size and _archive_stat_sig(st2) == _archive_stat_sig(st3) and hashlib.sha256(raw).hexdigest() == sha
+                    ok = (
+                        len(raw) == st2.st_size
+                        and _fs_stat_sig(st2) == _fs_stat_sig(st3)
+                        and hashlib.sha256(raw).hexdigest() == sha
+                    )
                     st2 = st3
                     if ok:
                         snap = raw
                     else:
                         file_obj.seek(0)
-                st, file_size, csha = st2, st2.st_size, (sha if ok else None)
-                etag = make_etag(st, content_sha256=sha) if ok else make_etag(st, weak=True)
+                st, file_size = st2, st2.st_size
+                if ok:
+                    csha = sha
+                    etag = make_etag(st, content_sha256=sha)
+                else:
+                    etag = make_etag(st, weak=True)
             else:
                 etag = make_etag(st, weak=True)
         except OSError as exc:
+            if file_obj is not None:
+                try:
+                    file_obj.close()
+                except OSError:
+                    pass
             self.send_error_page(HTTPStatus.FORBIDDEN, "Cannot read file", str(exc), head_only=head_only)
             return
 
@@ -170,8 +205,29 @@ class _HttpTransferMixin:
                 for pos in range(start, end + 1, step):
                     self.wfile.write(snap[pos : min(end + 1, pos + step)])
                 self.wfile.flush()
+            elif csha is not None:
+                self._stream_open_file(
+                    file_obj,
+                    start,
+                    send_len,
+                    expected_st=st,
+                    expected_sha=csha,
+                    double_pass=False,
+                )
             else:
-                self._stream_open_file(file_obj, start, send_len, expected_st=st, expected_sha=csha if (coarse and file_size <= _FS_ETAG_HASH_MAX_BYTES) else None)
+                use_dp = (
+                    coarse
+                    or should_double_pass_verify(st, target.parent, allow_probe=False)
+                    or (status == HTTPStatus.PARTIAL_CONTENT and send_len <= 64 * 1024 * 1024)
+                )
+                self._stream_open_file(
+                    file_obj,
+                    start,
+                    send_len,
+                    expected_st=st,
+                    expected_sha=None,
+                    double_pass=use_dp,
+                )
         except (BrokenPipeError, ConnectionResetError, EOFError, OSError):
             self.close_connection = True
         finally:
@@ -185,27 +241,35 @@ class _HttpTransferMixin:
         length: int,
         expected_st: os.stat_result | None = None,
         expected_sha: str | None = None,
+        *,
+        double_pass: bool = False,
     ) -> None:
         self.wfile.flush()
         esig = (expected_st.st_dev, expected_st.st_ino, expected_st.st_size, expected_st.st_mtime_ns) if expected_st is not None else None
         ct, nl = (expected_st.st_ctime_ns, expected_st.st_nlink) if expected_st is not None else (0, 0)
-        tail = esig is not None and length >= 1
+        cur_valid_st = expected_st
+        tail = (esig is not None or double_pass) and length >= 1
         rem, off = length - (1 if tail else 0), start
         cap = 512 * 1024 if esig is not None else 4 * 1024 * 1024
+        h_sent = hashlib.sha256() if double_pass else None
 
         def vstat(cur: os.stat_result) -> None:
-            nonlocal ct, nl
+            nonlocal ct, nl, cur_valid_st
             if esig is None:
                 return
-            if (cur.st_dev, cur.st_ino, cur.st_size, cur.st_mtime_ns) != esig or (cur.st_ctime_ns != ct and cur.st_nlink >= nl):
+            if (
+                (cur.st_dev, cur.st_ino, cur.st_size, cur.st_mtime_ns) != esig
+                or cur.st_nlink > nl
+                or (cur.st_ctime_ns != ct and cur.st_nlink >= nl)
+            ):
                 raise _HttpTransferModifiedError("file modified during download")
-            ct, nl = cur.st_ctime_ns, cur.st_nlink
+            ct, nl, cur_valid_st = cur.st_ctime_ns, cur.st_nlink, cur
 
         def vfd(fd: int) -> None:
             if esig is not None:
                 vstat(os.fstat(fd))
 
-        if rem > 0 and hasattr(os, "sendfile") and hasattr(self.connection, "fileno"):
+        if rem > 0 and not double_pass and hasattr(os, "sendfile") and hasattr(self.connection, "fileno"):
             try:
                 out_fd, in_fd = self.connection.fileno(), file_obj.fileno()  # type: ignore[attr-defined]
                 while rem > 0:
@@ -227,6 +291,8 @@ class _HttpTransferMixin:
                 if not chunk:
                     raise EOFError("premature EOF while streaming file")
                 vfd(file_obj.fileno())  # type: ignore[attr-defined]
+                if h_sent is not None:
+                    h_sent.update(chunk)
                 self.wfile.write(chunk)
                 off += len(chunk)
                 rem -= len(chunk)
@@ -237,7 +303,21 @@ class _HttpTransferMixin:
             if len(last) != 1:
                 raise EOFError("premature EOF while streaming file")
             vfd(file_obj.fileno())  # type: ignore[attr-defined]
-            if expected_sha is not None:
+            if double_pass and h_sent is not None:
+                h_sent.update(last)
+                sent_digest = h_sent.hexdigest()
+                if expected_sha is not None and sent_digest != expected_sha:
+                    raise _HttpTransferModifiedError("file modified during download")
+                if not verify_open_range_sha256(
+                    file_obj,
+                    start,
+                    length,
+                    sent_digest,
+                    cur_valid_st,
+                    chunk_size=self.cfg.chunk_size,
+                ):
+                    raise _HttpTransferModifiedError("file modified during download")
+            elif expected_sha is not None:
                 for _ in range(2):
                     file_obj.seek(0)  # type: ignore[attr-defined]
                     s2, st2, ok2 = compute_open_file_sha256(file_obj, chunk_size=self.cfg.chunk_size)

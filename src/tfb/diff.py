@@ -10,7 +10,6 @@ import re
 
 from .exif import extract_image_exif
 from .fs import (
-    compute_open_file_sha256,
     display_path_for,
     format_time,
     guess_mime,
@@ -21,6 +20,11 @@ from .fs import (
     preview_kind_for,
     rev_matches_entry,
     web_path_for,
+)
+from .integrity import (
+    _fs_stat_sig,
+    verify_open_file_sha256,
+    verify_open_range_sha256,
 )
 
 
@@ -56,7 +60,24 @@ class DiffFileChangedError(OSError):
 
 
 def _diff_stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return _fs_stat_sig(st)
+
+
+def _diff_read_bounded(file_obj: object, limit: int) -> bytes:
+    """Read up to limit bytes from an unbuffered or buffered binary stream until limit or EOF."""
+    if limit <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = limit
+    while remaining > 0:
+        part = file_obj.read(remaining)  # type: ignore[attr-defined]
+        if not part:
+            break
+        chunks.append(part)
+        remaining -= len(part)
+    if not chunks:
+        return b""
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 def _diff_read_window(
@@ -65,31 +86,49 @@ def _diff_read_window(
     max_bytes: int = _DIFF_MAX_BYTES,
 ) -> tuple[bytes, int, bool, os.stat_result, str | None]:
     """Read a bounded byte window (head or newline-aligned tail) verifying single-revision stability."""
-    with path.open("rb") as f:
+    with path.open("rb", buffering=0) as f:
         st_before = os.fstat(f.fileno())
         total_size = st_before.st_size
         if total_size <= max_bytes:
-            raw = f.read(max_bytes + 1)
+            read_start = 0
+            raw_exact = _diff_read_bounded(f, max_bytes + 1)
             truncated = False
-            if len(raw) != total_size:
+            if len(raw_exact) != total_size:
                 raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
+            raw = raw_exact
         elif tail:
-            seek_pos = max(0, total_size - max_bytes)
-            f.seek(seek_pos)
-            raw = f.read(max_bytes)
-            nl_idx = raw.find(b"\n", 0, min(len(raw), _DIFF_TAIL_ALIGN_SCAN))
-            if nl_idx != -1 and nl_idx + 1 < len(raw):
-                raw = raw[nl_idx + 1 :]
+            read_start = max(0, total_size - max_bytes)
+            f.seek(read_start)
+            raw_exact = _diff_read_bounded(f, max_bytes)
+            if len(raw_exact) != min(max_bytes, total_size - read_start):
+                raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
+            nl_idx = raw_exact.find(b"\n", 0, min(len(raw_exact), _DIFF_TAIL_ALIGN_SCAN))
+            if nl_idx != -1 and nl_idx + 1 < len(raw_exact):
+                raw = raw_exact[nl_idx + 1 :]
+            else:
+                raw = raw_exact
             truncated = True
         else:
-            raw = f.read(max_bytes)
+            read_start = 0
+            raw_exact = _diff_read_bounded(f, max_bytes)
+            if len(raw_exact) != max_bytes:
+                raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
+            raw = raw_exact
             truncated = True
         st_after = os.fstat(f.fileno())
-    st_path = path.stat()
-    sig = _diff_stat_sig(st_before)
-    if sig != _diff_stat_sig(st_after) or sig != _diff_stat_sig(st_path):
+        sig = _fs_stat_sig(st_before)
+        if sig != _fs_stat_sig(st_after):
+            raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
+        sha_exact = hashlib.sha256(raw_exact).hexdigest()
+        if not verify_open_range_sha256(f, read_start, len(raw_exact), sha_exact, st_before):
+            raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
+    try:
+        st_path = path.stat()
+    except FileNotFoundError:
         raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
-    sha_full = hashlib.sha256(raw).hexdigest() if not truncated else None
+    if sig != _fs_stat_sig(st_path):
+        raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
+    sha_full = sha_exact if not truncated else None
     return raw, total_size, truncated, st_after, sha_full
 
 
@@ -97,19 +136,22 @@ def _diff_stable_sha256(
     path: Path,
     expected_st: os.stat_result | None = None,
 ) -> tuple[str | None, os.stat_result]:
-    """Compute SHA-256 on one open fd within the auto-hash cap, verifying revision stability."""
-    with path.open("rb") as f:
+    """Compute two-pass SHA-256 on one open fd within the auto-hash cap, verifying revision stability."""
+    with path.open("rb", buffering=0) as f:
         st_before = os.fstat(f.fileno())
-        if expected_st is not None and _diff_stat_sig(st_before) != _diff_stat_sig(expected_st):
+        if expected_st is not None and _fs_stat_sig(st_before) != _fs_stat_sig(expected_st):
             raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
         if st_before.st_size > _DIFF_AUTO_SHA_BYTES:
             return None, st_before
-        digest, st_after, stable = compute_open_file_sha256(f)
-    st_path = path.stat()
+        digest, st_after, stable = verify_open_file_sha256(f)
+    try:
+        st_path = path.stat()
+    except FileNotFoundError:
+        raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
     if (
         not stable
-        or _diff_stat_sig(st_before) != _diff_stat_sig(st_after)
-        or _diff_stat_sig(st_after) != _diff_stat_sig(st_path)
+        or _fs_stat_sig(st_before) != _fs_stat_sig(st_after)
+        or _fs_stat_sig(st_after) != _fs_stat_sig(st_path)
     ):
         raise DiffFileChangedError(f"'{path.name}' changed during comparison; please reload")
     return digest, st_after

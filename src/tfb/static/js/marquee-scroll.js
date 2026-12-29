@@ -76,7 +76,8 @@ function initCardMarquee() {
                 nextSel.delete(p);
                 nextMeta.delete(p);
             } else {
-                const item = byPath.get(p) || resolveEntry(p);
+                const existing = preMeta.get(p);
+                const item = existing || freezePinnedEntry(byPath.get(p) || resolveEntry(p));
                 if (item) {
                     nextSel.add(p);
                     nextMeta.set(p, item);

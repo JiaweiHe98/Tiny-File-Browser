@@ -52,8 +52,14 @@ function _bindItemInteractions(node, entry, index, visible, cb) {
     if (canDrag) {
         node.draggable = true;
         node.addEventListener("dragstart", (ev) => {
-            const dragPaths = state.selected.has(entry.path) ? Array.from(state.selected) : [entry.path];
-            beginInternalDrag(ev, dragPaths);
+            if (state.selected.has(entry.path)) {
+                const dragPaths = Array.from(state.selected);
+                const dragItems = dragPaths.map((p) => resolvePinnedEntry(p)).filter(Boolean);
+                beginInternalDrag(ev, dragPaths, dragItems);
+            } else {
+                const pinned = freezePinnedEntry(entry);
+                beginInternalDrag(ev, pinned ? [pinned.path] : [entry.path], pinned ? [pinned] : []);
+            }
         });
     }
 

@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Baseline:** `v2.2.5` (`VERSION` is the single source of truth)  
+> **Baseline:** `v2.2.5` (`VERSION` is the single source of truth; `v2.3.0` Wave 1a File Integrity Engine v2 on `dev`)  
 > **Scope:** Product identity, design principles, non-goals, repository layout, and runtime topology for Tiny File Browser.
 
 ---
@@ -43,12 +43,13 @@ Tiny-File-Browser/
 │   ├── audits/                  # Immutable independent audit reports (verbatim)
 │   ├── archive/                 # Immutable historical plans & upgrade notes
 │   └── screenshots/             # 4 README screenshots (1280x800 PNGs)
-├── src/tfb/                     # 19 Python modules (16 bundled + 3 package/dev-only)
+├── src/tfb/                     # 20 Python modules (17 bundled + 3 package/dev-only)
 │   ├── __init__.py              # Package metadata export
 │   ├── __main__.py              # `python3 -m tfb` entrypoint
 │   ├── assets.py                # Dev-mode static loader driven by manifest.json (replaced in bundle)
 │   ├── config.py                # APP_NAME, __version__, ServerConfig
-│   ├── fs.py                    # Path confinement, lstat, 2-pass planners, search, Range, SHA-256
+│   ├── integrity.py             # Backend integrity kernel: volume caps, 2-pass hashing, StagingScope, dir/file xattrs & AppleDouble, hard links
+│   ├── fs.py                    # Path confinement, lstat, 2-pass planners, staged tree copy / EXDEV move, search, Range, SHA-256
 │   ├── exif.py                  # Pure-stdlib EXIF/IFD1 thumbnail & dimension parser
 │   ├── diff.py                  # Pure-stdlib text/binary/image diff engine
 │   ├── multipart.py             # Streaming multipart parser & RFC 5987 Content-Disposition
@@ -98,9 +99,9 @@ flowchart TD
     Handler --> Guards["Auth Token + CSRF + Read-Only Guards"]
     Guards --> Shell["GET /dir -> ShellAsset (pre-gzipped, ETag/304, Vary)"]
     Guards --> API["/_tfb/api/* (JSON gzip >= 1 KB, ?include_info=1, /exif, /thumb, /diff)"]
-    Guards --> Download["/_tfb/download/* & /_tfb/raw/* (HEAD, Range/206, sendfile)"]
+    Guards --> Download["/_tfb/download/* & /_tfb/raw/* (HEAD, Range/206, 2-pass coherence / sendfile)"]
     Guards --> Archive["/_tfb/archive/* & POST /_tfb/api/archive (Smart naming, ZIP/TAR)"]
-    Guards --> Upload["POST /_tfb/api/upload (Raw stream & Multipart -> atomic os.replace)"]
+    Guards --> Upload["POST /_tfb/api/upload (Raw stream & Multipart -> StagingScope, no-clobber / os.replace)"]
     Guards --> WS["GET /_tfb/ws (RFC 6455 + watch frames)"]
     WS <--> Hub
     WS -->|"set_client_watch / remove_client"| Watcher

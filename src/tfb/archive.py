@@ -13,12 +13,12 @@ import tarfile
 import time
 import zipfile
 
-from .fs import (
-    _FS_ETAG_HASH_MAX_BYTES,
-    _fs_is_coarse_timestamp_dev,
-    _is_within_root,
+from .fs import _is_within_root
+from .integrity import (
+    _fs_stat_sig,
     compute_open_file_sha256,
     is_active_staging_path,
+    should_double_pass_verify,
 )
 
 
@@ -47,7 +47,7 @@ class _ArchivePlan(list):
 
 
 def _archive_stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return _fs_stat_sig(st)
 
 
 def _archive_verify_member(
@@ -63,7 +63,12 @@ def _archive_verify_member(
     if coarse and hasher is not None and hasattr(src, "seek"):
         src.seek(0)  # type: ignore[attr-defined]
         sha2, st2, stable2 = compute_open_file_sha256(src)
-        if not stable2 or sha2 != hasher.hexdigest() or _archive_stat_sig(st2) != open_sig:  # type: ignore[attr-defined]
+        if (
+            not stable2
+            or sha2 != hasher.hexdigest()  # type: ignore[attr-defined]
+            or _archive_stat_sig(st2) != open_sig
+            or _archive_stat_sig(fs_path.stat()) != open_sig
+        ):
             raise OSError(f"archive member modified during read: {arcname}")
         src.seek(open_sig[2])  # type: ignore[attr-defined]
 
@@ -350,7 +355,18 @@ class _ArchiveExactReader:
         self.bytes_read = 0
 
     def read(self, size: int = -1) -> bytes:
-        blk = self._src.read(size)  # type: ignore[attr-defined]
+        if size is not None and size > 0:
+            chunks: list[bytes] = []
+            rem = size
+            while rem > 0:
+                part = self._src.read(rem)  # type: ignore[attr-defined]
+                if not part:
+                    break
+                chunks.append(part)
+                rem -= len(part)
+            blk = b"" if not chunks else (chunks[0] if len(chunks) == 1 else b"".join(chunks))
+        else:
+            blk = self._src.read(size)  # type: ignore[attr-defined]
         if blk:
             self.bytes_read += len(blk)
             if self.bytes_read > self._exp:
@@ -391,7 +407,7 @@ def _archive_open_check(src: object, fp: Path, arc: str, sigs: dict[str, tuple[i
     sig = _archive_stat_sig(st)
     if (arc in sigs and sig != sigs[arc]) or _archive_stat_sig(fp.stat()) != sig:
         raise OSError(f"archive member modified: {arc}")
-    return st, sig, st.st_size <= _FS_ETAG_HASH_MAX_BYTES and _fs_is_coarse_timestamp_dev(fp.parent, allow_probe=False)
+    return st, sig, should_double_pass_verify(st, fp.parent, allow_probe=False)
 
 
 def stream_zip_archive(
@@ -417,7 +433,7 @@ def stream_zip_archive(
                 info.external_attr = 0o40755 << 16
                 zf.writestr(info, b"")
             else:
-                with fp.open("rb") as src:
+                with fp.open("rb", buffering=0) as src:
                     st, sig, coarse = _archive_open_check(src, fp, arc, sigs)
                     exp, h, fin, n = st.st_size, (hashlib.sha256() if coarse else None), False, 0
                     info = zipfile.ZipInfo(arc, date_time=max(time.localtime(st.st_mtime)[:6], (1980, 1, 1, 0, 0, 0)))
@@ -475,7 +491,7 @@ def stream_tar_archive(
                 ti.mtime, ti.mode, ti.type, ti.size = int(st.st_mtime), st.st_mode & 0o777, tarfile.DIRTYPE, 0
                 tf.addfile(ti)
             else:
-                with fp.open("rb") as src:
+                with fp.open("rb", buffering=0) as src:
                     st, sig, coarse = _archive_open_check(src, fp, arc, sigs)
                     ti = tarfile.TarInfo(name=arc.rstrip("/"))
                     ti.mtime, ti.mode, ti.type, ti.size = int(st.st_mtime), st.st_mode & 0o777, tarfile.REGTYPE, st.st_size

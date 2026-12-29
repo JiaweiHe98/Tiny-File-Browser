@@ -43,7 +43,7 @@ function hidePreviewShaBar() {
 }
 
 function isPreviewDirty() {
-    if (!state.previewEditing) return false;
+    if (!isEditorActive()) return false;
     const ta = document.getElementById("preview-editor-textarea");
     return Boolean(ta && ta.value !== state.previewEditBaseline);
 }

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 from http import HTTPStatus
 import os
+from pathlib import Path
 import socket
 import stat as _stat
 
@@ -13,10 +15,11 @@ from .diff import DiffFileChangedError, compute_file_diff, slice_diff_gap
 from .exif import extract_image_exif, extract_jpeg_thumbnail
 from .fs import (
     _FS_ETAG_HASH_MAX_BYTES,
+    _make_base_entry_rev,
     breadcrumbs_for,
-    compute_open_file_sha256,
     disk_usage_info,
     display_path_for,
+    entry_kind_from_mode,
     inspect_text_bytes,
     is_binary_bytes,
     list_directory,
@@ -26,11 +29,35 @@ from .fs import (
     make_etag,
     resolve_browse_path,
     resolve_entry_path,
+    rev_matches_entry,
     search_entries,
     web_path_for,
 )
 from .http_base import _etag_matches
+from .integrity import (
+    _fs_stat_sig,
+    close_fd_quiet,
+    verify_open_file_sha256,
+    verify_open_range_sha256,
+)
 from .watcher import _WATCH_MAX_ENTRIES
+
+
+def _http_read_bounded(file_obj: object, limit: int) -> bytes:
+    """Read up to limit bytes from an unbuffered or buffered binary stream until limit or EOF."""
+    if limit <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = limit
+    while remaining > 0:
+        part = file_obj.read(remaining)  # type: ignore[attr-defined]
+        if not part:
+            break
+        chunks.append(part)
+        remaining -= len(part)
+    if not chunks:
+        return b""
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 class _HttpReadApiMixin:
@@ -156,33 +183,147 @@ class _HttpReadApiMixin:
 
     def api_checksum(self, query: dict[str, list[str]], head_only: bool = False) -> None:
         raw_path = query.get("path", [""])[0]
-        target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
-        if target is None:
-            self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
-            return
-        if not target.exists() or not target.is_file():
-            self.send_json({"ok": False, "error": "checksum requires an existing regular file"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
-            return
-        self._begin_transfer()
-        try:
-            with target.open("rb") as f:
-                digest, st, stable = compute_open_file_sha256(f, chunk_size=self.cfg.chunk_size)
-            st_after = target.stat()
-            if (
-                not stable
-                or st_after.st_dev != st.st_dev
-                or st_after.st_ino != st.st_ino
-                or st_after.st_size != st.st_size
-                or st_after.st_mtime_ns != st.st_mtime_ns
-                or st_after.st_ctime_ns != st.st_ctime_ns
-            ):
-                self.send_json(
-                    {"ok": False, "code": "file_changed", "error": "file changed while computing checksum; please retry"},
-                    HTTPStatus.CONFLICT,
-                    head_only=head_only,
-                )
+        expected_rev = query.get("expected_rev", [""])[0].strip()
+        expected_kind = query.get("expected_kind", [""])[0].strip()
+        has_expected = bool(expected_rev or expected_kind)
+
+        def _send_conflict(msg: str, entry_path: Path | None = None, entry_st: os.stat_result | None = None) -> None:
+            body: dict[str, object] = {"ok": False, "code": "conflict", "error": msg}
+            if entry_path is not None and entry_st is not None:
+                body["current_kind"] = entry_kind_from_mode(entry_st.st_mode)
+                body["current_rev"] = _make_base_entry_rev(entry_path, entry_st)
+            self.send_json(body, HTTPStatus.CONFLICT, head_only=head_only)
+
+        leaf_entry: Path | None = None
+        lstat_before: os.stat_result | None = None
+        target: Path | None = None
+
+        if has_expected:
+            leaf_entry = resolve_entry_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+            if leaf_entry is None:
+                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
                 return
+            try:
+                lstat_before = leaf_entry.lstat()
+            except FileNotFoundError:
+                _send_conflict("file no longer exists")
+                return
+            except OSError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
+                return
+            cur_kind = entry_kind_from_mode(lstat_before.st_mode)
+            if cur_kind != "file" or (expected_kind and cur_kind != expected_kind):
+                _send_conflict(f"'{leaf_entry.name}' changed type on disk; please refresh", leaf_entry, lstat_before)
+                return
+            if expected_rev:
+                expected_base = ":".join(expected_rev.split(":")[:7]) if expected_rev.count(":") >= 6 else expected_rev
+                if expected_base != _make_base_entry_rev(leaf_entry, lstat_before):
+                    _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_before)
+                    return
+            resp_target = leaf_entry
+        else:
+            target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+            if target is None:
+                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
+                return
+            if not target.exists() or not target.is_file():
+                self.send_json({"ok": False, "error": "checksum requires an existing regular file"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
+                return
+            resp_target = target
+
+        self._begin_transfer()
+        fd = -1
+        try:
+            if has_expected and leaf_entry is not None and lstat_before is not None:
+                try:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(str(leaf_entry), flags)
+                except FileNotFoundError:
+                    _send_conflict("file no longer exists")
+                    return
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.EISDIR):
+                        try:
+                            cur_st = leaf_entry.lstat()
+                        except OSError:
+                            cur_st = None
+                        _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, cur_st)
+                        return
+                    raise
+                st_open = os.fstat(fd)
+                if not _stat.S_ISREG(st_open.st_mode):
+                    close_fd_quiet(fd)
+                    fd = -1
+                    try:
+                        cur_st = leaf_entry.lstat()
+                    except OSError:
+                        cur_st = st_open
+                    _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, cur_st)
+                    return
+                with os.fdopen(fd, "rb", buffering=0) as f:
+                    fd = -1
+                    try:
+                        lstat_mid = leaf_entry.lstat()
+                    except FileNotFoundError:
+                        _send_conflict("file no longer exists")
+                        return
+                    if (
+                        _fs_stat_sig(st_open) != _fs_stat_sig(lstat_before)
+                        or _fs_stat_sig(lstat_mid) != _fs_stat_sig(lstat_before)
+                    ):
+                        _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_mid)
+                        return
+                    digest, st, stable = verify_open_file_sha256(f, chunk_size=self.cfg.chunk_size)
+                try:
+                    lstat_after = leaf_entry.lstat()
+                except FileNotFoundError:
+                    _send_conflict("file no longer exists")
+                    return
+                if (
+                    not _stat.S_ISREG(lstat_after.st_mode)
+                    or (lstat_after.st_dev, lstat_after.st_ino) != (lstat_before.st_dev, lstat_before.st_ino)
+                ):
+                    _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_after)
+                    return
+                if not stable or _fs_stat_sig(st) != _fs_stat_sig(lstat_before):
+                    self.send_json(
+                        {"ok": False, "code": "file_changed", "error": "file changed while computing checksum; please retry"},
+                        HTTPStatus.CONFLICT,
+                        head_only=head_only,
+                    )
+                    return
+                if _fs_stat_sig(lstat_after) != _fs_stat_sig(lstat_before):
+                    _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_after)
+                    return
+                if expected_rev and not rev_matches_entry(expected_rev, leaf_entry, st, digest):
+                    _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_after)
+                    return
+            else:
+                assert target is not None
+                with target.open("rb", buffering=0) as f:
+                    st_open = os.fstat(f.fileno())
+                    if not _stat.S_ISREG(st_open.st_mode):
+                        self.send_json({"ok": False, "error": "checksum requires an existing regular file"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
+                        return
+                    digest, st, stable = verify_open_file_sha256(f, chunk_size=self.cfg.chunk_size)
+                try:
+                    st_after: os.stat_result | None = target.stat()
+                except OSError:
+                    st_after = None
+                if (
+                    not stable
+                    or st_after is None
+                    or _fs_stat_sig(st_open) != _fs_stat_sig(st)
+                    or _fs_stat_sig(st_after) != _fs_stat_sig(st)
+                ):
+                    self.send_json(
+                        {"ok": False, "code": "file_changed", "error": "file changed while computing checksum; please retry"},
+                        HTTPStatus.CONFLICT,
+                        head_only=head_only,
+                    )
+                    return
         except OSError as exc:
+            close_fd_quiet(fd)
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
             return
         finally:
@@ -190,7 +331,7 @@ class _HttpReadApiMixin:
         self.send_json(
             {
                 "ok": True,
-                "path": display_path_for(self.root, target),
+                "path": display_path_for(self.root, resp_target),
                 "algorithm": "sha256",
                 "digest": digest,
                 "size": st.st_size,
@@ -248,32 +389,46 @@ class _HttpReadApiMixin:
             try:
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(str(leaf_entry), flags)
-                with os.fdopen(fd, "rb") as f:
+                st_before = os.fstat(fd)
+                if not _stat.S_ISREG(st_before.st_mode):
+                    close_fd_quiet(fd)
                     fd = -1
-                    st_before = os.fstat(f.fileno())
-                    if not _stat.S_ISREG(st_before.st_mode):
-                        self.send_json({"ok": False, "error": "target must be a regular file"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
-                        return
-                    if st_before.st_size > self.cfg.max_edit_bytes:
-                        self.send_json({"ok": False, "error": "file exceeds inline edit size limit"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, head_only=head_only)
-                        return
-                    raw = f.read(self.cfg.max_edit_bytes + 1)
+                    self.send_json({"ok": False, "error": "target must be a regular file"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
+                    return
+                if st_before.st_size > self.cfg.max_edit_bytes:
+                    close_fd_quiet(fd)
+                    fd = -1
+                    self.send_json({"ok": False, "error": "file exceeds inline edit size limit"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, head_only=head_only)
+                    return
+                with os.fdopen(fd, "rb", buffering=0) as f:
+                    fd = -1
+                    raw = _http_read_bounded(f, self.cfg.max_edit_bytes + 1)
                     st_after = os.fstat(f.fileno())
+                    sha = hashlib.sha256(raw).hexdigest()
+                    if len(raw) != st_before.st_size or _fs_stat_sig(st_after) != _fs_stat_sig(st_before):
+                        ok_pass2 = False
+                    else:
+                        ok_pass2 = verify_open_range_sha256(
+                            f,
+                            0,
+                            st_before.st_size,
+                            sha,
+                            st_before,
+                            chunk_size=self.cfg.chunk_size,
+                        )
             except OSError as exc:
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                close_fd_quiet(fd)
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
                 return
+            try:
+                leaf_after = leaf_entry.lstat()
+            except OSError:
+                leaf_after = None
             if (
-                len(raw) != st_before.st_size
-                or st_after.st_dev != st_before.st_dev
-                or st_after.st_ino != st_before.st_ino
-                or st_after.st_size != st_before.st_size
-                or st_after.st_mtime_ns != st_before.st_mtime_ns
-                or st_after.st_ctime_ns != st_before.st_ctime_ns
+                not ok_pass2
+                or leaf_after is None
+                or not _stat.S_ISREG(leaf_after.st_mode)
+                or _fs_stat_sig(leaf_after) != _fs_stat_sig(st_before)
             ):
                 self.send_json(
                     {"ok": False, "code": "file_changed", "error": "file changed while loading for edit; please retry"},
@@ -296,7 +451,6 @@ class _HttpReadApiMixin:
                     head_only=head_only,
                 )
                 return
-            sha = hashlib.sha256(raw).hexdigest()
             self.send_json(
                 {
                     "ok": True,
@@ -326,18 +480,46 @@ class _HttpReadApiMixin:
 
         limit = 1024 if snippet_mode else self.cfg.max_preview_bytes
         try:
-            with target.open("rb") as f:
-                st = os.fstat(f.fileno())
-                total_size = st.st_size
+            with target.open("rb", buffering=0) as f:
+                st_before = os.fstat(f.fileno())
+                total_size = st_before.st_size
                 truncated = total_size > limit
                 if truncated and tail_mode and not snippet_mode:
-                    f.seek(max(0, total_size - limit))
-                    raw = f.read(limit)
+                    read_start = max(0, total_size - limit)
+                    f.seek(read_start)
+                    expected_len = min(limit, total_size - read_start)
+                    raw = _http_read_bounded(f, limit)
                 else:
-                    raw = f.read(limit)
+                    read_start = 0
+                    expected_len = limit if truncated else total_size
+                    raw = _http_read_bounded(f, limit if truncated else (limit + 1))
+                st_after = os.fstat(f.fileno())
+                stable = len(raw) == expected_len and _fs_stat_sig(st_before) == _fs_stat_sig(st_after)
+                if stable:
+                    win_sha = hashlib.sha256(raw).hexdigest()
+                    stable = verify_open_range_sha256(
+                        f,
+                        read_start,
+                        len(raw),
+                        win_sha,
+                        st_before,
+                        chunk_size=self.cfg.chunk_size,
+                    )
         except OSError as exc:
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
             return
+        try:
+            st_path = target.stat()
+        except OSError:
+            st_path = None
+        if not stable or st_path is None or _fs_stat_sig(st_path) != _fs_stat_sig(st_before):
+            self.send_json(
+                {"ok": False, "code": "file_changed", "error": "file changed while loading preview; please retry"},
+                HTTPStatus.CONFLICT,
+                head_only=head_only,
+            )
+            return
+        st = st_after
 
         check_raw = raw
         if truncated and tail_mode and not snippet_mode:

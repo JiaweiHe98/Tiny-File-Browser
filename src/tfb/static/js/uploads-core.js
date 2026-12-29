@@ -3,17 +3,66 @@
 function copyCurlCommand(entry) {
     const url = (window.location.origin + "/_tfb/download" + entry.href).replace(/'/g, "'\\''");
     const safeName = String(entry.name || "download").replace(/'/g, "'\\''");
-    const cmd = `(f='./${safeName}'; [ ! -e "$f" ] && [ ! -L "$f" ] || { echo "Refusing to overwrite existing file: $f" >&2; exit 1; }; t="$(mktemp './.tfb-curl-XXXXXX')" || exit 1; curl -fL -o "$t" '${url}' || { rc=$?; rm -f "$t"; exit "$rc"; }; [ ! -e "$f" ] && [ ! -L "$f" ] || { rm -f "$t"; echo "Refusing to overwrite existing file: $f" >&2; exit 1; }; (ln "$t" "$f" 2>/dev/null && rm -f "$t") || { [ ! -e "$f" ] && [ ! -L "$f" ] && mv "$t" "$f"; } || { rc=$?; rm -f "$t"; exit "$rc"; })`;
+    const cmd = `(f='./${safeName}'; [ ! -e "$f" ] && [ ! -L "$f" ] || { echo "Refusing to overwrite existing file: $f" >&2; exit 1; }; t="$(mktemp './.tfb-curl-XXXXXX')" || exit 1; curl -fL -o "$t" '${url}' || { rc=$?; rm -f "$t"; exit "$rc"; }; [ ! -e "$f" ] && [ ! -L "$f" ] || { rm -f "$t"; echo "Refusing to overwrite existing file: $f" >&2; exit 1; }; (ln "$t" "$f" 2>/dev/null && rm -f "$t") || { [ ! -e "$f" ] && [ ! -L "$f" ] && mv -n "$t" "$f" 2>/dev/null && [ ! -e "$t" ]; } || { rc=$?; rm -f "$t"; echo "Refusing to overwrite existing file: $f" >&2; exit "\${rc:-1}"; })`;
     copyText(cmd, "Copied curl command");
 }
 
-async function _resolveCoarseFileRev(item) {
-    if (!item || !item.path) return "";
-    if (item.coarse_timestamp && item.kind === "file" && typeof item.size === "number" && item.size > 2097152) {
-        const chk = await apiGet("/_tfb/api/checksum?path=" + encodeURIComponent(item.path));
-        return chk.rev || item.rev || "";
+function _revMetadataPrefix(rev) {
+    const parts = String(rev || "").split(":");
+    if (parts.length < 7 || parts[0] !== "v1") return "";
+    return parts.slice(0, 7).join(":");
+}
+
+function _isContentRev(rev) {
+    const parts = String(rev || "").split(":");
+    return parts.length === 8 && parts[0] === "v1" && /^[0-9a-f]{64}$/i.test(parts[7]);
+}
+
+async function _verifyCoarseFileContinuity(pinnedItem) {
+    if (!pinnedItem || !pinnedItem.path) {
+        return { rev: "", digest: "", verifiedCoarse: false, name: "" };
     }
-    return item.rev || "";
+    const name = pinnedItem.name || (String(pinnedItem.path).split("/").pop() || pinnedItem.path);
+    const needsVerify = Boolean(
+        pinnedItem.coarse_timestamp &&
+        pinnedItem.kind === "file" &&
+        typeof pinnedItem.size === "number" &&
+        pinnedItem.size > 2097152 &&
+        !_isContentRev(pinnedItem.rev)
+    );
+    if (!needsVerify) {
+        return { rev: pinnedItem.rev || "", digest: "", verifiedCoarse: false, name };
+    }
+    const basePrefix = _revMetadataPrefix(pinnedItem.rev);
+    if (!basePrefix) {
+        const err = new Error(`Missing baseline revision for "${name}" on coarse-timestamp storage; refresh and reselect.`);
+        err.status = 409;
+        throw err;
+    }
+    const qs = "/_tfb/api/checksum?path=" + encodeURIComponent(pinnedItem.path)
+        + "&expected_rev=" + encodeURIComponent(pinnedItem.rev)
+        + "&expected_kind=" + encodeURIComponent(pinnedItem.kind || "file");
+    const chk = await apiGet(qs);
+    const validDigest = Boolean(chk && typeof chk.digest === "string" && /^[0-9a-f]{64}$/i.test(chk.digest));
+    const validRev = Boolean(chk && _isContentRev(chk.rev) && _revMetadataPrefix(chk.rev) === basePrefix);
+    if (!validDigest || !validRev) {
+        const err = new Error(`File "${name}" changed during coarse-timestamp verification; refresh and reselect.`);
+        err.status = 409;
+        throw err;
+    }
+    return { rev: chk.rev, digest: chk.digest, verifiedCoarse: true, name };
+}
+
+function formatCoarseVerificationNotice(verifiedList) {
+    if (!Array.isArray(verifiedList) || !verifiedList.length) return "";
+    if (verifiedList.length === 1) {
+        const v = verifiedList[0];
+        return `Coarse-timestamp continuity verified via SHA-256 for "${v.name}": ${v.digest}`;
+    }
+    const preview = verifiedList.slice(0, 2).map((v) => `"${v.name}" (${v.digest.slice(0, 12)}...)`).join(", ");
+    const rest = verifiedList.length - 2;
+    const suffix = rest > 0 ? ` +${rest} more` : "";
+    return `Coarse-timestamp continuity verified via SHA-256 for ${verifiedList.length} large files: ${preview}${suffix}.`;
 }
 
 async function createFolder() {
@@ -29,36 +78,42 @@ async function createFolder() {
         toast("Created folder " + name, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
-        toast(err.message, "error");
+        toast(formatApiError(err, "Failed to create folder"), "error");
     }
 }
 
 async function renameEntry(entry) {
-    let expectedRev = entry.rev || "";
+    const pinned = freezePinnedEntry(entry);
+    if (!pinned) return;
+    let verified;
     try {
-        expectedRev = await _resolveCoarseFileRev(entry);
+        verified = await _verifyCoarseFileContinuity(pinned);
     } catch (err) {
-        toast(err.message || "Failed to verify file before rename", "error");
+        toast(formatApiError(err, "Failed to verify file before rename"), "error");
+        if (err && err.status === 409) {
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        }
         return;
     }
     const newName = await openPrompt({
         title: "Rename",
         label: "New name:",
-        value: entry.name,
+        value: pinned.name,
+        hint: verified.verifiedCoarse ? formatCoarseVerificationNotice([verified]) : "",
         confirmText: "Rename",
     });
-    if (!newName || newName === entry.name) return;
+    if (!newName || newName === pinned.name) return;
     try {
         await apiPost("/_tfb/api/rename", {
-            path: entry.path,
+            path: pinned.path,
             new_name: newName,
-            expected_rev: expectedRev,
-            expected_kind: entry.kind || "",
+            expected_rev: verified.rev,
+            expected_kind: pinned.kind || "",
         });
         toast("Renamed to " + newName, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
-        toast(err.message, "error");
+        toast(formatApiError(err, "Rename failed"), "error");
         if (err && err.status === 409) {
             await loadDirectory(state.currentPath, { preserveScroll: true });
         }
@@ -86,43 +141,54 @@ function applyBatchResults(results) {
 }
 
 async function deleteEntries(paths, entryOrLabel) {
-    if (!paths.length) return;
+    if (!paths || !paths.length) return;
+    const resolvedItems = [];
+    for (const p of paths) {
+        const item = (paths.length === 1 && entryOrLabel && typeof entryOrLabel === "object")
+            ? freezePinnedEntry(entryOrLabel)
+            : resolvePinnedEntry(p);
+        if (!item) {
+            toast("Selection is no longer valid; refresh and reselect.", "error");
+            return;
+        }
+        resolvedItems.push(item);
+    }
     const expected = {};
+    const verifiedCoarse = [];
     try {
-        for (const p of paths) {
-            const item = (paths.length === 1 && entryOrLabel && typeof entryOrLabel === "object")
-                ? entryOrLabel
-                : resolveEntry(p);
-            if (item && (item.kind || item.rev)) {
-                const resolvedRev = await _resolveCoarseFileRev(item);
-                expected[p] = { kind: item.kind || "", rev: resolvedRev };
+        for (const item of resolvedItems) {
+            if (item.kind || item.rev) {
+                const verified = await _verifyCoarseFileContinuity(item);
+                expected[item.path] = { kind: item.kind || "", rev: verified.rev };
+                if (verified.verifiedCoarse) verifiedCoarse.push(verified);
             }
         }
     } catch (err) {
-        toast(err.message || "Failed to verify selection before delete", "error");
+        toast(formatApiError(err, "Failed to verify selection before delete"), "error");
+        if (err && err.status === 409) {
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        }
         return;
     }
     let title;
     let message;
     let hint = "This action cannot be undone.";
-    if (paths.length === 1) {
-        const item = (entryOrLabel && typeof entryOrLabel === "object")
-            ? entryOrLabel
-            : resolveEntry(paths[0]);
-        const name = (item && item.name)
+    if (resolvedItems.length === 1) {
+        const item = resolvedItems[0];
+        const name = item.name
             || (typeof entryOrLabel === "string" ? entryOrLabel : "")
             || paths[0].split("/").pop()
             || "item";
         // Symlinks must be checked before is_dir because symlink-to-dir has both kind="symlink" and is_dir=true.
-        if (item && item.kind === "symlink") {
+        if (item.kind === "symlink") {
             title = "Delete Symlink";
             message = `Delete symlink "${name}"?`;
             hint = "Only the symlink is removed; its target is untouched.";
-        } else if (item && item.kind === "dir") {
+        } else if (item.kind === "dir") {
             title = "Delete Folder";
             message = `Delete folder "${name}" and all of its contents permanently?`;
             hint = "Deletes this folder recursively, including all descendants present at execution time (even items added since the list loaded). This action cannot be undone.";
-        } else if (item && item.kind === "file") {
+        } else if (item.kind === "file") {
             title = "Delete File";
             message = `Delete "${name}" permanently?`;
         } else {
@@ -130,13 +196,11 @@ async function deleteEntries(paths, entryOrLabel) {
             message = `Delete "${name}" permanently?`;
         }
     } else {
-        const hasDir = paths.some((p) => {
-            const item = resolveEntry(p);
-            return Boolean(item && item.kind === "dir");
-        });
-        title = `Delete ${paths.length} Items`;
-        message = `Delete ${paths.length} selected items permanently?`;
-        if (hasDir) {
+        const selSummary = formatSelectionSummary(resolvedItems);
+        const kindPart = selSummary.kindBreakdown ? ` (${selSummary.kindBreakdown})` : "";
+        title = `Delete ${resolvedItems.length} Items`;
+        message = `Delete ${resolvedItems.length} selected items${kindPart}: ${selSummary.namedPreview} permanently?`;
+        if (selSummary.hasDir) {
             hint = "Folders will be deleted recursively, including all descendants present at execution time (even items added since the list loaded). This action cannot be undone.";
         }
     }
@@ -144,6 +208,10 @@ async function deleteEntries(paths, entryOrLabel) {
     const hiddenCount = paths.filter((p) => !visibleSet.has(p)).length;
     if (hiddenCount > 0) {
         hint += ` Includes ${hiddenCount} item${hiddenCount === 1 ? "" : "s"} currently hidden by active filters or search.`;
+    }
+    const coarseNote = formatCoarseVerificationNotice(verifiedCoarse);
+    if (coarseNote) {
+        hint = hint ? `${hint} ${coarseNote}` : coarseNote;
     }
     const confirmed = await openConfirm({
         title,
@@ -165,11 +233,12 @@ async function deleteEntries(paths, entryOrLabel) {
     } catch (err) {
         const resList = err && err.data && err.data.results;
         const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+        const errMsg = formatApiError(err, "delete stopped");
         if (summary && summary.completed.length) {
-            toast(`${summary.completed.length} deleted, ${err.message || "delete stopped"}`, "error");
+            toast(`${summary.completed.length} deleted, ${errMsg}`, "error");
             await loadDirectory(state.currentPath, { preserveScroll: true });
         } else {
-            toast(err.message, "error");
+            toast(formatApiError(err, "Delete failed"), "error");
             if (err && err.status === 409) {
                 await loadDirectory(state.currentPath, { preserveScroll: true });
             }
