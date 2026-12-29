@@ -8347,7 +8347,7 @@ def _http_verify_entry_precondition(
     *,
     tracker: BatchInodeTracker | None = None,
     orig_st: os.stat_result | None = None,
-    allow_probe: bool = True,
+    allow_probe: bool = False,
 ) -> tuple[str, str, str, str] | None:
     cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
     if exp_rev and _http_is_quoted_etag(exp_rev):
@@ -8727,7 +8727,7 @@ class _HttpWriteApiMixin:
                                                                     "ok": False,
                                                                     "code": "conflict",
                                                                     "error": "file or folder changed during save; draft preserved",
-                                                                    "current_rev": make_content_rev(verify_st, verify_sha) if verify_stable else make_entry_rev(entry, verify_st),
+                                                                    "current_rev": make_content_rev(verify_st, verify_sha) if verify_stable else make_entry_rev(entry, verify_st, allow_probe=False),
                                                                     "current_size": verify_st.st_size,
                                                                 },
                                                                 HTTPStatus.CONFLICT,
@@ -8943,7 +8943,7 @@ class _HttpWriteApiMixin:
                         else:
                             move_entry_no_clobber(entry, destination)
                     renamed = True
-                    new_rev = make_entry_rev(destination)
+                    new_rev = make_entry_rev(destination, allow_probe=False)
                 except FileExistsError:
                     self.send_json(
                         {"ok": False, "code": "conflict", "error": "a file or folder with that name already exists"},
@@ -9126,7 +9126,7 @@ class _HttpWriteApiMixin:
                                 HTTPStatus.CONFLICT,
                                 "conflict",
                                 f"'{entry.name}' changed on disk; please refresh",
-                                item_extra={"current_kind": cur_kind, "current_rev": make_entry_rev(entry, cur_lstat)},
+                                item_extra={"current_kind": cur_kind, "current_rev": make_entry_rev(entry, cur_lstat, allow_probe=False)},
                             )
                             break
                         pre_err = _http_verify_entry_precondition(
@@ -9292,7 +9292,9 @@ class _HttpWriteApiMixin:
                     self.send_json({"ok": False, "code": "conflict", "error": f"'{ent.name}' no longer exists"}, HTTPStatus.CONFLICT)
                     return
                 if exp_kind or exp_rev:
-                    pre_err = _http_verify_entry_precondition(ent, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size)
+                    pre_err = _http_verify_entry_precondition(
+                        ent, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size, allow_probe=False
+                    )
                     if pre_err is not None:
                         self._send_precondition_conflict(pre_err)
                         return
@@ -9605,7 +9607,7 @@ class _HttpWriteApiMixin:
                                 HTTPStatus.CONFLICT,
                                 f"'{entry.name}' changed on disk; please refresh",
                                 "conflict",
-                                {"current_kind": cur_kind, "current_rev": make_entry_rev(entry, cur_lstat)},
+                                {"current_kind": cur_kind, "current_rev": make_entry_rev(entry, cur_lstat, allow_probe=False)},
                             )
                             break
                         pre_err = _http_verify_entry_precondition(
