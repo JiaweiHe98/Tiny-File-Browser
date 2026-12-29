@@ -381,3 +381,65 @@ class CrossStorageAndCliTests(ServerCase):
             self.assertEqual(r7.returncode, 0, r7.stderr.decode("utf-8", "replace"))
             self.assertEqual((s7 / special).read_bytes(), b"shell-safe-bytes")
             self.assertEqual([p.name for p in s7.iterdir()], [special])
+
+    def test_v225_wave1d_cross_storage_strict_save_rejects_listing_rev_on_all_volumes(self) -> None:
+        import http.client
+        import json
+
+        vols: list[tuple[str, Path]] = [("local", self.root)]
+        vols.extend(_mounted_volumes())
+
+        for label, vol_root in vols:
+            with tempfile.TemporaryDirectory(dir=str(vol_root)) as sub:
+                work = Path(sub).resolve()
+                fp = work / "strict_a01.txt"
+                fp.write_bytes(b"hello-strict")
+                srv, thr = _run_volume_server(work)
+                host, port = srv.server_address[:2]
+
+                def _req(method: str, path: str, body=None):
+                    conn = http.client.HTTPConnection(host, port, timeout=10)
+                    try:
+                        payload = json.dumps(body).encode("utf-8") if isinstance(body, dict) else None
+                        hdrs = {"Content-Type": "application/json"} if payload is not None else {}
+                        if method == "POST":
+                            hdrs["X-TFB-Action"] = "1"
+                        conn.request(method, path, body=payload, headers=hdrs)
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                try:
+                    st_l, d_l = _req("GET", "/_tfb/api/list?path=/")
+                    self.assertEqual(st_l, 200, label)
+                    ent = next(e for e in d_l["entries"] if e["name"] == "strict_a01.txt")
+                    listing_rev = str(ent["rev"])
+
+                    st_rej, d_rej = _req(
+                        "POST",
+                        "/_tfb/api/save",
+                        {"path": "/strict_a01.txt", "content": "CLOBBER", "expected_rev": listing_rev},
+                    )
+                    self.assertEqual(st_rej, 409, f"{label} listing_rev={listing_rev}: {d_rej}")
+                    self.assertEqual(d_rej.get("code"), "conflict", label)
+                    self.assertEqual(d_rej.get("reason"), "edit_baseline_required", label)
+                    self.assertEqual(fp.read_bytes(), b"hello-strict", label)
+
+                    st_ed, d_ed = _req("GET", "/_tfb/api/text?path=/strict_a01.txt&mode=edit")
+                    self.assertEqual(st_ed, 200, f"{label}: {d_ed}")
+                    edit_rev = str(d_ed["rev"])
+                    self.assertEqual(edit_rev.count(":"), 7, f"{label}: {edit_rev}")
+
+                    st_ok, d_ok = _req(
+                        "POST",
+                        "/_tfb/api/save",
+                        {"path": "/strict_a01.txt", "content": "updated-strict", "expected_rev": edit_rev},
+                    )
+                    self.assertEqual(st_ok, 200, f"{label}: {d_ok}")
+                    self.assertEqual(fp.read_bytes(), b"updated-strict", label)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=2)
+

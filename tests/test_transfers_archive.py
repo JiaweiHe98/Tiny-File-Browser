@@ -1725,6 +1725,186 @@ class TransferAndArchiveTests(ServerCase):
 
         self.assertEqual(failures, [], "\n".join(failures))
 
+    def test_v225_wave1d_a09_strict_upload_dest_id_428_precedence_and_zero_side_effects(self) -> None:
+        existing = self.root / "existing.txt"
+        existing.write_bytes(b"keep-orig")
+        blocker = self.root / "blocker"
+        blocker.write_bytes(b"not-a-dir")
+        sym_file = self.root / "sym_to_file"
+        sym_file.symlink_to(blocker)
+        upload_dir = self.root / "upload_dir"
+        upload_dir.mkdir()
+
+        def _assert_close_status(label: str, url: str, body, hdrs, exp_status: int, exp_code: str | None = None):
+            st, rh, data = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st, exp_status, f"{label} expected {exp_status}, got {st}: {data}")
+            if exp_code is not None:
+                self.assertEqual(data.get("code"), exp_code, f"{label}: {data}")
+            self.assertEqual(rh.get("connection", "").lower(), "close", f"{label} missing Connection: close: {rh}")
+            return data
+
+        # ---- 1. Raw single-file upload (API + legacy) ----
+        for ep in ("/_tfb/api/upload?path=/", "/?action=upload"):
+            for label, extra_hdrs in (("missing", {}), ("blank", {"X-TFB-Dest-Id": "   "})):
+                _assert_close_status(
+                    f"raw {ep} {label}",
+                    ep,
+                    b"nope",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": "fresh.txt", **extra_hdrs},
+                    428,
+                    "precondition_required",
+                )
+            # Nested path must NOT mkdir before 428
+            _assert_close_status(
+                f"raw {ep} nested no mkdir",
+                ep,
+                b"nope",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "never_mk/sub/a.txt"},
+                428,
+                "precondition_required",
+            )
+            self.assertFalse((self.root / "never_mk").exists())
+
+            # conflict=skip on existing file must return 428 BEFORE skipping
+            skip_ep = ep.replace("path=/", "path=/&conflict=skip") if "path=/" in ep else ep + "&conflict=skip"
+            _assert_close_status(
+                f"raw {ep} conflict=skip",
+                skip_ep,
+                b"nope",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "existing.txt"},
+                428,
+                "precondition_required",
+            )
+            self.assertEqual(existing.read_bytes(), b"keep-orig")
+
+            # Structural 400 checks run BEFORE 428
+            for bad_name in ("a\\b.txt", " pad.txt ", "sub /a.txt", ".."):
+                _assert_close_status(
+                    f"raw {ep} bad={bad_name!r}",
+                    ep,
+                    b"bad",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": bad_name},
+                    400,
+                )
+
+            # Read-only ancestor 409 path_conflict runs BEFORE 428 with zero mkdir
+            for blocked_name in ("blocker/sub/a.txt", "sym_to_file/a.txt"):
+                _assert_close_status(
+                    f"raw {ep} blocked={blocked_name!r}",
+                    ep,
+                    b"bad",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": blocked_name},
+                    409,
+                    "path_conflict",
+                )
+
+            # Mismatched X-TFB-Dest-Id returns 409 dest_changed
+            _assert_close_status(
+                f"raw {ep} wrong dest_id",
+                ep,
+                b"bad",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "fresh.txt", "X-TFB-Dest-Id": "d1:0:0"},
+                409,
+                "dest_changed",
+            )
+
+        # Target path checks (400 file target, 404 missing dir, 403 escape) before 428
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/existing.txt",
+                b"x",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"},
+            )[0],
+            400,
+        )
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/missing_dir",
+                b"x",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"},
+            )[0],
+            404,
+        )
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as out_tmp:
+            esc_dir = self.root / "esc_dir"
+            esc_dir.symlink_to(Path(out_tmp).resolve())
+            self.assertEqual(
+                self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/esc_dir",
+                    b"x",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"},
+                )[0],
+                403,
+            )
+            esc_dir.unlink()
+
+        # ---- 2. Multipart upload (API + legacy) ----
+        mp_file, mp_fh = self.multipart([("files", "mp_fresh.txt", b"hello")])
+        mp_skip, mp_sh = self.multipart([("files", "existing.txt", b"overwrite")])
+        mp_empty_dir, mp_edh = self.multipart([("empty_dirs", None, json.dumps(["never_empty_dir"]).encode("utf-8"))])
+        mp_dummy, mp_dh = self.multipart([("note", None, b"just text")])
+
+        for ep in ("/_tfb/api/upload?path=/", "/?action=upload"):
+            for label, extra_hdrs in (("missing", {}), ("blank", {"X-TFB-Dest-Id": "   "})):
+                d_mp = _assert_close_status(f"mp file {ep} {label}", ep, mp_file, {**mp_fh, **extra_hdrs}, 428, "precondition_required")
+                self.assertEqual(d_mp.get("saved"), [])
+                self.assertEqual(d_mp.get("skipped"), [])
+                self.assertEqual(d_mp.get("created_dirs"), [])
+                self.assertEqual(d_mp.get("dir_results"), [])
+                self.assertEqual(d_mp.get("count"), 0)
+
+            skip_ep = ep.replace("path=/", "path=/&conflict=skip") if "path=/" in ep else ep + "&conflict=skip"
+            _assert_close_status(f"mp skip {ep}", skip_ep, mp_skip, mp_sh, 428, "precondition_required")
+            self.assertEqual(existing.read_bytes(), b"keep-orig")
+
+            d_ed = _assert_close_status(f"mp empty_dirs {ep}", ep, mp_empty_dir, mp_edh, 428, "precondition_required")
+            self.assertEqual(d_ed.get("dir_results"), [])
+            self.assertEqual(d_ed.get("created_dirs"), [])
+            self.assertFalse((self.root / "never_empty_dir").exists())
+
+            _assert_close_status(f"mp dummy {ep}", ep, mp_dummy, mp_dh, 428, "precondition_required")
+
+            # Structural 400 checks before 428
+            self.assertEqual(
+                self.json_request("POST", ep, b"x", {"Content-Type": "multipart/form-data"})[0],
+                400,
+            )
+            self.assertEqual(
+                self.json_request("POST", ep, b"", {"Content-Type": "multipart/form-data; boundary=EMPTYB"})[0],
+                400,
+            )
+            self.assertEqual(
+                self.json_request("POST", ep, b"not-a-boundary", {"Content-Type": "multipart/form-data; boundary=BADB"})[0],
+                400,
+            )
+            for bad_dirs in (["bad\\dir"], [" pad "]):
+                bd, bdh = self.multipart([("empty_dirs", None, json.dumps(bad_dirs).encode("utf-8"))])
+                self.assertEqual(self.json_request("POST", ep, bd, bdh)[0], 400, (ep, bad_dirs))
+            for bad_fname in ("bad\\f.txt", " pad.txt "):
+                bf, bfh = self.multipart([("files", bad_fname, b"x")])
+                self.assertEqual(self.json_request("POST", ep, bf, bfh)[0], 400, (ep, bad_fname))
+
+        # Verify zero stray files/dirs were created anywhere in root
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["blocker", "existing.txt", "sym_to_file", "upload_dir"])
+
+        # Post-428 recovery succeeds when valid X-TFB-Dest-Id is supplied
+        up_id = self._dir_id("/upload_dir")
+        st_ok, _h, d_ok = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/upload_dir",
+            b"recovered-bytes",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "ok.txt", "X-TFB-Dest-Id": up_id},
+        )
+        self.assertEqual(st_ok, 200, d_ok)
+        self.assertEqual((upload_dir / "ok.txt").read_bytes(), b"recovered-bytes")
+
+
 
 
 

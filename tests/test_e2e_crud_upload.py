@@ -1241,5 +1241,110 @@ class E2ECrudUploadTests(E2EBaseCase):
         ro_page.wait_for_selector("#diff-dialog[open]")
         self.assertEqual(sorted(p.name for p in ro_root.iterdir()), ["a.txt", "b.txt"])
 
+    def test_v225_wave1d_e2e_upload_dest_id_parent_breadcrumb_and_empty_dirs(self) -> None:
+        from .helpers import BUNDLE
+
+        root = self._make_temp_dir()
+        alpha = root / "alpha"
+        beta = alpha / "beta"
+        beta.mkdir(parents=True)
+        (beta / "seed.txt").write_text("seed\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+
+        root_id = BUNDLE.make_dir_id(root)
+        alpha_id = BUNDLE.make_dir_id(alpha)
+        beta_id = BUNDLE.make_dir_id(beta)
+
+        page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        page.goto(f"{srv.base_url}/alpha/beta", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _drop_file(selector: str, filename: str, content: str, *, strip_attr: bool = False) -> None:
+            page.evaluate(
+                """([sel, fname, body, stripAttr]) => {
+                    const target = document.querySelector(sel);
+                    if (!target) throw new Error("missing drop target: " + sel);
+                    if (stripAttr) delete target.dataset.dropDirId;
+                    const dt = new DataTransfer();
+                    dt.items.add(new File([body], fname, { type: "text/plain" }));
+                    target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+                }""",
+                [selector, filename, content, strip_attr],
+            )
+
+        # 1. Drop onto #back-btn with data-drop-dir-id present
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r1:
+            _drop_file("#back-btn", "via_back_attr.txt", "back-attr")
+        self.assertEqual(r1.value.request.headers.get("x-tfb-dest-id"), alpha_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((alpha / "via_back_attr.txt").read_text(encoding="utf-8"), "back-attr")
+
+        # 2. Drop onto root breadcrumb with data-drop-dir-id present
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r2:
+            _drop_file('.crumb-item[data-drop-dir="/"]', "via_crumb_attr.txt", "crumb-attr")
+        self.assertEqual(r2.value.request.headers.get("x-tfb-dest-id"), root_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "via_crumb_attr.txt").read_text(encoding="utf-8"), "crumb-attr")
+
+        # 3. Strip data-drop-dir-id on #back-btn -> exercises state.parentDirId fallback in uploads-queue.js
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r3:
+            _drop_file("#back-btn", "via_parent_fallback.txt", "parent-fb", strip_attr=True)
+        self.assertEqual(r3.value.request.headers.get("x-tfb-dest-id"), alpha_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((alpha / "via_parent_fallback.txt").read_text(encoding="utf-8"), "parent-fb")
+
+        # 4. Strip data-drop-dir-id on root breadcrumb -> exercises state.breadcrumbDirIds fallback in uploads-queue.js
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r4:
+            _drop_file('.crumb-item[data-drop-dir="/"]', "via_crumb_fallback.txt", "crumb-fb", strip_attr=True)
+        self.assertEqual(r4.value.request.headers.get("x-tfb-dest-id"), root_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "via_crumb_fallback.txt").read_text(encoding="utf-8"), "crumb-fb")
+
+        # 5. Drop empty directory onto #back-btn without data-drop-dir-id -> createEmptyDirs sends X-TFB-Dest-Id
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r5:
+            page.evaluate(
+                """() => {
+                    const target = document.querySelector("#back-btn");
+                    if (!target) throw new Error("missing #back-btn");
+                    delete target.dataset.dropDirId;
+                    const ev = new Event("drop", { bubbles: true, cancelable: true });
+                    Object.defineProperty(ev, "dataTransfer", {
+                        value: {
+                            types: ["Files"],
+                            files: [],
+                            items: [{
+                                webkitGetAsEntry: () => ({
+                                    isFile: false,
+                                    isDirectory: true,
+                                    name: "empty_drop_dir",
+                                    createReader: () => ({ readEntries: (cb) => cb([]) }),
+                                }),
+                                getAsFile: () => null,
+                            }],
+                        },
+                    });
+                    target.dispatchEvent(ev);
+                }"""
+            )
+        self.assertEqual(r5.value.request.headers.get("x-tfb-dest-id"), alpha_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertTrue((alpha / "empty_drop_dir").is_dir())
+
+        # 6. Mobile 360x640 Dark + reduced motion: file-input upload sends currentDirId with zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/alpha/beta", wait_until="networkidle")
+        self._wait_ready(mob)
+        with mob.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as rm:
+            mob.set_input_files(
+                "#file-input",
+                [{"name": "mob_up.txt", "mimeType": "text/plain", "buffer": b"mobile-bytes"}],
+            )
+        self.assertEqual(rm.value.request.headers.get("x-tfb-dest-id"), beta_id)
+        mob.wait_for_selector("#upload-status:not([hidden])")
+        mob.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((beta / "mob_up.txt").read_bytes(), b"mobile-bytes")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+
 
 
