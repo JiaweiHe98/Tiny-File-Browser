@@ -22,9 +22,9 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 
 ## Active Plan & Historical Archive
 
-- **Active Upgrade Plan:** [upgrade-v2.2.5.md](upgrade-v2.2.5.md) — `v2.2.5` cross-storage data integrity, snapshot consistency, and reliability release (implemented across `Prep` + `Waves 1–3`; `Release-A` synced)
-- **Independent Audits:** [docs/audits/](README.md#6-independent-audits-docsaudits) — verbatim independent audit reports (`v2.2.2`, `v2.2.4`)
-- **Historical Archive:** [docs/archive/](README.md#7-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.4`)
+- **Active Upgrade Plan:** [upgrade-v2.3.0.md](upgrade-v2.3.0.md) — `v2.3.0` File Integrity Engine v2 single-wave holistic refactor (`Prep-A` drafted)
+- **Independent Audits:** [docs/audits/](README.md#6-independent-audits-docsaudits) — verbatim independent audit reports (`v2.2.2`, `v2.2.4`, `v2.2.5`)
+- **Historical Archive:** [docs/archive/](README.md#7-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.5`)
 - **Release History:** `CHANGELOG.md`
 
 ---
