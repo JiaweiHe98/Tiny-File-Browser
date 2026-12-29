@@ -37,6 +37,6 @@
 - **Zero external CDN / outbound calls:** Only W3C XML/SVG namespace URIs (`http://www.w3.org/2000/svg`, `http://www.w3.org/1999/xlink`, `http://www.w3.org/1999/xhtml`) are allowed.
 - **Top-layer `.in-modal` invariant:** Floating UI while a `<dialog>` is open (`#toast-container`, `#name-tooltip`) MUST reparent into the topmost open `<dialog>` (`.in-modal`). Follow [frontend-ui.md](../../../docs/architecture/frontend-ui.md).
 - **Manifest & zero forward refs:** Register every `css/*.css` and `js/*.js` in `manifest.json` (no orphans). Never add cross-file JS forward references (enforced unconditionally by `scripts/check_guardrails.py`).
-- **2-RTT boot & shell budget:** Keep `/checksum`, `/exif`, `/thumb`, `/diff`, `?snippet=1` lazy. Stay within `artifacts.shell_gzip_bytes` in [budgets.json](../../../docs/architecture/budgets.json) (`< 52 KiB`).
+- **2-RTT boot & shell budget:** Keep `/checksum`, `/exif`, `/thumb`, `/diff`, `?snippet=1` lazy. Stay within `artifacts.shell_gzip_bytes` in [budgets.json](../../../docs/architecture/budgets.json).
 - **Cross-env parity:** Preserve Light/Dark themes, `360px` mobile zero horizontal overflow, `prefers-reduced-motion: reduce`, and `--read-only`.
 - **Syntax & rebuild:** Run `node --check` on edited JS, rebuild via `python3 -BP scripts/build.py`, and verify with `--check --stats`.

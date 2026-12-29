@@ -38,6 +38,7 @@ OUTPUT_FILE = REPO_ROOT / "file_browser.py"
 
 MODULE_ORDER = [
     "config.py",
+    "integrity.py",
     "fs.py",
     "exif.py",
     "diff.py",
@@ -54,6 +55,10 @@ MODULE_ORDER = [
     "server.py",
     "cli.py",
 ]
+
+# Temporary bridge between Prep-B (Governance) and Wave 1a (Dev integrity kernel extraction);
+# removed in isolated Governance Prep-C once src/tfb/integrity.py exists.
+_OPTIONAL_UNTIL_INTEGRITY_SPLIT = frozenset({"integrity.py"})
 
 _RAW_BLOCK_RE = re.compile(
     r"(<(?:pre|textarea|script|style)\b[^>]*>.*?</(?:pre|textarea|script|style)>)",
@@ -382,6 +387,8 @@ def build_bundle_with_stats() -> tuple[str, dict[str, object]]:
 
     for filename in MODULE_ORDER:
         mod_path = SRC_DIR / filename
+        if not mod_path.is_file() and filename in _OPTIONAL_UNTIL_INTEGRITY_SPLIT:
+            continue
         imports, body = _extract_module(mod_path)
         all_imports.extend(imports)
         sections.append((filename, body))

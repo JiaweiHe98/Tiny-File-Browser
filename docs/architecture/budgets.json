@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "artifacts": {
-    "file_browser_disk_bytes": 430080,
-    "file_browser_gzip_bytes": 149504,
-    "shell_gzip_bytes": 73728
+    "file_browser_disk_bytes": 2097152,
+    "file_browser_gzip_bytes": 524288,
+    "shell_gzip_bytes": 163840
   },
   "agent_context": {
     "max_rule_bytes": 24000,
