@@ -2054,6 +2054,88 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self.assertGreaterEqual(box["x"], -1)
         self.assertLessEqual(box["x"] + box["width"], 361)
 
+    def test_v225_wave1d_e2e_save_as_copy_dest_id_fallbacks_and_strict_lock(self) -> None:
+        from .helpers import BUNDLE
+
+        root = self._make_temp_dir()
+        nested = root / "deep" / "nested"
+        nested.mkdir(parents=True)
+        target = nested / "target.txt"
+        target.write_text("initial\n", encoding="utf-8")
+        top = root / "top.txt"
+        top.write_text("top-v1\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+
+        # 1. Desktop Light (1280x800): recursive search conflict triggers lazy /_tfb/api/list fallback in _saveDraftAsCopy
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.check("#recursive-toggle")
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and r.status == 200):
+            page.fill("#filter-input", "target.txt")
+        page.wait_for_selector('.name-link[title="target.txt"]')
+        page.locator('.name-link[title="target.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open]")
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        page.fill("#preview-editor-textarea", "search-conflict-draft\n")
+
+        target.write_text("ext-v2\n", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+
+        with page.expect_response(
+            lambda r: "/_tfb/api/list" in r.url and "deep" in r.url and "nested" in r.url and r.status == 200
+        ) as list_resp, page.expect_response(
+            lambda r: "/_tfb/api/upload" in r.url and r.status == 200
+        ) as up_resp:
+            page.click("#confirm-submit-btn")
+        self.assertEqual(list_resp.value.status, 200)
+        self.assertEqual(up_resp.value.request.headers.get("x-tfb-dest-id"), BUNDLE.make_dir_id(nested))
+        page.wait_for_selector('#preview-dialog #toast-container.in-modal .toast:has-text("Saved draft copy")')
+        self.assertEqual((nested / "target (conflict copy).txt").read_text(encoding="utf-8"), "search-conflict-draft\n")
+
+        # 2. Mobile 360x640 Light + reduced motion: currentDirId path sends X-TFB-Dest-Id with zero horizontal overflow
+        mob = self._open_page(
+            viewport=(360, 640),
+            color_scheme="light",
+            reduced_motion="reduce",
+            expected_http_error_statuses=(409,),
+        )
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('.name-link[title="top.txt"]').dblclick()
+        mob.wait_for_selector("#preview-dialog[open]")
+        mob.wait_for_selector("#preview-edit-btn:not([hidden])")
+        mob.click("#preview-edit-btn")
+        mob.wait_for_selector("#preview-editor-textarea")
+        mob.fill("#preview-editor-textarea", "mobile-conflict-draft\n")
+
+        top.write_text("top-ext-v2\n", encoding="utf-8")
+        with mob.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            mob.click("#preview-save-btn")
+        mob.wait_for_selector("#confirm-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        with mob.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as mob_up:
+            mob.click("#confirm-submit-btn")
+        self.assertEqual(mob_up.value.request.headers.get("x-tfb-dest-id"), BUNDLE.make_dir_id(root))
+        mob.wait_for_selector('#preview-dialog #toast-container.in-modal .toast:has-text("Saved draft copy")')
+        self.assertEqual((root / "top (conflict copy).txt").read_text(encoding="utf-8"), "mobile-conflict-draft\n")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+        # 3. --read-only control: edit button remains hidden
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('.name-link[title="top.txt"]').dblclick()
+        ro_page.wait_for_selector("#preview-dialog[open]")
+        ro_page.wait_for_selector("#preview-body .preview-code")
+        self.assertTrue(ro_page.locator("#preview-edit-btn").is_hidden())
+
+
 
 
 

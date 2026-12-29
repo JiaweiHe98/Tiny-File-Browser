@@ -3804,6 +3804,367 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
             self.assertEqual(d_del.get("code"), "conflict")
             self.assertEqual(big.read_bytes()[:2], b"BB")
 
+    def test_v225_wave1d_a01_strict_save_content_rev_all_volumes_and_sizes(self) -> None:
+        small = self.root / "small.txt"
+        small.write_bytes(b"hello world\n")
+        empty = self.root / "empty.txt"
+        empty.write_bytes(b"")
+
+        for fp, orig_bytes in ((small, b"hello world\n"), (empty, b"")):
+            rel = f"/{fp.name}"
+            list_spec = self._entry_spec(rel)
+            list_rev = list_spec["rev"]
+            self.assertEqual(list_rev.count(":"), 6, f"{rel} expected 6-colon metadata rev on fine volume: {list_rev}")
+
+            st_sn, _h, snip = self.json_request("GET", f"/_tfb/api/text?path={quote(rel, safe='')}&snippet=1")
+            self.assertEqual(st_sn, 200, snip)
+            self.assertFalse(snip["editable"], rel)
+            snip_rev = str(snip["rev"])
+            self.assertEqual(snip_rev.count(":"), 6, f"{rel} snippet leaked non-metadata rev: {snip_rev}")
+
+            sha = hashlib.sha256(orig_bytes).hexdigest()
+            coarse_rev = BUNDLE.make_coarse_entry_rev(fp.lstat(), sha)
+            self.assertEqual(coarse_rev.count(":"), 8)
+
+            # Non-7-colon tokens rejected via both body expected_rev and If-Match header
+            for label, bad_rev in (
+                ("list_6colon", list_rev),
+                ("snippet_6colon", snip_rev),
+                ("coarse_8colon", coarse_rev),
+                ("dir_token", "v1:dir:1:2:3:4:5"),
+                ("garbage", "not-a-rev"),
+            ):
+                for mode, payload, hdrs in (
+                    ("body", {"path": rel, "content": "CLOBBER", "expected_rev": bad_rev}, {}),
+                    ("if_match", {"path": rel, "content": "CLOBBER"}, {"If-Match": bad_rev}),
+                ):
+                    st, _h, d = self.json_request("POST", "/_tfb/api/save", payload, hdrs)
+                    self.assertEqual(st, 409, f"{rel} {label} {mode}: {d}")
+                    self.assertEqual(d.get("code"), "conflict", f"{rel} {label} {mode}: {d}")
+                    self.assertEqual(d.get("reason"), "edit_baseline_required", f"{rel} {label} {mode}: {d}")
+                    self.assertEqual(str(d.get("current_rev", "")).count(":"), 7, f"{rel} {label} {mode}: {d}")
+                    self.assertEqual(fp.read_bytes(), orig_bytes, f"{rel} {label} {mode} mutated file")
+
+            # Valid 7-colon shape with wrong digest returns conflict WITHOUT edit_baseline_required
+            wrong_7 = BUNDLE.make_content_rev(fp.lstat(), "0" * 64)
+            st_w7, _h, d_w7 = self.json_request(
+                "POST", "/_tfb/api/save", {"path": rel, "content": "CLOBBER", "expected_rev": wrong_7}
+            )
+            self.assertEqual(st_w7, 409, d_w7)
+            self.assertEqual(d_w7.get("code"), "conflict")
+            self.assertIsNone(d_w7.get("reason"), d_w7)
+            self.assertEqual(fp.read_bytes(), orig_bytes)
+
+            # Quoted strong and weak ETags return etag_not_revision before edit_baseline_required
+            strong_etag = self.request("GET", f"/_tfb/download/{fp.name}")[1]["etag"]
+            weak_etag = f"W/{strong_etag}" if not strong_etag.startswith('W/"') else strong_etag
+            for tag in (strong_etag, weak_etag):
+                for mode, payload, hdrs in (
+                    ("body", {"path": rel, "content": "CLOBBER", "expected_rev": tag}, {}),
+                    ("if_match", {"path": rel, "content": "CLOBBER"}, {"If-Match": tag}),
+                ):
+                    st_e, _h, d_e = self.json_request("POST", "/_tfb/api/save", payload, hdrs)
+                    self.assertEqual(st_e, 409, f"{rel} {tag} {mode}: {d_e}")
+                    self.assertEqual(d_e.get("code"), "etag_not_revision", f"{rel} {tag} {mode}: {d_e}")
+                    self.assertEqual(fp.read_bytes(), orig_bytes)
+
+            # Missing and whitespace-only expected_rev return 428 precondition_required
+            for bad_empty in (None, "", "   "):
+                body_428: dict[str, object] = {"path": rel, "content": "CLOBBER"}
+                if bad_empty is not None:
+                    body_428["expected_rev"] = bad_empty
+                st_428, _h, d_428 = self.json_request("POST", "/_tfb/api/save", body_428)
+                self.assertEqual(st_428, 428, f"{rel} {bad_empty!r}: {d_428}")
+                self.assertEqual(d_428.get("code"), "precondition_required")
+                self.assertEqual(fp.read_bytes(), orig_bytes)
+
+            # Positive controls: 7-colon edit rev via body, If-Match (omitted & blank body expected_rev), shortening, and empty save
+            edit_rev = self._edit_rev(rel)
+            self.assertEqual(edit_rev.count(":"), 7)
+            st_ok1, _h, d_ok1 = self.json_request(
+                "POST", "/_tfb/api/save", {"path": rel, "content": "longer-v1\n", "expected_rev": edit_rev}
+            )
+            self.assertEqual(st_ok1, 200, d_ok1)
+            self.assertEqual(fp.read_bytes(), b"longer-v1\n")
+
+            st_ok2, _h, d_ok2 = self.json_request(
+                "POST", "/_tfb/api/save", {"path": rel, "content": "sh", "expected_rev": "   "}, {"If-Match": str(d_ok1["rev"])}
+            )
+            self.assertEqual(st_ok2, 200, d_ok2)
+            self.assertEqual(fp.read_bytes(), b"sh")
+
+            st_ok3, _h, d_ok3 = self.json_request(
+                "POST", "/_tfb/api/save", {"path": rel, "content": ""}, {"If-Match": str(d_ok2["rev"])}
+            )
+            self.assertEqual(st_ok3, 200, d_ok3)
+            self.assertEqual(fp.read_bytes(), b"")
+
+    def test_v225_wave1d_strict_428_lock_rename_move_copy_delete_and_precedence(self) -> None:
+        f1 = self.root / "f1.txt"
+        f2 = self.root / "f2.txt"
+        f1.write_text("one", encoding="utf-8")
+        f2.write_text("two", encoding="utf-8")
+        dir_a = self.root / "dir_a"
+        dir_a.mkdir()
+        (dir_a / "c.txt").write_text("child", encoding="utf-8")
+        dst = self.root / "dst"
+        dst.mkdir()
+        other_dst = self.root / "other_dst"
+        other_dst.mkdir()
+        (other_dst / "f1.txt").write_text("collide", encoding="utf-8")
+
+        f1_spec = self._entry_spec("/f1.txt")
+        f2_spec = self._entry_spec("/f2.txt")
+        root_id = self._dir_id("/")
+        dst_id = self._dir_id("/dst")
+        f1_etag = self.request("GET", "/_tfb/download/f1.txt")[1]["etag"]
+        form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+
+        def _assert_428(label: str, url: str, body=None, hdrs=None) -> None:
+            st, _h, d = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st, 428, f"{label} expected 428, got {st}: {d}")
+            self.assertEqual(d.get("code"), "precondition_required", f"{label}: {d}")
+
+        # ---- 1. Rename (JSON + legacy) ----
+        for bad_kind in (None, "", "  "):
+            j_body: dict[str, object] = {"path": "/f1.txt", "new_name": "renamed.txt", "expected_rev": f1_spec["rev"]}
+            if bad_kind is not None:
+                j_body["expected_kind"] = bad_kind
+            _assert_428(f"rename json rev-only kind={bad_kind!r}", "/_tfb/api/rename", j_body)
+
+            im_body: dict[str, object] = {"path": "/f1.txt", "new_name": "renamed.txt"}
+            if bad_kind is not None:
+                im_body["expected_kind"] = bad_kind
+            _assert_428(f"rename json If-Match kind={bad_kind!r}", "/_tfb/api/rename", im_body, {"If-Match": f1_spec["rev"]})
+
+            k_qs = f"&expected_kind={quote(bad_kind, safe='')}" if bad_kind is not None else ""
+            _assert_428(
+                f"legacy rename form rev-only kind={bad_kind!r}",
+                "/f1.txt?action=rename",
+                f"name=renamed.txt&expected_rev={quote(f1_spec['rev'], safe='')}{k_qs}",
+                form_hdr,
+            )
+            _assert_428(
+                f"legacy rename query rev-only kind={bad_kind!r}",
+                f"/f1.txt?action=rename&expected_rev={quote(f1_spec['rev'], safe='')}{k_qs}",
+                "name=renamed.txt",
+                form_hdr,
+            )
+            _assert_428(
+                f"legacy rename If-Match rev-only kind={bad_kind!r}",
+                f"/f1.txt?action=rename{k_qs}",
+                "name=renamed.txt",
+                {**form_hdr, "If-Match": f1_spec["rev"]},
+            )
+
+        for bad_rev in (None, "", "   "):
+            j_kr: dict[str, object] = {"path": "/f1.txt", "new_name": "renamed.txt", "expected_kind": "file"}
+            if bad_rev is not None:
+                j_kr["expected_rev"] = bad_rev
+            _assert_428(f"rename json kind-only rev={bad_rev!r}", "/_tfb/api/rename", j_kr)
+            r_qs = f"&expected_rev={quote(bad_rev, safe='')}" if bad_rev is not None else ""
+            _assert_428(
+                f"legacy rename kind-only rev={bad_rev!r}",
+                f"/f1.txt?action=rename&expected_kind=file{r_qs}",
+                "name=renamed.txt",
+                form_hdr,
+            )
+
+        # Rename mismatch precedence (409 BEFORE 428) and structural 400 BEFORE 428
+        for label, url, body, hdrs, exp_st, exp_code in (
+            ("rename json wrong rev no kind", "/_tfb/api/rename", {"path": "/f1.txt", "new_name": "r.txt", "expected_rev": "v1:file:wrong"}, {}, 409, "conflict"),
+            ("rename json wrong kind no rev", "/_tfb/api/rename", {"path": "/f1.txt", "new_name": "r.txt", "expected_kind": "dir"}, {}, 409, "conflict"),
+            ("rename json etag no kind", "/_tfb/api/rename", {"path": "/f1.txt", "new_name": "r.txt", "expected_rev": f1_etag}, {}, 409, "etag_not_revision"),
+            ("legacy rename wrong rev no kind", "/f1.txt?action=rename", "name=r.txt&expected_rev=v1%3Afile%3Awrong", form_hdr, 409, "conflict"),
+            ("legacy rename wrong kind no rev", "/f1.txt?action=rename&expected_kind=dir", "name=r.txt", form_hdr, 409, "conflict"),
+            ("legacy rename etag no kind", f"/f1.txt?action=rename&expected_rev={quote(f1_etag, safe='')}", "name=r.txt", form_hdr, 409, "etag_not_revision"),
+            ("rename json padded 400", "/_tfb/api/rename", {"path": "/f1.txt", "new_name": " pad.txt "}, {}, 400, None),
+            ("legacy rename padded 400", "/f1.txt?action=rename", f"name={quote(' pad.txt ', safe='')}", form_hdr, 400, None),
+        ):
+            st, _h, d = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st, exp_st, f"{label}: {d}")
+            if exp_code is not None:
+                self.assertEqual(d.get("code"), exp_code, f"{label}: {d}")
+
+        # ---- 2. Move ----
+        for bad_did in (None, "", "   "):
+            mv_no_did: dict[str, object] = {"sources": ["/f1.txt"], "destination": "/dst", "expected": {"/f1.txt": f1_spec}}
+            mv_noop: dict[str, object] = {"sources": ["/f1.txt"], "destination": "/", "expected": {"/f1.txt": f1_spec}}
+            if bad_did is not None:
+                mv_no_did["expected_dest_id"] = bad_did
+                mv_noop["expected_dest_id"] = bad_did
+            _assert_428(f"move missing dest_id={bad_did!r}", "/_tfb/api/move", mv_no_did)
+            _assert_428(f"move same-dir noop missing dest_id={bad_did!r}", "/_tfb/api/move", mv_noop)
+
+        for label, exp_obj in (
+            ("missing expected", None),
+            ("bare rev string", {"/f1.txt": f1_spec["rev"]}),
+            ("dict missing kind", {"/f1.txt": {"rev": f1_spec["rev"]}}),
+            ("dict blank kind", {"/f1.txt": {"kind": "   ", "rev": f1_spec["rev"]}}),
+            ("dict missing rev", {"/f1.txt": {"kind": "file"}}),
+            ("dict blank rev", {"/f1.txt": {"kind": "file", "rev": "  "}}),
+        ):
+            mv_b: dict[str, object] = {"sources": ["/f1.txt"], "destination": "/dst", "expected_dest_id": dst_id}
+            if exp_obj is not None:
+                mv_b["expected"] = exp_obj
+            _assert_428(f"move {label}", "/_tfb/api/move", mv_b)
+
+        _assert_428(
+            "move 2-item batch missing kind on item 2",
+            "/_tfb/api/move",
+            {
+                "sources": ["/f1.txt", "/f2.txt"],
+                "destination": "/dst",
+                "expected": {"/f1.txt": f1_spec, "/f2.txt": {"rev": f2_spec["rev"]}},
+                "expected_dest_id": dst_id,
+            },
+        )
+        self.assertTrue(f1.exists())
+        self.assertTrue(f2.exists())
+        self.assertEqual(list(dst.iterdir()), [])
+
+        # Move precedence: dest_changed (409), source conflict (409), plan_move_operations (404/400/409) BEFORE 428
+        for label, body, exp_st, exp_code in (
+            ("move wrong dest_id no expected", {"sources": ["/f1.txt"], "destination": "/dst", "expected_dest_id": "d1:0:0"}, 409, "dest_changed"),
+            ("move wrong src rev no dest_id", {"sources": ["/f1.txt"], "destination": "/dst", "expected": {"/f1.txt": {"kind": "file", "rev": "v1:file:bad"}}}, 409, "conflict"),
+            ("move wrong src kind no dest_id", {"sources": ["/f1.txt"], "destination": "/dst", "expected": {"/f1.txt": {"kind": "dir", "rev": f1_spec["rev"]}}}, 409, "conflict"),
+            ("move missing src 404", {"sources": ["/does_not_exist.txt"], "destination": "/dst"}, 404, None),
+            ("move self-nest 400", {"sources": ["/dir_a"], "destination": "/dir_a"}, 400, None),
+            ("move dest collision 409", {"sources": ["/f1.txt"], "destination": "/other_dst"}, 409, "conflict"),
+        ):
+            st, _h, d = self.json_request("POST", "/_tfb/api/move", body)
+            self.assertEqual(st, exp_st, f"{label}: {d}")
+            if exp_code is not None:
+                self.assertEqual(d.get("code"), exp_code, f"{label}: {d}")
+
+        # ---- 3. Copy ----
+        for bad_did in (None, "", "   "):
+            cp_no_did: dict[str, object] = {"sources": ["/f1.txt"], "destination": "/dst", "expected": {"/f1.txt": f1_spec}}
+            if bad_did is not None:
+                cp_no_did["expected_dest_id"] = bad_did
+            _assert_428(f"copy missing dest_id={bad_did!r}", "/_tfb/api/copy", cp_no_did)
+
+        for label, exp_obj in (
+            ("missing expected", None),
+            ("bare rev string", {"/f1.txt": f1_spec["rev"]}),
+            ("dict missing kind", {"/f1.txt": {"rev": f1_spec["rev"]}}),
+            ("dict blank kind", {"/f1.txt": {"kind": "  ", "rev": f1_spec["rev"]}}),
+            ("dict missing rev", {"/f1.txt": {"kind": "file"}}),
+            ("dict blank rev", {"/f1.txt": {"kind": "file", "rev": "  "}}),
+        ):
+            cp_b: dict[str, object] = {"sources": ["/f1.txt"], "destination": "/dst", "expected_dest_id": dst_id}
+            if exp_obj is not None:
+                cp_b["expected"] = exp_obj
+            _assert_428(f"copy {label}", "/_tfb/api/copy", cp_b)
+
+        _assert_428(
+            "copy 2-item batch missing kind on item 2",
+            "/_tfb/api/copy",
+            {
+                "sources": ["/f1.txt", "/f2.txt"],
+                "destination": "/dst",
+                "expected": {"/f1.txt": f1_spec, "/f2.txt": {"rev": f2_spec["rev"]}},
+                "expected_dest_id": dst_id,
+            },
+        )
+        self.assertEqual(list(dst.iterdir()), [])
+
+        # Copy precedence: dest_changed, Pass-1 C05 source swap (FIFO dir) before scan/428, and plan_copy_operations (404/400)
+        swap_fifo = self.root / "cp_swap_fifo"
+        swap_fifo.write_text("orig", encoding="utf-8")
+        swap_spec = self._entry_spec("/cp_swap_fifo")
+        swap_fifo.unlink()
+        swap_fifo.mkdir()
+        os.mkfifo(swap_fifo / "pipe")
+        for label, body, exp_st, exp_code in (
+            ("copy wrong dest_id no expected", {"sources": ["/f1.txt"], "destination": "/dst", "expected_dest_id": "d1:0:0"}, 409, "dest_changed"),
+            ("copy C05 swap no dest_id", {"sources": ["/cp_swap_fifo"], "destination": "/dst", "expected": {"/cp_swap_fifo": swap_spec}}, 409, "conflict"),
+            ("copy missing src 404", {"sources": ["/missing_copy.txt"], "destination": "/dst"}, 404, None),
+            ("copy self-nest 400", {"sources": ["/dir_a"], "destination": "/dir_a"}, 400, None),
+        ):
+            st, _h, d = self.json_request("POST", "/_tfb/api/copy", body)
+            self.assertEqual(st, exp_st, f"{label}: {d}")
+            if exp_code is not None:
+                self.assertEqual(d.get("code"), exp_code, f"{label}: {d}")
+        self.assertEqual(list(dst.iterdir()), [])
+
+        # ---- 4. Delete (JSON + legacy) ----
+        for label, exp_obj in (
+            ("empty expected", {}),
+            ("dict missing kind", {"/f1.txt": {"rev": f1_spec["rev"]}}),
+            ("dict blank kind", {"/f1.txt": {"kind": "  ", "rev": f1_spec["rev"]}}),
+            ("dict missing rev", {"/f1.txt": {"kind": "file"}}),
+            ("dict blank rev", {"/f1.txt": {"kind": "file", "rev": "  "}}),
+        ):
+            _assert_428(f"delete json {label}", "/_tfb/api/delete", {"paths": ["/f1.txt"], "expected": exp_obj})
+
+        _assert_428(
+            "delete json 2-item batch missing kind on item 2",
+            "/_tfb/api/delete",
+            {"paths": ["/f1.txt", "/f2.txt"], "expected": {"/f1.txt": f1_spec, "/f2.txt": {"rev": f2_spec["rev"]}}},
+        )
+        self.assertTrue(f1.exists())
+        self.assertTrue(f2.exists())
+
+        for label, body, exp_code in (
+            ("delete wrong kind no rev", {"paths": ["/f1.txt"], "expected": {"/f1.txt": {"kind": "dir"}}}, "conflict"),
+            ("delete wrong rev no kind", {"paths": ["/f1.txt"], "expected": {"/f1.txt": {"rev": "v1:file:wrong"}}}, "conflict"),
+            ("delete quoted etag", {"paths": ["/f1.txt"], "expected": {"/f1.txt": {"rev": f1_etag}}}, "etag_not_revision"),
+            ("delete bad bare typed", {"paths": ["/f1.txt"], "expected": {"/f1.txt": "v1:file:wrong"}}, "conflict"),
+            ("delete untyped bare", {"paths": ["/f1.txt"], "expected": {"/f1.txt": "untyped-rev"}}, "conflict"),
+        ):
+            st, _h, d = self.json_request("POST", "/_tfb/api/delete", body)
+            self.assertEqual(st, 409, f"{label}: {d}")
+            self.assertEqual(d.get("code"), exp_code, f"{label}: {d}")
+
+        # Legacy delete strictly rejects bare typed rev without explicit expected_kind
+        for bad_kind in (None, "", "  "):
+            k_qs = f"&expected_kind={quote(bad_kind, safe='')}" if bad_kind is not None else ""
+            _assert_428(
+                f"legacy delete query rev-only kind={bad_kind!r}",
+                f"/f1.txt?action=delete&expected_rev={quote(f1_spec['rev'], safe='')}{k_qs}",
+                b"",
+            )
+            _assert_428(
+                f"legacy delete If-Match rev-only kind={bad_kind!r}",
+                f"/f1.txt?action=delete{k_qs}",
+                b"",
+                {"If-Match": f1_spec["rev"]},
+            )
+        _assert_428("legacy delete kind-only", "/f1.txt?action=delete&expected_kind=file", b"")
+        self.assertEqual(self.json_request("POST", "/f1.txt?action=delete&expected_rev=v1%3Afile%3Awrong", b"")[0], 409)
+        self.assertEqual(self.json_request("POST", "/f1.txt?action=delete&expected_kind=dir", b"")[0], 409)
+
+        # Positive controls: JSON bare typed shorthand works for file & dir; legacy works with both params
+        short_f = self.root / "short_file.txt"
+        short_f.write_text("bye", encoding="utf-8")
+        short_d = self.root / "short_dir"
+        short_d.mkdir()
+        sf_rev = self._entry_spec("/short_file.txt")["rev"]
+        sd_rev = self._entry_spec("/short_dir")["rev"]
+        st_sf, _h, d_sf = self.json_request(
+            "POST", "/_tfb/api/delete", {"paths": ["/short_file.txt"], "expected": {"/short_file.txt": sf_rev}}
+        )
+        self.assertEqual(st_sf, 200, d_sf)
+        self.assertFalse(short_f.exists())
+        st_sd, _h, d_sd = self.json_request(
+            "POST", "/_tfb/api/delete", {"paths": ["/short_dir"], "expected": {"/short_dir": sd_rev}}
+        )
+        self.assertEqual(st_sd, 200, d_sd)
+        self.assertFalse(short_d.exists())
+
+        st_leg, _h, d_leg = self.json_request(
+            "POST",
+            f"/f1.txt?action=delete&expected_rev={quote(f1_spec['rev'], safe='')}&expected_kind=file",
+            b"",
+        )
+        self.assertEqual(st_leg, 200, d_leg)
+        self.assertFalse(f1.exists())
+        # Confirm root_id stays unused-warning clean & unchanged
+        self.assertEqual(self._dir_id("/"), root_id)
+        self.assertTrue(dir_a.is_dir())
+
+
 
 class V221AuthAndReadOnlyApiTests(ServerCase):
     token = "secret-v221-tok"
