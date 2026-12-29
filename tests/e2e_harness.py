@@ -317,15 +317,35 @@ class _DelayingHttpProxy:
                     "resp_body": resp_body,
                 })
 
+            hook_action: dict[str, object] | None = None
             for delay, hook in matched_rules:
                 if hook is not None:
                     try:
-                        hook(method, target, req_body, r_status, resp_body)
+                        res = hook(method, target, req_body, r_status, resp_body)
+                        if isinstance(res, dict) and hook_action is None:
+                            hook_action = res
                     except BaseException as exc:
                         with self._lock:
                             self.hook_errors.append(exc)
                 if delay > 0:
                     time.sleep(delay)
+
+            if hook_action is not None:
+                act = hook_action.get("action")
+                if act == "drop":
+                    return
+                if act == "replace":
+                    rep_status = int(hook_action.get("status", r_status))  # type: ignore[arg-type]
+                    rep_body = bytes(hook_action.get("body", b""))  # type: ignore[arg-type]
+                    rep_ct = str(hook_action.get("content_type", "application/json"))
+                    out_lines = [
+                        f"HTTP/1.1 {rep_status} OK",
+                        f"Content-Type: {rep_ct}",
+                        f"Content-Length: {len(rep_body)}",
+                        "Connection: close",
+                    ]
+                    client.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + rep_body)
+                    return
 
             out_lines = [r_status_line]
             for k, v in r_hdr_list:
@@ -425,6 +445,7 @@ class E2EBaseCase(unittest.TestCase):
         reduced_motion: str = "no-preference",
         has_touch: bool = False,
         expected_http_error_statuses: tuple[int, ...] = (),
+        expected_net_errors: tuple[str, ...] = (),
     ):
         ctx = self._browser.new_context(
             viewport={"width": viewport[0], "height": viewport[1]},
@@ -451,10 +472,13 @@ class E2EBaseCase(unittest.TestCase):
             self.assertEqual(native_dialogs, [], f"Unexpected native browser dialogs: {native_dialogs}")
             self.assertEqual(page_errors, [], f"Uncaught page errors: {page_errors}")
             if not allow_console_errors:
-                if expected_http_error_statuses:
+                if expected_http_error_statuses or expected_net_errors:
                     allowed_markers = tuple(
                         f"Failed to load resource: the server responded with a status of {code} "
                         for code in expected_http_error_statuses
+                    ) + tuple(
+                        f"Failed to load resource: {err}"
+                        for err in expected_net_errors
                     )
                     unexpected_console_errors = [
                         msg for msg in console_errors if not any(marker in msg for marker in allowed_markers)

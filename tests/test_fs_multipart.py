@@ -2151,3 +2151,251 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                         with self.assertRaises(type(err_obj)):
                             BUNDLE.move_entry_no_clobber(xd_src, xd_dst)
 
+    def test_v225_wave3_move_entry_no_clobber_removes_same_dev_os_rename_fallback(self) -> None:
+        import ast
+        from tfb import fs as tfb_fs
+
+        fs_src_text = (REPO_ROOT / "src" / "tfb" / "fs.py").read_text(encoding="utf-8")
+        tree = ast.parse(fs_src_text)
+        os_rename_calls = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "os"
+            and node.func.attr == "rename"
+        ]
+        self.assertEqual(os_rename_calls, [], f"unexpected os.rename() calls in src/tfb/fs.py lines: {os_rename_calls}")
+
+        def _trap_rename(s, d):
+            raise AssertionError(f"os.rename fallback must never be invoked: {s} -> {d}")
+
+        base_dir = "/dev/shm" if (Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)) else None
+        for label, mod in (("bundle", BUNDLE), ("modular", tfb_fs)):
+            with tempfile.TemporaryDirectory(dir=base_dir) as tmp:
+                root = Path(tmp).resolve()
+                # Same-device directory
+                d_src = root / "d_src"
+                d_src.mkdir()
+                (d_src / "inside.txt").write_bytes(b"keep-dir")
+                d_dst_absent = root / "d_dst_absent"
+                d_dst_exists = root / "d_dst_exists"
+                d_dst_exists.mkdir()
+                with (
+                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                ):
+                    with self.assertRaises(mod.NoClobberUnsupportedError):
+                        mod.move_entry_no_clobber(d_src, d_dst_absent)
+                    self.assertTrue(d_src.is_dir(), label)
+                    self.assertEqual((d_src / "inside.txt").read_bytes(), b"keep-dir", label)
+                    self.assertFalse(d_dst_absent.exists(), label)
+                    with self.assertRaises(FileExistsError):
+                        mod.move_entry_no_clobber(d_src, d_dst_exists)
+                    self.assertTrue(d_src.is_dir(), label)
+
+                # Same-device symlink
+                target_f = root / "target.txt"
+                target_f.write_bytes(b"target-bytes")
+                sym_src = root / "sym_src"
+                sym_src.symlink_to("target.txt")
+                sym_dst_absent = root / "sym_dst_absent"
+                sym_dst_exists = root / "sym_dst_exists"
+                sym_dst_exists.write_bytes(b"existing-occupant")
+                self.assertEqual(sym_src.lstat().st_dev, sym_dst_absent.parent.stat().st_dev, f"{label}: expected single st_dev dir")
+                with (
+                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                ):
+                    with self.assertRaises(mod.NoClobberUnsupportedError):
+                        mod.move_entry_no_clobber(sym_src, sym_dst_absent)
+                    self.assertTrue(sym_src.is_symlink(), label)
+                    self.assertEqual(os.readlink(sym_src), "target.txt", label)
+                    self.assertFalse(sym_dst_absent.exists() or sym_dst_absent.is_symlink(), label)
+                    with self.assertRaises(FileExistsError):
+                        mod.move_entry_no_clobber(sym_src, sym_dst_exists)
+                    self.assertTrue(sym_src.is_symlink(), label)
+                    self.assertEqual(sym_dst_exists.read_bytes(), b"existing-occupant", label)
+
+                # Same-device regular file with os.link returning ENOTSUP
+                f_src = root / "f_src.txt"
+                f_src.write_bytes(b"file-bytes")
+                f_dst_absent = root / "f_dst_absent.txt"
+                f_dst_exists = root / "f_dst_exists.txt"
+                f_dst_exists.write_bytes(b"existing-file")
+                no_link_err = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
+                with (
+                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(os, "link", side_effect=OSError(no_link_err, "not supported")),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                ):
+                    with self.assertRaises(mod.NoClobberUnsupportedError):
+                        mod.move_entry_no_clobber(f_src, f_dst_absent)
+                    self.assertEqual(f_src.read_bytes(), b"file-bytes", label)
+                    self.assertFalse(f_dst_absent.exists(), label)
+                    with self.assertRaises(FileExistsError):
+                        mod.move_entry_no_clobber(f_src, f_dst_exists)
+                    self.assertEqual(f_src.read_bytes(), b"file-bytes", label)
+                    self.assertEqual(f_dst_exists.read_bytes(), b"existing-file", label)
+
+    def test_v225_wave3_diff_split_lines_unicode_separators_unit(self) -> None:
+        self.assertEqual(BUNDLE._diff_split_lines(""), ([], []))
+        self.assertEqual(BUNDLE._diff_split_lines("a\nb\n"), (["a", "b"], ["\n", "\n"]))
+        self.assertEqual(BUNDLE._diff_split_lines("a\r\nb\r\n"), (["a", "b"], ["\r\n", "\r\n"]))
+        self.assertEqual(BUNDLE._diff_split_lines("a\rb"), (["a", "b"], ["\r", ""]))
+        self.assertEqual(BUNDLE._diff_split_lines("a\r\nb\nc\rd"), (["a", "b", "c", "d"], ["\r\n", "\n", "\r", ""]))
+        self.assertEqual(BUNDLE._diff_split_lines("solo"), (["solo"], [""]))
+
+        separators = [
+            ("U+2028", "\u2028"),
+            ("U+2029", "\u2029"),
+            ("NEL", "\u0085"),
+            ("FF", "\x0c"),
+            ("VT", "\x0b"),
+            ("FS", "\x1c"),
+            ("GS", "\x1d"),
+            ("RS", "\x1e"),
+        ]
+        for label, sep in separators:
+            sample = f"abc{sep}def"
+            lines, ends = BUNDLE._diff_split_lines(sample + "\n")
+            self.assertEqual(lines, [sample], label)
+            self.assertEqual(ends, ["\n"], label)
+
+        text_separators = [
+            ("U+2028", "\u2028"),
+            ("U+2029", "\u2029"),
+            ("NEL", "\u0085"),
+            ("FF", "\x0c"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for label, sep in text_separators:
+                for eol_name, nl in (("LF", "\n"), ("CRLF", "\r\n"), ("None", ""), ("CR", "\r")):
+                    pa = root / f"{label}_{eol_name}_a.txt"
+                    pb = root / f"{label}_{eol_name}_b.txt"
+                    pa.write_bytes(f"abc{sep}def{nl}".encode("utf-8"))
+                    pb.write_bytes(f"abc{sep}xyz{nl}".encode("utf-8"))
+                    res = BUNDLE.compute_file_diff(root, pa, pb)
+                    self.assertEqual(res["mode"], "text", (label, eol_name))
+                    self.assertEqual(res["a"]["lines"], 1, (label, eol_name))
+                    self.assertEqual(res["b"]["lines"], 1, (label, eol_name))
+                    expected_export = eol_name in ("LF", "CRLF", "None")
+                    self.assertIs(res["patch_exportable"], expected_export, (label, eol_name, res.get("patch_block_reason")))
+
+                # Mixed EOL stays unexportable and preserves separators inside lines
+                ma = root / f"{label}_mix_a.txt"
+                mb = root / f"{label}_mix_b.txt"
+                ma.write_bytes(f"a{sep}1\r\nb{sep}2\n".encode("utf-8"))
+                mb.write_bytes(f"a{sep}1\r\nb{sep}3\n".encode("utf-8"))
+                res_m = BUNDLE.compute_file_diff(root, ma, mb)
+                self.assertEqual(res_m["a"]["lines"], 2, label)
+                self.assertIs(res_m["patch_exportable"], False, label)
+
+                # slice_diff_gap keeps Unicode separator intact on one line
+                ga = root / f"{label}_gap_a.txt"
+                gb = root / f"{label}_gap_b.txt"
+                gap_line = f"mid{sep}keep"
+                ga.write_bytes((f"head\n{gap_line}\n" + "\n".join(f"eq{i}" for i in range(10)) + "\ntail_a\n").encode("utf-8"))
+                gb.write_bytes((f"head\n{gap_line}\n" + "\n".join(f"eq{i}" for i in range(10)) + "\ntail_b\n").encode("utf-8"))
+                sliced, err = BUNDLE.slice_diff_gap(ga, gb, (1, 2), (1, 2))
+                self.assertIsNone(err, label)
+                self.assertEqual(sliced["rows"][0]["text_a"], gap_line, label)
+                self.assertEqual(sliced["rows"][0]["text_b"], gap_line, label)
+
+    def test_v225_wave3_risk_matrix_r1_r2_enospc_flush_and_eio_unlink_boundaries(self) -> None:
+        import http.client
+        import json
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Risk #1/#2 (R1, R2): ENOSPC during fsync_file_and_parent in HTTP Save leaves prior file intact & zero staging residue
+            doc = root / "important.txt"
+            doc.write_text("original-committed\n", encoding="utf-8")
+            cfg = BUNDLE.ServerConfig(
+                root=root,
+                bind="127.0.0.1",
+                port=0,
+                read_only=False,
+                token=None,
+                follow_symlinks=False,
+                ws_ping_interval=0.0,
+            )
+            srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+            thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thr.start()
+            host, port = srv.server_address[:2]
+
+            def _http(method: str, path: str, body=None, hdrs=None):
+                conn = http.client.HTTPConnection(host, port, timeout=10)
+                try:
+                    payload = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+                    h = dict(hdrs or {})
+                    if method == "POST":
+                        h.setdefault("X-TFB-Action", "1")
+                    if isinstance(body, dict):
+                        h.setdefault("Content-Type", "application/json")
+                    conn.request(method, path, body=payload, headers=h)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            try:
+                st_e, d_e = _http("GET", "/_tfb/api/text?path=/important.txt&mode=edit")
+                self.assertEqual(st_e, 200)
+                with mock.patch.object(BUNDLE, "fsync_file_and_parent", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    st_s, d_s = _http(
+                        "POST",
+                        "/_tfb/api/save",
+                        {"path": "/important.txt", "content": "should-not-replace\n", "expected_rev": d_e["rev"]},
+                    )
+                self.assertGreaterEqual(st_s, 400, d_s)
+                self.assertFalse(d_s.get("ok"), d_s)
+                self.assertEqual(doc.read_text(encoding="utf-8"), "original-committed\n")
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in root.iterdir()))
+
+                # Also verify ENOSPC during raw upload leaves zero staging residue and existing file untouched
+                with mock.patch.object(BUNDLE, "fsync_file_and_parent", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    st_u, d_u = _http(
+                        "POST",
+                        "/_tfb/api/upload?path=/&conflict=overwrite",
+                        body=b"new-upload-bytes",
+                        hdrs={
+                            "Content-Type": "application/octet-stream",
+                            "X-TFB-Filename": "important.txt",
+                            "X-TFB-Dest-Id": BUNDLE.make_dir_id(root),
+                        },
+                    )
+                self.assertGreaterEqual(st_u, 400, d_u)
+                self.assertEqual(doc.read_text(encoding="utf-8"), "original-committed\n")
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in root.iterdir()))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=2)
+
+            # Risk #3 (R2): Simulated EIO on source unlink during EXDEV move retains source & raises CrossDevicePartialMoveError
+            src_eio = root / "src_eio.bin"
+            dst_eio = root / "dst_eio.bin"
+            src_eio.write_bytes(b"eio-payload-data")
+            real_unlink = Path.unlink
+
+            def _fail_unlink(self_path: Path, *args, **kwargs):
+                if self_path.resolve() == src_eio.resolve():
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_unlink(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", _fail_unlink):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_eio:
+                    BUNDLE.move_entry_exdev_verified(src_eio, dst_eio)
+            self.assertEqual(src_eio.read_bytes(), b"eio-payload-data")
+            self.assertEqual(dst_eio.read_bytes(), b"eio-payload-data")
+            self.assertTrue(
+                any("src_eio.bin" in p for p in ctx_eio.exception.retained_sources),
+                ctx_eio.exception.retained_sources,
+            )
+
+

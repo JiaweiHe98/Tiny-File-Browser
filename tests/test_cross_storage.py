@@ -1334,7 +1334,8 @@ class CrossStorageAndCliTests(ServerCase):
                 d_src.mkdir()
                 (d_src / "nested.txt").write_bytes(b"nested-ex")
                 g_rn_d, g_rm_d = _make_guards(d_src)
-                if pair_label.endswith("fat32"):
+                dst_caps = BUNDLE.get_volume_capabilities(d_root)
+                if not dst_caps["supports_rename_noreplace"]:
                     with (
                         mock.patch.object(os, "rename", side_effect=g_rn_d),
                         mock.patch.object(shutil, "rmtree", side_effect=g_rm_d),
@@ -1346,9 +1347,12 @@ class CrossStorageAndCliTests(ServerCase):
                 else:
                     f_src = s_root / "file_ex.txt"
                     f_src.write_bytes(b"file-ex")
-                    sym_src = s_root / "sym_ex"
-                    sym_src.symlink_to("file_ex.txt")
-                    for obj, name in ((f_src, "file_ex.txt"), (d_src, "dir_ex"), (sym_src, "sym_ex")):
+                    objs: list[tuple[Path, str]] = [(f_src, "file_ex.txt"), (d_src, "dir_ex")]
+                    if not pair_label.endswith("fat32"):
+                        sym_src = s_root / "sym_ex"
+                        sym_src.symlink_to("file_ex.txt")
+                        objs.append((sym_src, "sym_ex"))
+                    for obj, name in objs:
                         g_rn, g_rm = _make_guards(obj)
                         with (
                             mock.patch.object(os, "rename", side_effect=g_rn),
@@ -1358,7 +1362,23 @@ class CrossStorageAndCliTests(ServerCase):
                         self.assertFalse(obj.exists() or obj.is_symlink(), f"{pair_label} {name}")
                     self.assertEqual((d_root / "file_ex.txt").read_bytes(), b"file-ex", pair_label)
                     self.assertEqual((d_root / "dir_ex" / "nested.txt").read_bytes(), b"nested-ex", pair_label)
-                    self.assertEqual(os.readlink(d_root / "sym_ex"), "file_ex.txt", pair_label)
+                    if not pair_label.endswith("fat32"):
+                        self.assertEqual(os.readlink(d_root / "sym_ex"), "file_ex.txt", pair_label)
+
+                    # Patching _fs_try_rename_noreplace to False on dst still refuses without os.rename fallback
+                    fb_src = s_root / "fallback_dir"
+                    fb_src.mkdir()
+                    (fb_src / "keep.txt").write_bytes(b"keep-fallback")
+                    g_rn_f, g_rm_f = _make_guards(fb_src)
+                    with (
+                        mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                        mock.patch.object(os, "rename", side_effect=g_rn_f),
+                        mock.patch.object(shutil, "rmtree", side_effect=g_rm_f),
+                    ):
+                        with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                            BUNDLE.move_entry_no_clobber(fb_src, d_root / "fallback_dir")
+                    self.assertEqual((fb_src / "keep.txt").read_bytes(), b"keep-fallback", pair_label)
+                    self.assertFalse((d_root / "fallback_dir").exists(), pair_label)
 
                     # Late child added after staged copy on real cross-device move stays retained (rmdir-only)
                     late_d = s_root / "late_dir"
@@ -1384,4 +1404,132 @@ class CrossStorageAndCliTests(ServerCase):
                         f"{pair_label}: {ctx_l.exception.retained_sources}",
                     )
                     self.assertEqual((d_root / "late_dir" / "init.txt").read_bytes(), b"initial-real", pair_label)
+
+    def test_v225_wave3_combined_a08_c01_c03_coarse_validator_and_real_curl_prefix(self) -> None:
+        import http.client
+
+        curl_bin = shutil.which("curl")
+        sh_bin = shutil.which("sh")
+        self.assertIsNotNone(curl_bin, "curl binary is required for A08+C01+C03 verification")
+        self.assertIsNotNone(sh_bin, "POSIX sh is required for A08+C01+C03 verification")
+
+        cutoff = 2 * 1024 * 1024  # 2 MiB exact boundary
+        buf_a_2m = (b"A" * 1024 + b"0" * 1024) * 1024  # 2 MiB
+        buf_b_2m = (b"B" * 1024 + b"1" * 1024) * 1024  # 2 MiB
+        buf_a_over = buf_a_2m + b"Z"  # 2 MiB + 1 B
+        buf_b_over = buf_b_2m + b"Y"  # 2 MiB + 1 B
+
+        vols: list[tuple[str, Path]] = [("local", self.root)]
+        vols.extend(_mounted_volumes())
+
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+
+        for label, vol_root in vols:
+            with tempfile.TemporaryDirectory(dir=str(vol_root)) as td:
+                work = Path(td).resolve()
+                srv, thr = _run_volume_server(work)
+                host, port = srv.server_address[:2]
+                origin = f"http://{host}:{port}"
+
+                def _get(path: str, hdrs: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+                    conn = http.client.HTTPConnection(host, port, timeout=30)
+                    try:
+                        conn.request("GET", path, headers=hdrs or {})
+                        resp = conn.getresponse()
+                        body = resp.read()
+                        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+                    finally:
+                        conn.close()
+
+                try:
+                    # 1. Exact 2 MiB (<= cutoff): strong quoted ETag, pinned 206 snapshot, stale 412 / full 200
+                    f_2m = work / "at_2m.bin"
+                    f_2m.write_bytes(buf_a_2m)
+                    st, hdrs, body = _get("/_tfb/download/at_2m.bin")
+                    self.assertEqual(st, 200, label)
+                    self.assertEqual(len(body), cutoff, label)
+                    etag_2m = hdrs.get("etag", "")
+                    self.assertTrue(etag_2m.startswith('"') and etag_2m.endswith('"'), f"{label}: {etag_2m}")
+
+                    st_p, hdrs_p, body_p = _get(
+                        "/_tfb/download/at_2m.bin",
+                        {"If-Match": etag_2m, "Range": "bytes=0-65535"},
+                    )
+                    self.assertEqual(st_p, 206, label)
+                    self.assertEqual(hdrs_p.get("etag"), etag_2m, label)
+                    self.assertEqual(body_p, buf_a_2m[:65536], label)
+
+                    st_ir, hdrs_ir, body_ir = _get(
+                        "/_tfb/download/at_2m.bin",
+                        {"If-Range": etag_2m, "Range": "bytes=0-65535"},
+                    )
+                    self.assertEqual(st_ir, 206, label)
+                    self.assertEqual(hdrs_ir.get("etag"), etag_2m, label)
+                    self.assertEqual(body_ir, buf_a_2m[:65536], label)
+
+                    # Same-size in-place rewrite
+                    with f_2m.open("r+b") as fh:
+                        fh.seek(0)
+                        fh.write(buf_b_2m)
+                        fh.flush()
+                    st_m2, _, _ = _get("/_tfb/download/at_2m.bin", {"If-Match": etag_2m, "Range": "bytes=0-15"})
+                    self.assertEqual(st_m2, 412, f"{label}: stale If-Match must 412")
+                    st_ir2, _, body_ir2 = _get("/_tfb/download/at_2m.bin", {"If-Range": etag_2m, "Range": "bytes=0-15"})
+                    self.assertEqual(st_ir2, 200, f"{label}: stale If-Range must return 200 full")
+                    self.assertEqual(body_ir2, buf_b_2m, label)
+
+                    # 2. 2 MiB + 1 B (> cutoff): weak W/ ETag, If-Match 412, If-Range+Range 200 full (never 206 splice)
+                    f_over = work / "over_2m.bin"
+                    f_over.write_bytes(buf_a_over)
+                    st_o, hdrs_o, _ = _get("/_tfb/download/over_2m.bin")
+                    self.assertEqual(st_o, 200, label)
+                    etag_over = hdrs_o.get("etag", "")
+                    self.assertTrue(etag_over.startswith('W/"'), f"{label}: expected weak ETag, got {etag_over}")
+
+                    st_om, _, _ = _get("/_tfb/download/over_2m.bin", {"If-Match": etag_over, "Range": "bytes=0-65535"})
+                    self.assertEqual(st_om, 412, f"{label}: weak ETag If-Match must 412")
+                    st_or, _, body_or = _get("/_tfb/download/over_2m.bin", {"If-Range": etag_over, "Range": "bytes=0-65535"})
+                    self.assertEqual(st_or, 200, f"{label}: weak ETag If-Range must return 200 full, never 206")
+                    self.assertEqual(len(body_or), len(buf_a_over), label)
+
+                    # Replace in place with B and confirm no stale 206 splice or 304
+                    with f_over.open("r+b") as fh:
+                        fh.seek(0)
+                        fh.write(buf_b_over)
+                        fh.flush()
+                    st_onm, _, body_onm = _get("/_tfb/download/over_2m.bin", {"If-None-Match": etag_over})
+                    self.assertEqual(st_onm, 200, label)
+                    self.assertEqual(body_onm, buf_b_over, label)
+
+                    # 3. Real curl CLI check (C03) against unrelated shorter, equal, and longer local files
+                    cmd = _copy_curl_command(origin, "/at_2m.bin", "at_2m.bin")
+                    self.assertNotIn("-C -", cmd)
+                    with tempfile.TemporaryDirectory() as ctd:
+                        cbase = Path(ctd).resolve()
+                        for case_name, pre_bytes in (
+                            ("shorter", b"UNRELATED-SHORT"),
+                            ("equal", b"E" * len(buf_b_2m)),
+                            ("longer", b"L" * (len(buf_b_2m) + 17)),
+                        ):
+                            cdir = cbase / case_name
+                            cdir.mkdir()
+                            local_p = cdir / "at_2m.bin"
+                            local_p.write_bytes(pre_bytes)
+                            res = subprocess.run(
+                                [sh_bin, "-c", cmd],
+                                cwd=str(cdir),
+                                env=env,
+                                capture_output=True,
+                                timeout=15,
+                                check=False,
+                            )
+                            self.assertNotEqual(res.returncode, 0, f"{label} curl {case_name} must refuse clobber")
+                            self.assertEqual(local_p.read_bytes(), pre_bytes, f"{label} curl {case_name} altered local file")
+                            self.assertEqual([p.name for p in cdir.iterdir()], ["at_2m.bin"], f"{label} curl {case_name} left temp file")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=2)
+
 
