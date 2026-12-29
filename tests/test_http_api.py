@@ -1974,7 +1974,6 @@ class HttpApiFeatureTests(ServerCase):
         dest.mkdir()
         exdev_dest_id = self._dir_id("/exdev_dest")
         real_link = os.link
-        real_rename = os.rename
         real_unlink = Path.unlink
         real_rmtree = shutil.rmtree
         real_try_rn = BUNDLE._fs_try_rename_noreplace
@@ -2010,11 +2009,7 @@ class HttpApiFeatureTests(ServerCase):
         ex_targets = {str(p) for p in (f_ok, d_ok, s_ok)}
         exp_ok = {f"/{p.name}": self._entry_spec(f"/{p.name}") for p in (f_ok, d_ok, s_ok)}
 
-        with (
-            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_no_rn_for(ex_targets)),
-            mock.patch.object(os, "link", side_effect=_exdev_for(ex_targets, real_link)),
-            mock.patch.object(os, "rename", side_effect=_exdev_for(ex_targets, real_rename)),
-        ):
+        with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_for(ex_targets, real_try_rn)):
             st, _h, body = self.json_request(
                 "POST",
                 "/_tfb/api/move",
@@ -2106,14 +2101,16 @@ class HttpApiFeatureTests(ServerCase):
                     break
         self.assertTrue(saw_dest_ws, "expected WS changed event for /exdev_dest on partial_source_retained")
 
-        # 4. Directory EXDEV source removal failure -> 409 partial_source_retained (rmtree + unlink dual-compat)
+        # 4. Directory EXDEV source removal failure -> 409 partial_source_retained (rmdir-only, zero shutil.rmtree)
         d_part = self.root / "ex_dpart"
         d_part.mkdir()
         (d_part / "keep.txt").write_text("dir-keep", encoding="utf-8")
+        d_part_abs = os.path.abspath(str(d_part))
 
-        def _deny_dpart_rmtree(path_obj, *args, **kwargs):
-            if Path(path_obj) == d_part:
-                raise PermissionError("rmtree blocked")
+        def _forbid_dpart_rmtree(path_obj, *args, **kwargs):
+            p_abs = os.path.abspath(str(path_obj))
+            if p_abs == d_part_abs or p_abs.startswith(d_part_abs + os.sep):
+                raise AssertionError(f"shutil.rmtree must not be called on src: {path_obj}")
             return real_rmtree(path_obj, *args, **kwargs)
 
         def _deny_dpart_unlink(self_path: Path, missing_ok: bool = False):
@@ -2122,9 +2119,8 @@ class HttpApiFeatureTests(ServerCase):
             return real_unlink(self_path, missing_ok=missing_ok)
 
         with (
-            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_no_rn_for({str(d_part)})),
-            mock.patch.object(os, "rename", side_effect=_exdev_for({str(d_part)}, real_rename)),
-            mock.patch.object(shutil, "rmtree", side_effect=_deny_dpart_rmtree),
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_for({str(d_part)}, real_try_rn)),
+            mock.patch.object(shutil, "rmtree", side_effect=_forbid_dpart_rmtree),
             mock.patch.object(Path, "unlink", _deny_dpart_unlink),
         ):
             st_dp, _h, b_dp = self.json_request(
@@ -2139,7 +2135,10 @@ class HttpApiFeatureTests(ServerCase):
             )
         self.assertEqual(st_dp, 409, b_dp)
         self.assertEqual(b_dp.get("code"), "partial_source_retained")
-        self.assertTrue(b_dp.get("retained_sources"), f"expected non-empty retained_sources: {b_dp}")
+        self.assertTrue(
+            any("keep.txt" in p for p in b_dp.get("retained_sources", [])),
+            f"expected keep.txt in retained_sources: {b_dp}",
+        )
         self.assertEqual((d_part / "keep.txt").read_text(encoding="utf-8"), "dir-keep")
         self.assertEqual((dest / "ex_dpart" / "keep.txt").read_text(encoding="utf-8"), "dir-keep")
 
@@ -4611,8 +4610,6 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         st_e3, _h, b_e3 = self.json_request("GET", "/_tfb/api/text?path=/c08_sv.txt&mode=edit")
         self.assertEqual(st_e3, 200)
         real_try_rn = BUNDLE._fs_try_rename_noreplace
-        real_link = os.link
-        real_rename = os.rename
         with mock.patch.object(BUNDLE, "write_and_verify_secondary_data", side_effect=_fail_sec):
             st_svf, _h, b_svf = self.json_request(
                 "POST", "/_tfb/api/save", {"path": "/c08_sv.txt", "content": "lost-xattr", "expected_rev": b_e3["rev"]},
@@ -4633,11 +4630,13 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
             mv_dst.mkdir()
             mv_dst_id = self._dir_id("/c08_mv_dst")
             mv_targets = {str(f_cp), str(d_cp)}
-            with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=lambda s, d: False if os.path.abspath(str(s)) in mv_targets else real_try_rn(s, d)),
-                mock.patch.object(os, "link", side_effect=lambda s, d: (_ for _ in ()).throw(OSError(errno.EXDEV, "exdev")) if os.path.abspath(str(s)) in mv_targets else real_link(s, d)),
-                mock.patch.object(os, "rename", side_effect=lambda s, d: (_ for _ in ()).throw(OSError(errno.EXDEV, "exdev")) if os.path.abspath(str(s)) in mv_targets else real_rename(s, d)),
-            ):
+
+            def _exdev_mv_try_rn(s: Path, d: Path) -> bool:
+                if os.path.abspath(str(s)) in mv_targets:
+                    raise OSError(errno.EXDEV, "exdev")
+                return real_try_rn(s, d)
+
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_mv_try_rn):
                 st_mf, _h, b_mf = self.json_request(
                     "POST", "/_tfb/api/move",
                     {"sources": ["/c08_cp.txt"], "destination": "/c08_mv_dst", "expected": {"/c08_cp.txt": f_cp_spec}, "expected_dest_id": mv_dst_id},
@@ -4953,6 +4952,176 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertEqual(st_c06, 409, b_c06)
         self.assertEqual(list(u_dst.iterdir()), [])
         self.assertTrue((u1 / nfc).exists() and (u2 / nfd).exists())
+
+    def test_v225_wave2d_http_move_exdev_late_child_and_copy_strict_no_clobber(self) -> None:
+        import errno
+        import shutil
+
+        dst = self.root / "w2d_dst"
+        dst.mkdir()
+        dst_id = self._dir_id("/w2d_dst")
+        real_try_rn = BUNDLE._fs_try_rename_noreplace
+        real_rename = os.rename
+        real_rmtree = shutil.rmtree
+        real_copy_staged = BUNDLE._fs_copy_tree_staged_with_manifest
+
+        # 1. Directory Move with EXDEV + late child 004.jpg -> 409 partial_source_retained (zero rmtree / os.rename on src)
+        d_late = self.root / "w2d_late"
+        d_late.mkdir()
+        (d_late / "init.txt").write_bytes(b"init-http")
+        d_late_abs = os.path.abspath(str(d_late))
+        d_late_spec = self._entry_spec("/w2d_late")
+
+        def _exdev_late(s: Path, d: Path) -> bool:
+            if os.path.abspath(str(s)) == d_late_abs:
+                raise OSError(errno.EXDEV, "cross-device")
+            return real_try_rn(s, d)
+
+        def _trap_rn_late(s, d):
+            if os.path.abspath(str(s)) == d_late_abs:
+                raise AssertionError(f"os.rename must not be called on src: {s}")
+            return real_rename(s, d)
+
+        def _trap_rm_late(p, *args, **kwargs):
+            pa = os.path.abspath(str(p))
+            if pa == d_late_abs or pa.startswith(d_late_abs + os.sep):
+                raise AssertionError(f"shutil.rmtree must not be called on src: {p}")
+            return real_rmtree(p, *args, **kwargs)
+
+        def _add_late_004(*args, **kwargs):
+            res = real_copy_staged(*args, **kwargs)
+            (d_late / "004.jpg").write_bytes(b"LATE-HTTP-004")
+            return res
+
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_late),
+            mock.patch.object(os, "rename", side_effect=_trap_rn_late),
+            mock.patch.object(shutil, "rmtree", side_effect=_trap_rm_late),
+            mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_add_late_004),
+        ):
+            st_l, _h, b_l = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/w2d_late"],
+                    "destination": "/w2d_dst",
+                    "expected": {"/w2d_late": d_late_spec},
+                    "expected_dest_id": dst_id,
+                },
+            )
+        self.assertEqual((st_l, b_l.get("code")), (409, "partial_source_retained"), b_l)
+        self.assertEqual(b_l["results"][0]["status"], "partial_source_retained", b_l)
+        self.assertTrue(any("004.jpg" in p for p in b_l.get("retained_sources", [])), b_l)
+        self.assertEqual((d_late / "004.jpg").read_bytes(), b"LATE-HTTP-004")
+        self.assertEqual((dst / "w2d_late" / "init.txt").read_bytes(), b"init-http")
+
+        # 2. Directory Move with EXDEV on src and rename-noreplace unsupported on staging -> 409 no_clobber_unsupported
+        d_nc = self.root / "w2d_mv_nc"
+        d_nc.mkdir()
+        (d_nc / "k.txt").write_bytes(b"keep-mv-nc")
+        d_nc_abs = os.path.abspath(str(d_nc))
+        d_nc_spec = self._entry_spec("/w2d_mv_nc")
+
+        def _exdev_then_unsup(s: Path, _d: Path) -> bool:
+            if os.path.abspath(str(s)) == d_nc_abs:
+                raise OSError(errno.EXDEV, "cross-device")
+            return False
+
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_then_unsup),
+            mock.patch.object(os, "rename", side_effect=AssertionError("os.rename fallback must not run")),
+        ):
+            st_nc, _h, b_nc = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/w2d_mv_nc"],
+                    "destination": "/w2d_dst",
+                    "expected": {"/w2d_mv_nc": d_nc_spec},
+                    "expected_dest_id": dst_id,
+                },
+            )
+        self.assertEqual((st_nc, b_nc.get("code")), (409, "no_clobber_unsupported"), b_nc)
+        self.assertEqual((d_nc / "k.txt").read_bytes(), b"keep-mv-nc")
+        self.assertFalse((dst / "w2d_mv_nc").exists())
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dst.iterdir()))
+
+        # 3. Directory Move with EXDEV on src and existing target dir -> 409 conflict
+        d_ex = self.root / "w2d_mv_exists"
+        d_ex.mkdir()
+        (d_ex / "src.txt").write_bytes(b"src-keep")
+        dst_clash = dst / "w2d_mv_exists"
+        dst_clash.mkdir()
+        (dst_clash / "dst.txt").write_bytes(b"dst-keep")
+        d_ex_abs = os.path.abspath(str(d_ex))
+        d_ex_spec = self._entry_spec("/w2d_mv_exists")
+
+        def _exdev_clash(s: Path, d: Path) -> bool:
+            if os.path.abspath(str(s)) == d_ex_abs:
+                raise OSError(errno.EXDEV, "cross-device")
+            return real_try_rn(s, d)
+
+        with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_clash):
+            st_ex, _h, b_ex = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/w2d_mv_exists"],
+                    "destination": "/w2d_dst",
+                    "expected": {"/w2d_mv_exists": d_ex_spec},
+                    "expected_dest_id": dst_id,
+                },
+            )
+        self.assertEqual((st_ex, b_ex.get("code")), (409, "conflict"), b_ex)
+        self.assertEqual((d_ex / "src.txt").read_bytes(), b"src-keep")
+        self.assertEqual((dst_clash / "dst.txt").read_bytes(), b"dst-keep")
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dst.iterdir()))
+
+        # 4. Directory Copy with rename-noreplace unsupported -> 409 no_clobber_unsupported (zero os.rename / staging residue)
+        d_cp = self.root / "w2d_cp_nc"
+        d_cp.mkdir()
+        (d_cp / "c.txt").write_bytes(b"cp-keep")
+        d_cp_spec = self._entry_spec("/w2d_cp_nc")
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+            mock.patch.object(os, "rename", side_effect=AssertionError("os.rename fallback must not run")),
+        ):
+            st_cp, _h, b_cp = self.json_request(
+                "POST",
+                "/_tfb/api/copy",
+                {
+                    "sources": ["/w2d_cp_nc"],
+                    "destination": "/w2d_dst",
+                    "expected": {"/w2d_cp_nc": d_cp_spec},
+                    "expected_dest_id": dst_id,
+                },
+            )
+        self.assertEqual((st_cp, b_cp.get("code")), (409, "no_clobber_unsupported"), b_cp)
+        self.assertEqual((d_cp / "c.txt").read_bytes(), b"cp-keep")
+        self.assertFalse((dst / "w2d_cp_nc").exists())
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dst.iterdir()))
+
+        # 5. Security guard precedence: cross-site CSRF -> 403, missing expected_dest_id -> 428 before move/copy execution
+        with (
+            mock.patch.object(BUNDLE, "move_entry_no_clobber", side_effect=AssertionError("move must not execute")),
+            mock.patch.object(BUNDLE, "copy_tree_staged", side_effect=AssertionError("copy must not execute")),
+        ):
+            for ep, spec in (("/_tfb/api/move", d_nc_spec), ("/_tfb/api/copy", d_cp_spec)):
+                src_p = "/w2d_mv_nc" if ep.endswith("move") else "/w2d_cp_nc"
+                st_csrf, _h, _b_csrf = self.json_request(
+                    "POST",
+                    ep,
+                    {"sources": [src_p], "destination": "/w2d_dst", "expected": {src_p: spec}, "expected_dest_id": dst_id},
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                )
+                self.assertEqual(st_csrf, 403, ep)
+                st_pre, _h, _b_pre = self.json_request(
+                    "POST",
+                    ep,
+                    {"sources": [src_p], "destination": "/w2d_dst", "expected": {src_p: spec}},
+                )
+                self.assertEqual(st_pre, 428, ep)
+        self.assertTrue(d_nc.is_dir() and d_cp.is_dir())
 
 
 

@@ -1262,3 +1262,126 @@ class CrossStorageAndCliTests(ServerCase):
             srv.shutdown()
             srv.server_close()
             thr.join(timeout=2)
+
+    def test_v225_wave2d_cross_storage_real_exdev_try_rename_and_move_routing(self) -> None:
+        import errno
+        from unittest import mock
+
+        vols = dict(_mounted_volumes())
+        pairs: list[tuple[str, Path, Path]] = []
+        if "apfs" in vols:
+            if "hfsx" in vols:
+                pairs.append(("apfs->hfsx", vols["apfs"], vols["hfsx"]))
+            if "fat32" in vols:
+                pairs.append(("apfs->fat32", vols["apfs"], vols["fat32"]))
+        shm_base = Path("/dev/shm")
+        if shm_base.is_dir() and os.access(shm_base, os.W_OK) and shm_base.stat().st_dev != self.root.stat().st_dev:
+            pairs.append(("local->shm", self.root, shm_base))
+        self.assertTrue(pairs, "expected at least one real distinct-st_dev cross-volume pair")
+
+        real_rename = os.rename
+        real_rmtree = shutil.rmtree
+        real_copy_staged = BUNDLE._fs_copy_tree_staged_with_manifest
+
+        for pair_label, src_vol, dst_vol in pairs:
+            with (
+                tempfile.TemporaryDirectory(dir=str(src_vol)) as src_td,
+                tempfile.TemporaryDirectory(dir=str(dst_vol)) as dst_td,
+            ):
+                s_root = Path(src_td).resolve()
+                d_root = Path(dst_td).resolve()
+                self.assertNotEqual(s_root.stat().st_dev, d_root.stat().st_dev, pair_label)
+
+                # 1. Unmocked _fs_try_rename_noreplace across distinct st_dev raises OSError(EXDEV) (or False on FAT32)
+                probe_s = s_root / "probe_exdev.txt"
+                probe_s.write_bytes(b"probe")
+                probe_d = d_root / "probe_exdev.txt"
+                exdev_err = None
+                ret_val = None
+                try:
+                    ret_val = BUNDLE._fs_try_rename_noreplace(probe_s, probe_d)
+                except OSError as exc:
+                    exdev_err = exc
+                if pair_label.endswith("fat32"):
+                    if exdev_err is not None:
+                        self.assertEqual(exdev_err.errno, errno.EXDEV, pair_label)
+                    else:
+                        self.assertIs(ret_val, False, pair_label)
+                else:
+                    self.assertIsNotNone(exdev_err, f"{pair_label} returned {ret_val!r} instead of raising EXDEV")
+                    self.assertEqual(exdev_err.errno, errno.EXDEV, pair_label)
+                self.assertEqual(probe_s.read_bytes(), b"probe", pair_label)
+                self.assertFalse(probe_d.exists(), pair_label)
+
+                # 2. move_entry_no_clobber routes across real st_dev without os.rename or shutil.rmtree on src
+                def _make_guards(src_obj: Path):
+                    sa = os.path.abspath(str(src_obj))
+
+                    def _g_rn(s, d):
+                        if os.path.abspath(str(s)) == sa:
+                            raise AssertionError(f"os.rename must not be called on src ({pair_label}): {s}")
+                        return real_rename(s, d)
+
+                    def _g_rm(p, *args, **kwargs):
+                        pa = os.path.abspath(str(p))
+                        if pa == sa or pa.startswith(sa + os.sep):
+                            raise AssertionError(f"shutil.rmtree must not be called on src ({pair_label}): {p}")
+                        return real_rmtree(p, *args, **kwargs)
+
+                    return _g_rn, _g_rm
+
+                d_src = s_root / "dir_ex"
+                d_src.mkdir()
+                (d_src / "nested.txt").write_bytes(b"nested-ex")
+                g_rn_d, g_rm_d = _make_guards(d_src)
+                if pair_label.endswith("fat32"):
+                    with (
+                        mock.patch.object(os, "rename", side_effect=g_rn_d),
+                        mock.patch.object(shutil, "rmtree", side_effect=g_rm_d),
+                    ):
+                        with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                            BUNDLE.move_entry_no_clobber(d_src, d_root / "dir_ex")
+                    self.assertEqual((d_src / "nested.txt").read_bytes(), b"nested-ex", pair_label)
+                    self.assertFalse((d_root / "dir_ex").exists(), pair_label)
+                else:
+                    f_src = s_root / "file_ex.txt"
+                    f_src.write_bytes(b"file-ex")
+                    sym_src = s_root / "sym_ex"
+                    sym_src.symlink_to("file_ex.txt")
+                    for obj, name in ((f_src, "file_ex.txt"), (d_src, "dir_ex"), (sym_src, "sym_ex")):
+                        g_rn, g_rm = _make_guards(obj)
+                        with (
+                            mock.patch.object(os, "rename", side_effect=g_rn),
+                            mock.patch.object(shutil, "rmtree", side_effect=g_rm),
+                        ):
+                            BUNDLE.move_entry_no_clobber(obj, d_root / name)
+                        self.assertFalse(obj.exists() or obj.is_symlink(), f"{pair_label} {name}")
+                    self.assertEqual((d_root / "file_ex.txt").read_bytes(), b"file-ex", pair_label)
+                    self.assertEqual((d_root / "dir_ex" / "nested.txt").read_bytes(), b"nested-ex", pair_label)
+                    self.assertEqual(os.readlink(d_root / "sym_ex"), "file_ex.txt", pair_label)
+
+                    # Late child added after staged copy on real cross-device move stays retained (rmdir-only)
+                    late_d = s_root / "late_dir"
+                    late_d.mkdir()
+                    (late_d / "init.txt").write_bytes(b"initial-real")
+                    g_rn_l, g_rm_l = _make_guards(late_d)
+
+                    def _add_late_after_copy(*args, **kwargs):
+                        res = real_copy_staged(*args, **kwargs)
+                        (late_d / "004.jpg").write_bytes(b"LATE-REAL-EXDEV")
+                        return res
+
+                    with (
+                        mock.patch.object(os, "rename", side_effect=g_rn_l),
+                        mock.patch.object(shutil, "rmtree", side_effect=g_rm_l),
+                        mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_add_late_after_copy),
+                    ):
+                        with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_l:
+                            BUNDLE.move_entry_no_clobber(late_d, d_root / "late_dir")
+                    self.assertEqual((late_d / "004.jpg").read_bytes(), b"LATE-REAL-EXDEV", pair_label)
+                    self.assertTrue(
+                        any("004.jpg" in p for p in ctx_l.exception.retained_sources),
+                        f"{pair_label}: {ctx_l.exception.retained_sources}",
+                    )
+                    self.assertEqual((d_root / "late_dir" / "init.txt").read_bytes(), b"initial-real", pair_label)
+
