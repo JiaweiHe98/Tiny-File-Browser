@@ -198,7 +198,7 @@ jobs:
           hdiutil create -size 256m -type SPARSE -ov -fs APFS -volname TFB_APFS "${VOL_ROOT}/apfs.sparseimage"
           hdiutil create -size 256m -type SPARSE -ov -fs "Case-sensitive HFS+" -volname TFB_HFSX "${VOL_ROOT}/hfsx.sparseimage"
           hdiutil create -size 256m -type SPARSE -ov -fs "MS-DOS FAT32" -volname TFB_FAT32 "${VOL_ROOT}/fat32.sparseimage"
-          hdiutil create -size 128m -type UDRW -layout MBRSPUD -fs ExFAT -ov -volname TFB_EXFAT "${VOL_ROOT}/exfat.dmg"
+          hdiutil create -size 128m -type UDIF -layout MBRSPUD -fs ExFAT -ov -volname TFB_EXFAT "${VOL_ROOT}/exfat.dmg"
           hdiutil attach "${VOL_ROOT}/apfs.sparseimage" -mountpoint "${VOL_ROOT}/apfs" -nobrowse -noautoopen
           hdiutil attach "${VOL_ROOT}/hfsx.sparseimage" -mountpoint "${VOL_ROOT}/hfsx" -nobrowse -noautoopen
           hdiutil attach "${VOL_ROOT}/fat32.sparseimage" -mountpoint "${VOL_ROOT}/fat32" -nobrowse -noautoopen
