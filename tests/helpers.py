@@ -14,7 +14,9 @@ import struct
 import sys
 import tempfile
 import threading
+import unicodedata
 import unittest
+from urllib.parse import quote
 
 
 REPO_ROOT = Path(os.environ.get("TFB_REPO_ROOT") or Path(__file__).resolve().parent.parent).resolve()
@@ -113,6 +115,45 @@ class ServerCase(unittest.TestCase):
             raw_body = body
         status, resp_headers, data = self.request(method, path, raw_body, hdrs)
         return status, resp_headers, json.loads(data.decode("utf-8"))
+
+    def _dir_id(self, rel_path: str = "/") -> str:
+        """Look up dir_id for rel_path via GET /_tfb/api/list."""
+        clean = rel_path if rel_path.startswith("/") else "/" + rel_path
+        status, _h, payload = self.json_request("GET", f"/_tfb/api/list?path={quote(clean, safe='')}")
+        self.assertEqual(status, 200, f"failed to list {clean}: {payload}")
+        return str(payload["dir_id"])
+
+    def _entry_spec(self, rel_path: str) -> dict[str, str]:
+        """Look up {kind, rev} for a path via /_tfb/api/list using its parent folder."""
+        clean = rel_path if rel_path.startswith("/") else "/" + rel_path
+        idx = clean.rfind("/")
+        parent = "/" if idx <= 0 else clean[:idx]
+        name = clean[idx + 1 :]
+        status, _h, payload = self.json_request("GET", f"/_tfb/api/list?path={quote(parent, safe='')}")
+        self.assertEqual(status, 200, f"failed to list {parent}: {payload}")
+        entries = payload["entries"]
+        entry = next((e for e in entries if e["name"] == name), None)
+        if entry is None:
+            norm_name = unicodedata.normalize("NFD", name)
+            entry = next((e for e in entries if unicodedata.normalize("NFD", str(e["name"])) == norm_name), None)
+        if entry is None:
+            raise AssertionError(f"entry {name!r} not found in {parent!r}: {[e['name'] for e in entries]}")
+        return {"kind": str(entry["kind"]), "rev": str(entry["rev"])}
+
+    def _edit_rev(self, rel_path: str) -> str:
+        """Fetch full-edit 7-colon content rev via GET /_tfb/api/text?mode=edit."""
+        clean = rel_path if rel_path.startswith("/") else "/" + rel_path
+        status, _h, payload = self.json_request("GET", f"/_tfb/api/text?path={quote(clean, safe='')}&mode=edit")
+        self.assertEqual(status, 200, f"failed to load edit baseline for {clean}: {payload}")
+        self.assertTrue(payload.get("editable"), f"expected editable=True for {clean}: {payload}")
+        return str(payload["rev"])
+
+    def _upload_headers(self, rel_dir: str = "/", extra: dict[str, str] | None = None) -> dict[str, str]:
+        """Return headers carrying X-TFB-Dest-Id for rel_dir merged with extra."""
+        hdrs = {"X-TFB-Dest-Id": self._dir_id(rel_dir)}
+        if extra:
+            hdrs.update(extra)
+        return hdrs
 
     def multipart(
         self,

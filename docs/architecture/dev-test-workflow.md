@@ -93,3 +93,29 @@ flowchart TD
 - **Structured Defect Report:** `test_repro_sha`, exact dotted test path, read-only reproduction command (`python3 -BP scripts/verify.py --run-from-ref test --test <dotted_path>`), expected vs. actual behavior, and severity.
 - **Requirements-to-Test Traceability Matrix:** Maps each spec requirement and `/_tfb/*` route to concrete `file::Class.test_method` IDs.
 - **SHA-Bound Test Evidence Report:** Tested `dev_sha`, resulting `test_sha`, before/after test counts, `0 skipped` + Playwright E2E confirmation, JSON receipt from `verify.py --full`, Traceability Matrix, and defects found/resolved.
+
+---
+
+## 7. Canonical Release Lifecycle Naming (`Prep` -> `Wave` -> `Release`, `v2.2.5+`)
+
+From `v2.2.5` onward, legacy `Phase` and `Phase 6a/6b/6c` labels are retired across all active plans, skills, and guidelines (historical records under `docs/archive/` remain immutable). Every release uses the three-tier naming scheme below so step order, branch, and owning role stay unambiguous:
+
+| Tier | Label | Owner & Branch | Scope |
+| :--- | :--- | :--- | :--- |
+| **1. Preparation** | `Prep-A` | Dev (`dev`) | Archive the superseded `docs/upgrade-vX.Y.Z.md` verbatim into `docs/archive/`, publish the new active upgrade plan, and update living-doc links. |
+| **1. Preparation** | `Prep-B` *(optional)* | Governance Mode (`dev`, isolated commit) | Budget waivers (`docs/waivers.json`, `docs/architecture/budgets.json`), build/guardrail tooling, and agent-framework updates strictly isolated from runtime `src/tfb/` edits. |
+| **2. Delivery Waves** | `Wave Na` *(or `Nc`)* | Dev (`dev`) | Scoped implementation wave (`N = 1, 2, ...`, scaling freely with release scope) plus rebuilt `file_browser.py` and living-doc sync. |
+| **2. Delivery Waves** | `Wave Nb` *(or `Nd`)* | Independent Test (`test` -> `--no-ff` PR `dev`) | Two-Pass adversarial QA and 5-layer regression suite for `Wave Na` (or `Nc`). Use `c`/`d` for two-step compatibility lock cycles (for example, Plan A test updates before strict enforcement). |
+| **3. Release Gate** | `Release-A` *(formerly `Phase 6a`)* | Dev (`dev`) | Version sync (`VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` docstring), bundle rebuild, 4 regenerated screenshots, and release docs (zero `tests/` or Governance edits). |
+| **3. Release Gate** | `Release-B` *(formerly `Phase 6b`)* | Independent Test (`test`, local pre-push) | Final diff audit and `verify.py --full --mode static` sign-off against the exact shipped `file_browser.py` bundle. |
+| **3. Release Gate** | `Release-C` *(formerly `Phase 6c`)* | Human Maintainer (`main`) | Verify Rulesets/merge settings, push `origin/dev` before `test`, merge `--no-ff` PR `dev -> main`, push annotated tag `vX.Y.Z`, and fast-forward `dev` then `test` to `origin/main`. |
+
+### Standardized Single-Line Progress Header (`docs/upgrade-vX.Y.Z.md`)
+
+Every active upgrade plan from `v2.2.5` onward MUST place a single-line progress bar near the top of the document and update it whenever step state changes, using only four status glyphs: `✓` (done), `▶` (in progress), `○` (pending), and `–` (skipped / N/A).
+
+Example:
+
+```markdown
+> **Current Step:** `Wave 2a` (in progress) | **Progress:** `Prep-A ✓` · `Prep-B ✓` · `Wave 1a ✓` · `Wave 1b ✓` · `Wave 2a ▶` · `Wave 2b ○` · `Release-A ○` · `Release-B ○` · `Release-C ○`
+```

@@ -2,13 +2,39 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 from .e2e_harness import E2EBaseCase
+
+
+def _wait_for_tmp_file(directory: Path, timeout: float = 5.0) -> Path:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        hits = [p for p in directory.iterdir() if p.name.startswith(".tfb-tmp-")]
+        if hits:
+            return hits[0]
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for staging file in {directory}")
+
+
+def _wait_no_tmp_file(directory: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(p.name.startswith(".tfb-tmp-") for p in directory.iterdir()):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"staging file still present in {directory}: {[p.name for p in directory.iterdir()]}")
 
 
 class E2ECrudUploadTests(E2EBaseCase):
@@ -998,4 +1024,815 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertIn("1 empty folder", label)
         self.assertIn("1 failed", label)
 
+    def test_v225_wave1b_a09_queued_upload_dest_changed_via_delayed_proxy(self) -> None:
+        root = self._make_temp_dir()
+        dest_d = root / "d"
+        dest_d.mkdir()
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+
+        lock = threading.Lock()
+        state = {"seen_ok": 0}
+        b_arrived = threading.Barrier(2, timeout=10.0)
+        b_swapped = threading.Barrier(2, timeout=10.0)
+
+        def _hook_swap(method, target, req_body, status, resp_body) -> None:
+            if status != 200:
+                return
+            with lock:
+                if state["seen_ok"] >= 2:
+                    return
+                idx = state["seen_ok"]
+                state["seen_ok"] += 1
+            b_arrived.wait()
+            if idx == 0:
+                dest_d.rename(root / "orig")
+                dest_d.mkdir()
+            b_swapped.wait()
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_hook_swap)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        page.goto(f"{proxy.base_url}/d", wait_until="networkidle")
+        self._wait_ready(page)
+
+        payloads = [
+            {"name": f"f{i}.txt", "mimeType": "text/plain", "buffer": f"file-{i}".encode("utf-8")}
+            for i in range(1, 5)
+        ]
+        page.set_input_files("#file-input", payloads)
+        page.wait_for_selector('#upload-status[data-state="error"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+
+        self.assertEqual(proxy.hook_errors, [])
+        self.assertEqual(sorted(p.name for p in (root / "orig").iterdir()), ["f1.txt", "f2.txt"])
+        self.assertEqual(list(dest_d.iterdir()), [])
+
+        label = page.locator("#upload-label").text_content() or ""
+        self.assertNotIn("4 uploaded", label)
+        self.assertIn("2 uploaded", label)
+        self.assertIn("2 failed", label)
+
+        rows = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                name: li.children[0]?.textContent || '',
+                status: li.children[1]?.textContent || '',
+                cls: li.children[1]?.className || '',
+            }))"""
+        )
+        by_name = {r["name"]: r for r in rows}
+        for stopped_name in ("f3.txt", "f4.txt"):
+            self.assertEqual(by_name[stopped_name]["cls"], "status-err", f"rows={rows}")
+            self.assertTrue(
+                ("Stopped (destination changed)" in by_name[stopped_name]["status"])
+                or ("destination folder changed" in by_name[stopped_name]["status"]),
+                f"unexpected status for {stopped_name}: {by_name[stopped_name]}",
+            )
+
+    def test_v225_wave1b_c03_copy_curl_command_and_real_curl_execution(self) -> None:
+        curl_bin = shutil.which("curl")
+        sh_bin = shutil.which("sh")
+        self.assertIsNotNone(curl_bin, "curl binary is required for C03 E2E execution")
+        self.assertIsNotNone(sh_bin, "sh binary is required for C03 E2E execution")
+
+        root = self._make_temp_dir()
+        fname = "hello 'world' file.txt"
+        content = (b"0123456789abcdef" * 1024)  # 16 KiB
+        (root / fname).write_bytes(content)
+        srv = self._start_bundle_server(root)
+
+        page = self._open_page(viewport=(1280, 800))
+        page.add_init_script(
+            """(() => {
+                window.__copiedCurl = "";
+                const stub = { writeText: (t) => { window.__copiedCurl = String(t); return Promise.resolve(); } };
+                try {
+                    Object.defineProperty(navigator, "clipboard", { value: stub, configurable: true });
+                } catch (_) {
+                    navigator.clipboard.writeText = stub.writeText;
+                }
+            })();"""
+        )
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.locator(f'button[aria-label="Actions for {fname}"]').click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu .menu-item:has-text("Copy curl command")').click()
+        page.wait_for_function("() => Boolean(window.__copiedCurl)")
+        cmd = str(page.evaluate("() => window.__copiedCurl"))
+        self.assertNotIn("-C -", cmd)
+        self.assertIn("mktemp", cmd)
+        self.assertIn("curl -fL -o", cmd)
+
+        clean_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        clean_env["NO_PROXY"] = "127.0.0.1,localhost"
+
+        clean_dir = self._make_temp_dir()
+        res_ok = subprocess.run([sh_bin, "-c", cmd], cwd=str(clean_dir), env=clean_env, capture_output=True, timeout=15, check=False)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr.decode("utf-8", "replace"))
+        self.assertEqual((clean_dir / fname).read_bytes(), content)
+        self.assertEqual([p.name for p in clean_dir.iterdir()], [fname])
+
+        existing_dir = self._make_temp_dir()
+        existing_bytes = b"Z" * len(content)
+        (existing_dir / fname).write_bytes(existing_bytes)
+        res_ref = subprocess.run([sh_bin, "-c", cmd], cwd=str(existing_dir), env=clean_env, capture_output=True, timeout=15, check=False)
+        self.assertNotEqual(res_ref.returncode, 0)
+        self.assertEqual((existing_dir / fname).read_bytes(), existing_bytes)
+        self.assertEqual([p.name for p in existing_dir.iterdir()], [fname])
+
+    def test_v225_wave1b_a13_a16_delete_scope_hint_and_whitespace_prompts(self) -> None:
+        root = self._make_temp_dir()
+        (root / "sub_a").mkdir()
+        (root / "f1.txt").write_text("one\n", encoding="utf-8")
+        (root / "f2.txt").write_text("two\n", encoding="utf-8")
+        os.symlink("sub_a", root / "link_dir")
+        srv = self._start_bundle_server(root)
+
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(400,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _open_row_action(name: str, label: str) -> None:
+            page.locator(f'button[aria-label="Actions for {name}"]').click()
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator(f'#row-menu .menu-item:has-text("{label}")').click()
+
+        # A13: recursive delete scope disclosure matrix
+        _open_row_action("sub_a", "Delete")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("recursively, including all descendants present at execution time", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+
+        _open_row_action("f1.txt", "Delete")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertNotIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+
+        _open_row_action("link_dir", "Delete")
+        page.wait_for_selector("#confirm-dialog[open]")
+        hint_sym = page.locator("#confirm-hint").text_content() or ""
+        self.assertIn("Only the symlink is removed", hint_sym)
+        self.assertNotIn("recursively", hint_sym)
+        page.click("#confirm-cancel-btn")
+
+        page.locator('input[aria-label="Select f1.txt"]').click()
+        page.locator('input[aria-label="Select f2.txt"]').click()
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertNotIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+
+        page.locator('input[aria-label="Select f2.txt"]').click()
+        page.locator('input[aria-label="Select sub_a"]').click()
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("recursively, including all descendants present at execution time", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+        page.keyboard.press("Escape")
+
+        # A16: New Folder, Rename, and Picker inline mkdir send literal whitespace without .trim()
+        page.click("#new-folder-btn")
+        page.wait_for_selector("#prompt-dialog[open]")
+        page.fill("#prompt-input", " padded ")
+        with page.expect_response(lambda r: "/_tfb/api/mkdir" in r.url) as mk_resp:
+            page.click("#prompt-submit-btn")
+        self.assertEqual(mk_resp.value.status, 400)
+        self.assertEqual(json.loads(mk_resp.value.request.post_data or "{}").get("name"), " padded ")
+        self.assertFalse((root / "padded").exists())
+        self.assertFalse((root / " padded ").exists())
+
+        _open_row_action("f1.txt", "Rename")
+        page.wait_for_selector("#prompt-dialog[open]")
+        page.fill("#prompt-input", " padded.txt ")
+        with page.expect_response(lambda r: "/_tfb/api/rename" in r.url) as rn_resp:
+            page.click("#prompt-submit-btn")
+        self.assertEqual(rn_resp.value.status, 400)
+        self.assertEqual(json.loads(rn_resp.value.request.post_data or "{}").get("new_name"), " padded.txt ")
+        self.assertTrue((root / "f1.txt").exists())
+        self.assertFalse((root / "padded.txt").exists())
+
+        _open_row_action("f1.txt", "Move...")
+        page.wait_for_selector("#picker-dialog[open]")
+        page.click("#picker-mkdir-btn")
+        page.wait_for_selector("#picker-mkdir-form:not([hidden])")
+        page.fill("#picker-mkdir-input", " subpad ")
+        with page.expect_response(lambda r: "/_tfb/api/mkdir" in r.url) as pm_resp:
+            page.click("#picker-mkdir-submit")
+        self.assertEqual(pm_resp.value.status, 400)
+        self.assertEqual(json.loads(pm_resp.value.request.post_data or "{}").get("name"), " subpad ")
+        self.assertTrue(page.locator("#picker-status").is_visible())
+        self.assertFalse((root / "subpad").exists())
+        page.click("#picker-cancel-btn")
+
+        # Mobile 360x640 dark mode + reduced motion zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('button[aria-label="Actions for sub_a"]').click()
+        mob.locator('#row-menu .menu-item:has-text("Delete")').click()
+        mob.wait_for_selector("#confirm-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click("#confirm-cancel-btn")
+        mob.click("#new-folder-btn")
+        mob.wait_for_selector("#prompt-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+        # --read-only creates zero probe files during list, search, preview, and diff
+        ro_root = self._make_temp_dir()
+        (ro_root / "a.txt").write_text("alpha\n", encoding="utf-8")
+        (ro_root / "b.txt").write_text("beta\n", encoding="utf-8")
+        ro_srv = self._start_bundle_server(ro_root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800))
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.check("#recursive-toggle")
+        with ro_page.expect_response(lambda r: "/_tfb/api/search" in r.url and r.status == 200):
+            ro_page.fill("#filter-input", "a")
+        ro_page.wait_for_function("() => document.querySelectorAll('#file-tbody tr').length >= 1")
+        ro_page.locator('.name-link[title="a.txt"]').dblclick()
+        ro_page.wait_for_selector("#preview-dialog[open]")
+        ro_page.click("#preview-close-btn")
+        ro_page.wait_for_selector("#preview-dialog", state="hidden")
+        ro_page.uncheck("#recursive-toggle")
+        ro_page.fill("#filter-input", "")
+        self._wait_ready(ro_page)
+        ro_page.locator('input[aria-label="Select a.txt"]').click()
+        ro_page.locator('input[aria-label="Select b.txt"]').click()
+        ro_page.click("#bulk-diff-btn")
+        ro_page.wait_for_selector("#diff-dialog[open]")
+        self.assertEqual(sorted(p.name for p in ro_root.iterdir()), ["a.txt", "b.txt"])
+
+    def test_v225_wave1d_e2e_upload_dest_id_parent_breadcrumb_and_empty_dirs(self) -> None:
+        from .helpers import BUNDLE
+
+        root = self._make_temp_dir()
+        alpha = root / "alpha"
+        beta = alpha / "beta"
+        beta.mkdir(parents=True)
+        (beta / "seed.txt").write_text("seed\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+
+        root_id = BUNDLE.make_dir_id(root)
+        alpha_id = BUNDLE.make_dir_id(alpha)
+        beta_id = BUNDLE.make_dir_id(beta)
+
+        page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        page.goto(f"{srv.base_url}/alpha/beta", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _drop_file(selector: str, filename: str, content: str, *, strip_attr: bool = False) -> None:
+            page.evaluate(
+                """([sel, fname, body, stripAttr]) => {
+                    const target = document.querySelector(sel);
+                    if (!target) throw new Error("missing drop target: " + sel);
+                    if (stripAttr) delete target.dataset.dropDirId;
+                    const dt = new DataTransfer();
+                    dt.items.add(new File([body], fname, { type: "text/plain" }));
+                    target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+                }""",
+                [selector, filename, content, strip_attr],
+            )
+
+        # 1. Drop onto #back-btn with data-drop-dir-id present
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r1:
+            _drop_file("#back-btn", "via_back_attr.txt", "back-attr")
+        self.assertEqual(r1.value.request.headers.get("x-tfb-dest-id"), alpha_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((alpha / "via_back_attr.txt").read_text(encoding="utf-8"), "back-attr")
+
+        # 2. Drop onto root breadcrumb with data-drop-dir-id present
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r2:
+            _drop_file('.crumb-item[data-drop-dir="/"]', "via_crumb_attr.txt", "crumb-attr")
+        self.assertEqual(r2.value.request.headers.get("x-tfb-dest-id"), root_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "via_crumb_attr.txt").read_text(encoding="utf-8"), "crumb-attr")
+
+        # 3. Strip data-drop-dir-id on #back-btn -> exercises state.parentDirId fallback in uploads-queue.js
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r3:
+            _drop_file("#back-btn", "via_parent_fallback.txt", "parent-fb", strip_attr=True)
+        self.assertEqual(r3.value.request.headers.get("x-tfb-dest-id"), alpha_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((alpha / "via_parent_fallback.txt").read_text(encoding="utf-8"), "parent-fb")
+
+        # 4. Strip data-drop-dir-id on root breadcrumb -> exercises state.breadcrumbDirIds fallback in uploads-queue.js
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r4:
+            _drop_file('.crumb-item[data-drop-dir="/"]', "via_crumb_fallback.txt", "crumb-fb", strip_attr=True)
+        self.assertEqual(r4.value.request.headers.get("x-tfb-dest-id"), root_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "via_crumb_fallback.txt").read_text(encoding="utf-8"), "crumb-fb")
+
+        # 5. Drop empty directory onto #back-btn without data-drop-dir-id -> createEmptyDirs sends X-TFB-Dest-Id
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as r5:
+            page.evaluate(
+                """() => {
+                    const target = document.querySelector("#back-btn");
+                    if (!target) throw new Error("missing #back-btn");
+                    delete target.dataset.dropDirId;
+                    const ev = new Event("drop", { bubbles: true, cancelable: true });
+                    Object.defineProperty(ev, "dataTransfer", {
+                        value: {
+                            types: ["Files"],
+                            files: [],
+                            items: [{
+                                webkitGetAsEntry: () => ({
+                                    isFile: false,
+                                    isDirectory: true,
+                                    name: "empty_drop_dir",
+                                    createReader: () => ({ readEntries: (cb) => cb([]) }),
+                                }),
+                                getAsFile: () => null,
+                            }],
+                        },
+                    });
+                    target.dispatchEvent(ev);
+                }"""
+            )
+        self.assertEqual(r5.value.request.headers.get("x-tfb-dest-id"), alpha_id)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertTrue((alpha / "empty_drop_dir").is_dir())
+
+        # 6. Mobile 360x640 Dark + reduced motion: file-input upload sends currentDirId with zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/alpha/beta", wait_until="networkidle")
+        self._wait_ready(mob)
+        with mob.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200) as rm:
+            mob.set_input_files(
+                "#file-input",
+                [{"name": "mob_up.txt", "mimeType": "text/plain", "buffer": b"mobile-bytes"}],
+            )
+        self.assertEqual(rm.value.request.headers.get("x-tfb-dest-id"), beta_id)
+        mob.wait_for_selector("#upload-status:not([hidden])")
+        mob.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((beta / "mob_up.txt").read_bytes(), b"mobile-bytes")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+    def test_v225_wave2_e2e_c04_c08_xattr_save_and_active_upload_parent_guard(self) -> None:
+        root = self._make_temp_dir()
+        note = root / "xattr_note.txt"
+        note.write_text("initial-e2e-xattr", encoding="utf-8")
+        os.chmod(note, 0o640)
+        has_xattr = sys.platform.startswith("linux") and hasattr(os, "setxattr")
+        if has_xattr:
+            os.setxattr(note, "user.tfb_e2e", b"keep-xattr")
+        active_dir = root / "active_dir"
+        active_dir.mkdir()
+
+        srv = self._start_bundle_server(root)
+
+        # 1. Desktop Light (1280x800): Edit & Save preserves user.tfb_e2e xattr and mode 0o640
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.locator('.name-link[title="xattr_note.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "updated-e2e-xattr")
+        page.click("#preview-save-btn")
+        page.wait_for_function("() => document.querySelector('#preview-body pre.preview-code')?.textContent === 'updated-e2e-xattr'")
+        self.assertEqual(note.read_text(encoding="utf-8"), "updated-e2e-xattr")
+        self.assertEqual(note.stat().st_mode & 0o777, 0o640)
+        if has_xattr:
+            self.assertEqual(os.getxattr(note, "user.tfb_e2e"), b"keep-xattr")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 2. Fetch active_dir dir_id and open paused 2 MiB raw upload (first 1 MiB sent)
+        with urllib.request.urlopen(f"{srv.base_url}/_tfb/api/list?path=/", timeout=5) as resp:
+            list_data = json.loads(resp.read().decode("utf-8"))
+        active_ent = next(e for e in list_data["entries"] if e["name"] == "active_dir")
+        active_dir_id = str(active_ent["dir_id"])
+
+        half = b"P" * (1024 * 1024)
+        up_sock = socket.create_connection(("127.0.0.1", srv.port), timeout=10)
+        self.addCleanup(up_sock.close)
+        up_sock.sendall(
+            (
+                f"POST /_tfb/api/upload?path={quote('/active_dir', safe='/')}&conflict=rename HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"X-TFB-Action: 1\r\n"
+                f"X-TFB-Filename: uploaded.bin\r\n"
+                f"X-TFB-Dest-Id: {active_dir_id}\r\n"
+                f"Content-Type: application/octet-stream\r\n"
+                f"Content-Length: {len(half) * 2}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            + half
+        )
+        _wait_for_tmp_file(active_dir)
+
+        # 3. Mobile 360x740 Dark + reduced-motion: zero overflow + Rename blocked with 409 active_upload_in_parent
+        mob = self._open_page(
+            viewport=(360, 740),
+            color_scheme="dark",
+            reduced_motion="reduce",
+            expected_http_error_statuses=(409,),
+        )
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click('button[aria-label="Actions for active_dir"]')
+        mob.locator('#row-menu .menu-item:has-text("Rename")').click()
+        mob.wait_for_selector("#prompt-dialog[open]")
+        mob.fill("#prompt-input", "renamed_active")
+        with mob.expect_response(lambda r: "/_tfb/api/rename" in r.url) as rn_resp:
+            mob.click("#prompt-submit-btn")
+        self.assertEqual(rn_resp.value.status, 409)
+        rn_json = rn_resp.value.json()
+        self.assertEqual(rn_json.get("code"), "active_upload_in_parent", rn_json)
+        mob.wait_for_selector("#toast-container .toast:has-text('upload is active inside it')")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        self.assertTrue(active_dir.is_dir())
+        self.assertFalse((root / "renamed_active").exists())
+
+        # Finish paused upload -> 200 and exact 2 MiB file
+        up_sock.sendall(half)
+        raw_resp = bytearray()
+        while True:
+            chunk = up_sock.recv(65536)
+            if not chunk:
+                break
+            raw_resp.extend(chunk)
+        up_sock.close()
+        self.assertIn(b" 200 ", bytes(raw_resp).split(b"\r\n", 1)[0])
+        self.assertEqual((active_dir / "uploaded.bin").stat().st_size, len(half) * 2)
+        _wait_no_tmp_file(active_dir)
+
+        # 4. --read-only server hides write actions while POST /_tfb/api/archive succeeds (200)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.click('button[aria-label="Actions for active_dir"]')
+        ro_menu = ro_page.locator("#row-menu").text_content() or ""
+        for forbidden in ("Rename", "Move...", "Copy...", "Delete"):
+            self.assertNotIn(forbidden, ro_menu)
+        req = urllib.request.Request(
+            f"{ro_srv.base_url}/_tfb/api/archive",
+            data=json.dumps({"paths": ["/active_dir"], "format": "zip"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-TFB-Action": "1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as arc_resp:
+            self.assertEqual(arc_resp.status, 200)
+            arc_bytes = arc_resp.read()
+        self.assertTrue(arc_bytes.startswith(b"PK"))
+
+    def test_v225_wave3_a11_upload_dropped_ack_malformed_2xx_and_reconciliation_e2e(self) -> None:
+        root = self._make_temp_dir()
+        (root / "dup.txt").write_bytes(b"ORIGINAL-DUP")
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+
+        page = self._open_page(
+            viewport=(1280, 800),
+            color_scheme="light",
+            expected_net_errors=("net::ERR_EMPTY_RESPONSE", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED"),
+        )
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _get_rows():
+            return page.evaluate(
+                """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                    name: li.children[0]?.textContent || '',
+                    title: li.children[0]?.title || '',
+                    status: li.children[1]?.textContent || '',
+                    cls: li.children[1]?.className || '',
+                    outcome: li.children[1]?.dataset.outcome || '',
+                }))"""
+            )
+
+        # 1. Dropped post-commit TCP ACK on file upload -> outcome_unknown + auto-refresh + reconcile
+        def _drop_after_commit(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "ack_drop.txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_after_commit)
+        page.set_input_files(
+            "#file-input",
+            [{"name": "ack_drop.txt", "mimeType": "text/plain", "buffer": b"COMMITTED-BYTES"}],
+        )
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "ack_drop.txt").read_bytes(), b"COMMITTED-BYTES")
+        self.assertEqual(proxy.hook_errors, [])
+        lbl1 = page.locator("#upload-label").text_content() or ""
+        self.assertIn("1 outcome uncertain", lbl1)
+        self.assertNotIn("1 failed", lbl1)
+        page.wait_for_selector('.name-link[title="ack_drop.txt"]', timeout=5000)
+        rows1 = _get_rows()
+        self.assertEqual(len(rows1), 1, rows1)
+        self.assertEqual(rows1[0]["outcome"], "outcome_unknown", rows1)
+        self.assertEqual(rows1[0]["cls"], "status-skip", rows1)
+        self.assertIn("on server: ack_drop.txt", rows1[0]["status"], rows1)
+
+        # 2. Server-renamed stem (1).ext reconciliation on dropped ACK with pre-existing dup.txt
+        proxy.clear_rules()
+
+        def _drop_dup(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "dup (1).txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_dup)
+        page.set_input_files(
+            "#file-input",
+            [{"name": "dup.txt", "mimeType": "text/plain", "buffer": b"NEW-DUP-PAYLOAD"}],
+        )
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "dup.txt").read_bytes(), b"ORIGINAL-DUP")
+        self.assertEqual((root / "dup (1).txt").read_bytes(), b"NEW-DUP-PAYLOAD")
+        rows2 = _get_rows()
+        self.assertEqual(len(rows2), 1, rows2)
+        self.assertEqual(rows2[0]["outcome"], "outcome_unknown", rows2)
+        self.assertEqual(rows2[0]["cls"], "status-skip", rows2)
+        self.assertIn("on server as dup (1).txt", rows2[0]["status"], rows2)
+        self.assertTrue(rows2[0]["title"].endswith("dup (1).txt"), rows2)
+
+        # 3. Malformed 2xx non-JSON response on file upload after commit -> outcome_unknown + reconcile
+        proxy.clear_rules()
+
+        def _bad_html_200(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "bad_json.txt").exists():
+                return {"action": "replace", "status": 200, "body": b"<html>bad</html>", "content_type": "text/html"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_bad_html_200)
+        page.set_input_files(
+            "#file-input",
+            [{"name": "bad_json.txt", "mimeType": "text/plain", "buffer": b"BAD-JSON-COMMIT"}],
+        )
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "bad_json.txt").read_bytes(), b"BAD-JSON-COMMIT")
+        rows3 = _get_rows()
+        self.assertEqual(rows3[0]["outcome"], "outcome_unknown", rows3)
+        self.assertIn("on server: bad_json.txt", rows3[0]["status"], rows3)
+
+        # 4. Empty-dir dropped TCP connection & malformed non-JSON 200 -> outcome_unknown + folder reconciled
+        _drop_empty_dir_js = """(dirName) => {
+            const ev = new Event('drop', { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, 'dataTransfer', {
+                value: {
+                    types: ['Files'],
+                    files: [],
+                    items: [{
+                        webkitGetAsEntry: () => ({
+                            isFile: false,
+                            isDirectory: true,
+                            name: dirName,
+                            createReader: () => ({ readEntries: (cb) => cb([]) }),
+                        }),
+                    }],
+                },
+            });
+            document.dispatchEvent(ev);
+        }"""
+        proxy.clear_rules()
+
+        def _drop_empty_dir(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "ghost_dir").is_dir():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_empty_dir)
+        page.evaluate(_drop_empty_dir_js, "ghost_dir")
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertTrue((root / "ghost_dir").is_dir())
+        lbl4 = page.locator("#upload-label").text_content() or ""
+        self.assertIn("1 outcome uncertain", lbl4)
+        self.assertNotIn("1 failed", lbl4)
+        rows4 = _get_rows()
+        self.assertEqual(rows4[0]["outcome"], "outcome_unknown", rows4)
+        self.assertEqual(rows4[0]["cls"], "status-skip", rows4)
+        self.assertIn("folder on server", rows4[0]["status"], rows4)
+
+        proxy.clear_rules()
+
+        def _bad_html_dir(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "html_dir").is_dir():
+                return {"action": "replace", "status": 200, "body": b"<html>oops</html>", "content_type": "text/html"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_bad_html_dir)
+        page.evaluate(_drop_empty_dir_js, "html_dir")
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertTrue((root / "html_dir").is_dir())
+        rows4b = _get_rows()
+        self.assertEqual(rows4b[0]["outcome"], "outcome_unknown", rows4b)
+        self.assertIn("folder on server", rows4b[0]["status"], rows4b)
+
+        # 5. 360px mobile + Dark theme + prefers-reduced-motion: reduce zero horizontal overflow
+        proxy.clear_rules()
+
+        def _drop_mob(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "mob_drop.txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_mob)
+        mob = self._open_page(
+            viewport=(360, 740),
+            color_scheme="dark",
+            reduced_motion="reduce",
+            expected_net_errors=("net::ERR_EMPTY_RESPONSE", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED"),
+        )
+        mob.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.set_input_files(
+            "#file-input",
+            [{"name": "mob_drop.txt", "mimeType": "text/plain", "buffer": b"MOBILE-DROP"}],
+        )
+        mob.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        mob.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        tray_box = mob.locator("#upload-status").bounding_box()
+        self.assertIsNotNone(tray_box)
+        self.assertLessEqual(tray_box["x"] + tray_box["width"], 361.0)
+        self.assertGreaterEqual(tray_box["x"], -1.0)
+        self.assertEqual(proxy.hook_errors, [])
+
+    def test_v225_wave3_defect_empty_dirs_2xx_non_boolean_ok_must_be_outcome_unknown(self) -> None:
+        # DEF-v2.2.5-02: createEmptyDirs() in src/tfb/static/js/uploads-queue.js:43 sets
+        # err.uncertain = (resp.ok && !parsedOk) || resp.status === 0 without treating valid JSON
+        # missing a boolean `ok` field (e.g. HTTP 200 `{}`) as uncertain, misreporting committed
+        # empty directories as "1 failed" instead of "outcome_unknown".
+        root = self._make_temp_dir()
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+
+        def _replace_empty_json(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "empty_200_obj").is_dir():
+                return {"action": "replace", "status": 200, "body": b"{}", "content_type": "application/json"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_replace_empty_json)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.evaluate(
+            """(dirName) => {
+                const ev = new Event('drop', { bubbles: true, cancelable: true });
+                Object.defineProperty(ev, 'dataTransfer', {
+                    value: {
+                        types: ['Files'],
+                        files: [],
+                        items: [{
+                            webkitGetAsEntry: () => ({
+                                isFile: false,
+                                isDirectory: true,
+                                name: dirName,
+                                createReader: () => ({ readEntries: (cb) => cb([]) }),
+                            }),
+                        }],
+                    },
+                });
+                document.dispatchEvent(ev);
+            }""",
+            "empty_200_obj",
+        )
+        page.wait_for_selector('#upload-status:not([data-state="uploading"])', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+
+        self.assertTrue((root / "empty_200_obj").is_dir())
+        self.assertEqual(proxy.hook_errors, [])
+        outcome = page.locator("#upload-status").get_attribute("data-outcome") or ""
+        state_attr = page.locator("#upload-status").get_attribute("data-state") or ""
+        label = page.locator("#upload-label").text_content() or ""
+        self.assertEqual(outcome, "outcome_unknown", f"expected outcome_unknown, got outcome={outcome!r} state={state_attr!r} label={label!r}")
+        self.assertEqual(state_attr, "warn", f"expected warn state, got {state_attr!r} label={label!r}")
+        self.assertIn("1 outcome uncertain", label)
+        self.assertNotIn("1 failed", label)
+        rows = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                status: li.children[1]?.textContent || '',
+                cls: li.children[1]?.className || '',
+                outcome: li.children[1]?.dataset.outcome || '',
+            }))"""
+        )
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["outcome"], "outcome_unknown", rows)
+        self.assertEqual(rows[0]["cls"], "status-skip", rows)
+        self.assertIn("folder on server", rows[0]["status"], rows)
+
+    def test_v225_wave3_defect_fix_empty_dirs_2xx_classification_matrix_e2e(self) -> None:
+        root = self._make_temp_dir()
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        drop_empty_dir_js = """(dirName) => {
+            const ev = new Event('drop', { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, 'dataTransfer', {
+                value: {
+                    types: ['Files'],
+                    files: [],
+                    items: [{
+                        webkitGetAsEntry: () => ({
+                            isFile: false,
+                            isDirectory: true,
+                            name: dirName,
+                            createReader: () => ({ readEntries: (cb) => cb([]) }),
+                        }),
+                    }],
+                },
+            });
+            document.dispatchEvent(ev);
+        }"""
+
+        def _drop_and_wait(dir_name: str):
+            page.evaluate(drop_empty_dir_js, dir_name)
+            page.wait_for_function(
+                """(d) => {
+                    const s = document.querySelector('#upload-status');
+                    const li = document.querySelector('#upload-results li');
+                    return Boolean(
+                        s && s.dataset.state !== 'uploading' &&
+                        li && li.children[0] && li.children[0].textContent === d &&
+                        li.children[1] && li.children[1].textContent !== 'Queued' &&
+                        li.children[1].textContent !== 'Creating...'
+                    );
+                }""",
+                arg=dir_name,
+                timeout=10000,
+            )
+            page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+            return (
+                page.locator("#upload-status").get_attribute("data-outcome") or "",
+                page.locator("#upload-status").get_attribute("data-state") or "",
+                page.locator("#upload-label").text_content() or "",
+                page.evaluate(
+                    """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                        name: li.children[0]?.textContent || '',
+                        status: li.children[1]?.textContent || '',
+                        cls: li.children[1]?.className || '',
+                        outcome: li.children[1]?.dataset.outcome || '',
+                    }))"""
+                ),
+            )
+
+        uncertain_cases = [
+            ("dir_str_ok", b'{"ok": "true"}', True, "folder on server"),
+            ("dir_num_ok", b'{"ok": 1}', True, "folder on server"),
+            ("dir_null_json", b"null", True, "folder on server"),
+            ("dir_not_found", b"{}", False, "not found on server"),
+        ]
+        for dir_name, body_bytes, keep_on_disk, expected_status_sub in uncertain_cases:
+            proxy.clear_rules()
+
+            def _make_hook(_dir=dir_name, _body=body_bytes, _keep=keep_on_disk):
+                def _hook(method, target, req_body, status, resp_body):
+                    d_path = root / _dir
+                    if status == 200 and d_path.is_dir():
+                        if not _keep:
+                            d_path.rmdir()
+                        return {"action": "replace", "status": 200, "body": _body, "content_type": "application/json"}
+                    return None
+                return _hook
+
+            proxy.add_rule("POST", "/_tfb/api/upload", hook=_make_hook())
+            outcome, state_attr, label, rows = _drop_and_wait(dir_name)
+            self.assertEqual((root / dir_name).is_dir(), keep_on_disk, dir_name)
+            self.assertEqual(outcome, "outcome_unknown", (dir_name, outcome, state_attr, label))
+            self.assertEqual(state_attr, "warn", (dir_name, outcome, state_attr, label))
+            self.assertIn("1 outcome uncertain", label, dir_name)
+            self.assertNotIn("1 failed", label, dir_name)
+            self.assertNotIn("created", label, dir_name)
+            self.assertEqual(len(rows), 1, (dir_name, rows))
+            self.assertEqual(rows[0]["outcome"], "outcome_unknown", (dir_name, rows))
+            self.assertEqual(rows[0]["cls"], "status-skip", (dir_name, rows))
+            self.assertIn(expected_status_sub, rows[0]["status"], (dir_name, rows))
+
+        # Case 5: explicit boolean ok=false stays definitive failed / error
+        proxy.clear_rules()
+
+        def _explicit_false(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "dir_ok_false").is_dir():
+                return {
+                    "action": "replace",
+                    "status": 200,
+                    "body": b'{"ok": false, "error": "Explicit dir rejection"}',
+                    "content_type": "application/json",
+                }
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_explicit_false)
+        outcome5, state5, label5, rows5 = _drop_and_wait("dir_ok_false")
+        self.assertEqual(outcome5, "", (outcome5, state5, label5))
+        self.assertEqual(state5, "error", (outcome5, state5, label5))
+        self.assertIn("1 failed", label5)
+        self.assertNotIn("outcome uncertain", label5)
+        self.assertEqual(len(rows5), 1, rows5)
+        self.assertEqual(rows5[0]["cls"], "status-err", rows5)
+        self.assertEqual(rows5[0]["outcome"], "", rows5)
+        self.assertIn("Explicit dir rejection", rows5[0]["status"], rows5)
+        self.assertEqual(proxy.hook_errors, [])
 

@@ -8,6 +8,7 @@ import os
 import socket
 import tarfile
 import threading
+import time
 from unittest import mock
 from urllib.parse import quote
 import zipfile
@@ -72,12 +73,13 @@ class TransferAndArchiveTests(ServerCase):
         self.assertIn(b"<svg", body)
 
     def test_raw_single_file_upload_and_conflict_policies(self) -> None:
+        root_hdrs = self._upload_headers("/", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "dir/app.conf"})
         # Initial upload
         s1, _h, p1 = self.json_request(
             "POST",
             "/_tfb/api/upload?path=/&conflict=rename",
             b"version1",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "dir/app.conf"},
+            root_hdrs,
         )
         self.assertEqual(s1, 200)
         self.assertEqual(p1["saved"], ["/dir/app.conf"])
@@ -87,7 +89,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/&conflict=skip",
             b"version2",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "dir/app.conf"},
+            root_hdrs,
         )
         self.assertEqual(s2, 200)
         self.assertEqual(p2["skipped"], ["/dir/app.conf"])
@@ -98,7 +100,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/&conflict=rename",
             b"version3",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "dir/app.conf"},
+            root_hdrs,
         )
         self.assertEqual(s3, 200)
         self.assertEqual(p3["saved"], ["/dir/app (1).conf"])
@@ -109,7 +111,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/&conflict=overwrite",
             b"version4",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "dir/app.conf"},
+            root_hdrs,
         )
         self.assertEqual(s4, 200)
         self.assertEqual(p4["saved"], ["/dir/app.conf"])
@@ -117,18 +119,37 @@ class TransferAndArchiveTests(ServerCase):
 
     def test_aborted_upload_leaves_no_partial_or_temp_files(self) -> None:
         # Send truncated raw upload over raw TCP socket and close abruptly.
+        dest_id = self._dir_id("/")
         sock = socket.create_connection((self.host, self.port), timeout=5)
-        req = (
-            "POST /_tfb/api/upload?path=/ HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
-            "Content-Type: application/octet-stream\r\n"
-            "X-TFB-Filename: aborted.bin\r\n"
-            "Content-Length: 100000\r\n\r\n"
-        ).encode("ascii") + (b"partial" * 50)
-        sock.sendall(req)
-        sock.close()
+        try:
+            req = (
+                "POST /_tfb/api/upload?path=/ HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "X-TFB-Filename: aborted.bin\r\n"
+                f"X-TFB-Dest-Id: {dest_id}\r\n"
+                "Content-Length: 100000\r\n\r\n"
+            ).encode("ascii") + (b"partial" * 50)
+            sock.sendall(req)
 
-        # Verify server finishes cleaning up by issuing a follow-up list request.
+            # A18: wait for the server worker to accept and create staging before aborting.
+            start_deadline = time.monotonic() + 5.0
+            staging_started = False
+            while time.monotonic() < start_deadline:
+                if self.server.active_transfers > 0 and any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()):
+                    staging_started = True
+                    break
+                time.sleep(0.01)
+            self.assertTrue(staging_started, "aborted upload worker did not begin staging within 5s")
+        finally:
+            sock.close()
+
+        # A18: wait with a bounded deadline for the server worker to finish cleanup.
+        deadline = time.monotonic() + 5.0
+        while self.server.active_transfers != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.server.active_transfers, 0, "aborted upload worker did not exit within 5s")
+
         s, _h, payload = self.json_request("GET", "/_tfb/api/list?path=/")
         self.assertEqual(s, 200)
         self.assertEqual(payload["entries"], [])
@@ -140,7 +161,7 @@ class TransferAndArchiveTests(ServerCase):
             ("empty_dirs", None, json.dumps(["empty_a/empty_b"]).encode("utf-8")),
             ("files", "nested/big.bin", large),
         ])
-        s, _h, p = self.json_request("POST", "/_tfb/api/upload?path=/", body, headers)
+        s, _h, p = self.json_request("POST", "/_tfb/api/upload?path=/", body, self._upload_headers("/", headers))
         self.assertEqual(s, 200)
         self.assertTrue((self.root / "empty_a" / "empty_b").is_dir())
         self.assertEqual((self.root / "nested" / "big.bin").stat().st_size, len(large))
@@ -149,7 +170,7 @@ class TransferAndArchiveTests(ServerCase):
         body, headers = self.multipart([
             ("empty_dirs", None, json.dumps(["empty_only/nested"]).encode("utf-8")),
         ])
-        s, _h, p = self.json_request("POST", "/_tfb/api/upload?path=/", body, headers)
+        s, _h, p = self.json_request("POST", "/_tfb/api/upload?path=/", body, self._upload_headers("/", headers))
         self.assertEqual(s, 200)
         self.assertTrue(p["ok"])
         self.assertTrue(p.get("created_dirs"), f"Expected created_dirs in response: {p}")
@@ -352,6 +373,7 @@ class TransferAndArchiveTests(ServerCase):
         # Witness 15: concurrent uploads under conflict=rename preserve both payloads cleanly
         payload_a = b"ALPHA" * 4096
         payload_b = b"BETA_" * 4096
+        root_id = self._dir_id("/")
         for round_idx in range(3):
             target_name = f"race_{round_idx}.bin"
             barrier = threading.Barrier(2)
@@ -364,7 +386,7 @@ class TransferAndArchiveTests(ServerCase):
                     "POST",
                     "/_tfb/api/upload?path=/&conflict=rename",
                     body,
-                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": target_name},
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": target_name, "X-TFB-Dest-Id": root_id},
                 )
                 with lock:
                     results.append((st, data))
@@ -394,7 +416,7 @@ class TransferAndArchiveTests(ServerCase):
                 "POST",
                 "/_tfb/api/upload?path=/&conflict=skip",
                 body,
-                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "skip_race.bin"},
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "skip_race.bin", "X-TFB-Dest-Id": root_id},
             )
             with skip_lock:
                 skip_results.append((st, data))
@@ -420,7 +442,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/&conflict=overwrite",
             b"new-exec",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "script.sh"},
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "script.sh", "X-TFB-Dest-Id": root_id},
         )
         self.assertEqual(st_ex, 200)
         self.assertEqual(exec_file.stat().st_mode & 0o7777, 0o755)
@@ -432,7 +454,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/&conflict=overwrite",
             b"new-sticky",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "sticky.txt"},
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "sticky.txt", "X-TFB-Dest-Id": root_id},
         )
         self.assertEqual(st_sk, 200)
         self.assertEqual(sticky_file.stat().st_mode & 0o7777, 0o750)
@@ -446,7 +468,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/&conflict=overwrite",
             b"overwrite-attempt",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "hl_a.txt"},
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "hl_a.txt", "X-TFB-Dest-Id": root_id},
         )
         self.assertEqual(st_hl, 409)
         self.assertEqual(d_hl.get("code"), "hard_link_split")
@@ -463,6 +485,7 @@ class TransferAndArchiveTests(ServerCase):
                 "Content-Type": "application/octet-stream",
                 "X-TFB-Filename": "hl_a.txt",
                 "X-TFB-Break-Hard-Links": "1",
+                "X-TFB-Dest-Id": root_id,
             },
         )
         self.assertEqual(st_brk, 200)
@@ -477,7 +500,9 @@ class TransferAndArchiveTests(ServerCase):
             ("files", "first.txt", b"1"),
             ("files", "hl_a.txt", b"2"),
         ])
-        st_mp, _h, d_mp = self.json_request("POST", "/_tfb/api/upload?path=/&conflict=overwrite", mp_body, mp_hdrs)
+        st_mp, _h, d_mp = self.json_request(
+            "POST", "/_tfb/api/upload?path=/&conflict=overwrite", mp_body, {**mp_hdrs, "X-TFB-Dest-Id": root_id}
+        )
         self.assertEqual(st_mp, 409)
         self.assertEqual(d_mp.get("code"), "hard_link_split")
         self.assertEqual(d_mp.get("hard_link_count"), 2)
@@ -584,6 +609,7 @@ class TransferAndArchiveTests(ServerCase):
         import tempfile
 
         # 1. Raw uploads (API + legacy) reject literal/single-decoded backslashes before touching disk.
+        root_id = self._dir_id("/")
         for endpoint, raw_hdr in (
             ("/_tfb/api/upload?path=/", "a\\b.txt"),
             ("/_tfb/api/upload?path=/", "sub/a%5Cb.txt"),
@@ -594,7 +620,7 @@ class TransferAndArchiveTests(ServerCase):
                 "POST",
                 endpoint,
                 b"payload",
-                {"Content-Type": "application/octet-stream", "X-TFB-Filename": raw_hdr},
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": raw_hdr, "X-TFB-Dest-Id": root_id},
             )
             self.assertEqual(st, 400, f"expected 400 for {endpoint} X-TFB-Filename={raw_hdr!r}: {body}")
             self.assertFalse(body.get("ok"))
@@ -607,7 +633,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/",
             b"literal-pct",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a%255Cb.txt"},
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a%255Cb.txt", "X-TFB-Dest-Id": root_id},
         )
         self.assertEqual(st_pct, 200, f"expected 200 for double-encoded filename: {b_pct}")
         pct_path = self.root / "a%5Cb.txt"
@@ -623,6 +649,7 @@ class TransferAndArchiveTests(ServerCase):
                 "Connection: keep-alive\r\n"
                 "Content-Type: application/octet-stream\r\n"
                 "X-TFB-Filename: a\\b.txt\r\n"
+                f"X-TFB-Dest-Id: {root_id}\r\n"
                 "Content-Length: 4096\r\n\r\n"
             ).encode("ascii") + (b"x" * 4096)
             sock.sendall(req)
@@ -652,10 +679,12 @@ class TransferAndArchiveTests(ServerCase):
             "evil\r\n"
             f"--{boundary}--\r\n"
         ).encode("utf-8")
-        rfc_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        rfc_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}", "X-TFB-Dest-Id": root_id}
 
         mp_file_body, mp_file_hdrs = self.multipart([("files", "a\\b.txt", b"bad")])
+        mp_file_hdrs = {**mp_file_hdrs, "X-TFB-Dest-Id": root_id}
         mp_dir_body, mp_dir_hdrs = self.multipart([("empty_dirs", None, json.dumps(["bad\\dir"]).encode("utf-8"))])
+        mp_dir_hdrs = {**mp_dir_hdrs, "X-TFB-Dest-Id": root_id}
         for endpoint, body, hdrs in (
             ("/_tfb/api/upload?path=/", mp_file_body, mp_file_hdrs),
             ("/?action=upload", mp_file_body, mp_file_hdrs),
@@ -676,7 +705,9 @@ class TransferAndArchiveTests(ServerCase):
             ("empty_dirs", None, b"{not-valid-json"),
             ("files", "ok.txt", b"ok-data"),
         ])
-        st_bad_json, _hb, d_bad_json = self.json_request("POST", "/_tfb/api/upload?path=/", bad_json_body, bad_json_hdrs)
+        st_bad_json, _hb, d_bad_json = self.json_request(
+            "POST", "/_tfb/api/upload?path=/", bad_json_body, {**bad_json_hdrs, "X-TFB-Dest-Id": root_id}
+        )
         self.assertEqual(st_bad_json, 200, f"malformed empty_dirs JSON must not abort valid file: {d_bad_json}")
         self.assertEqual((self.root / "ok.txt").read_bytes(), b"ok-data")
         (self.root / "ok.txt").unlink()
@@ -691,7 +722,7 @@ class TransferAndArchiveTests(ServerCase):
                         "POST",
                         "/_tfb/api/upload?path=/",
                         b"body-bytes",
-                        {"Content-Type": "application/octet-stream", "X-TFB-Filename": bad_name},
+                        {"Content-Type": "application/octet-stream", "X-TFB-Filename": bad_name, "X-TFB-Dest-Id": root_id},
                     )
                     self.assertEqual(st_inv, 400, f"expected 400 for {bad_name!r}: {d_inv}")
                     self.assertEqual(d_inv.get("error"), "invalid upload filename")
@@ -701,6 +732,7 @@ class TransferAndArchiveTests(ServerCase):
 
     def test_v224_defect_upload_empty_dirs_backslash_must_not_mutate_disk(self) -> None:
         # DEF-v2.2.4-06: empty_dirs must validate every entry for backslashes before mkdir().
+        root_id = self._dir_id("/")
         for endpoint, good_name in (
             ("/_tfb/api/upload?path=/", "created_before_bad"),
             ("/?action=upload", "legacy_before_bad"),
@@ -709,7 +741,7 @@ class TransferAndArchiveTests(ServerCase):
             body, hdrs = self.multipart([
                 ("empty_dirs", None, json.dumps([good_name, "bad\\dir"]).encode("utf-8")),
             ])
-            st, rh, data = self.json_request("POST", endpoint, body, hdrs)
+            st, rh, data = self.json_request("POST", endpoint, body, {**hdrs, "X-TFB-Dest-Id": root_id})
             self.assertEqual(st, 400, f"expected 400 for {endpoint}: {data}")
             self.assertFalse(data.get("ok"))
             self.assertIn("backslash", str(data.get("error", "")).lower())
@@ -868,12 +900,17 @@ class TransferAndArchiveTests(ServerCase):
                 ).encode("ascii")
                 sock.sendall(req1)
                 raw = bytearray()
+                sent_second = False
                 while True:
-                    chunk = sock.recv(8192)
+                    try:
+                        chunk = sock.recv(8192)
+                    except (ConnectionResetError, BrokenPipeError):
+                        break
                     if not chunk:
                         break
                     raw.extend(chunk)
-                    if len(raw) > 2000 and b"\r\n\r\n" in raw:
+                    if not sent_second and len(raw) > 2000 and b"\r\n\r\n" in raw:
+                        sent_second = True
                         try:
                             sock.sendall(
                                 f"GET /_tfb/api/info HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
@@ -1120,10 +1157,11 @@ class TransferAndArchiveTests(ServerCase):
         blocker_link.symlink_to(blocker)
 
         # 1. empty_dirs dir_results: created / existing / created
+        root_id = self._dir_id("/")
         mp_dirs, mp_hdrs = self.multipart([
             ("empty_dirs", None, json.dumps(["new1", "already_dir", "new2"]).encode("utf-8")),
         ])
-        st_ed, _h, d_ed = self.json_request("POST", "/_tfb/api/upload?path=/", mp_dirs, mp_hdrs)
+        st_ed, _h, d_ed = self.json_request("POST", "/_tfb/api/upload?path=/", mp_dirs, {**mp_hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(st_ed, 200, d_ed)
         self.assertEqual(d_ed.get("created_dirs"), ["/new1", "/new2"])
         self.assertEqual(
@@ -1141,14 +1179,14 @@ class TransferAndArchiveTests(ServerCase):
                 "POST",
                 "/_tfb/api/upload?path=/&conflict=rename",
                 b"blocked",
-                {"Content-Type": "application/octet-stream", "X-TFB-Filename": fname},
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": fname, "X-TFB-Dest-Id": root_id},
             )
             self.assertEqual(st_r, 409, f"raw {fname}: {d_r}")
             self.assertEqual(d_r.get("code"), "path_conflict")
             self.assertEqual(h_r.get("connection", "").lower(), "close")
 
         mp_cf, mp_cf_hdrs = self.multipart([("files", "blocker/child.txt", b"blocked")])
-        st_mf, h_mf, d_mf = self.json_request("POST", "/_tfb/api/upload?path=/", mp_cf, mp_cf_hdrs)
+        st_mf, h_mf, d_mf = self.json_request("POST", "/_tfb/api/upload?path=/", mp_cf, {**mp_cf_hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(st_mf, 409, d_mf)
         self.assertEqual(d_mf.get("code"), "path_conflict")
         self.assertEqual(h_mf.get("connection", "").lower(), "close")
@@ -1156,7 +1194,7 @@ class TransferAndArchiveTests(ServerCase):
         mp_ed_cf, mp_ed_cf_hdrs = self.multipart([
             ("empty_dirs", None, json.dumps(["ok_dir", "blocker", "after_dir"]).encode("utf-8")),
         ])
-        st_ec, h_ec, d_ec = self.json_request("POST", "/_tfb/api/upload?path=/", mp_ed_cf, mp_ed_cf_hdrs)
+        st_ec, h_ec, d_ec = self.json_request("POST", "/_tfb/api/upload?path=/", mp_ed_cf, {**mp_ed_cf_hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(st_ec, 409, d_ec)
         self.assertEqual(d_ec.get("code"), "path_conflict")
         self.assertEqual(h_ec.get("connection", "").lower(), "close")
@@ -1168,7 +1206,7 @@ class TransferAndArchiveTests(ServerCase):
         mp_ed_sub, mp_ed_sub_hdrs = self.multipart([
             ("empty_dirs", None, json.dumps(["blocker/sub"]).encode("utf-8")),
         ])
-        st_es, _h, d_es = self.json_request("POST", "/_tfb/api/upload?path=/", mp_ed_sub, mp_ed_sub_hdrs)
+        st_es, _h, d_es = self.json_request("POST", "/_tfb/api/upload?path=/", mp_ed_sub, {**mp_ed_sub_hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(st_es, 409, d_es)
         self.assertEqual(d_es.get("code"), "path_conflict")
 
@@ -1181,7 +1219,7 @@ class TransferAndArchiveTests(ServerCase):
             ("files", "saved_ok_1.txt", b"first"),
             ("files", "blocker/fail.txt", b"second"),
         ])
-        st_p409, _h, d_p409 = self.json_request("POST", "/_tfb/api/upload?path=/", mp_p409, mp_p409_hdrs)
+        st_p409, _h, d_p409 = self.json_request("POST", "/_tfb/api/upload?path=/", mp_p409, {**mp_p409_hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(st_p409, 409, d_p409)
         self.assertEqual(d_p409.get("code"), "path_conflict")
         self.assertEqual(d_p409.get("saved"), ["/saved_ok_1.txt"])
@@ -1195,7 +1233,7 @@ class TransferAndArchiveTests(ServerCase):
             ("files", "saved_ok_2.txt", b"first2"),
             ("files", "bad\\name.txt", b"second2"),
         ])
-        st_p400, _h, d_p400 = self.json_request("POST", "/_tfb/api/upload?path=/", mp_p400, mp_p400_hdrs)
+        st_p400, _h, d_p400 = self.json_request("POST", "/_tfb/api/upload?path=/", mp_p400, {**mp_p400_hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(st_p400, 400, d_p400)
         self.assertEqual(d_p400.get("saved"), ["/saved_ok_2.txt"])
         self.assertEqual(d_p400.get("skipped"), [])
@@ -1214,6 +1252,7 @@ class TransferAndArchiveTests(ServerCase):
                 f"Host: {self.host}:{self.port}\r\n"
                 "Content-Type: application/octet-stream\r\n"
                 "X-TFB-Filename: existing.txt\r\n"
+                f"X-TFB-Dest-Id: {root_id}\r\n"
                 "Content-Length: 4096\r\n"
                 "Connection: close\r\n\r\n"
             ).encode("ascii")
@@ -1244,6 +1283,7 @@ class TransferAndArchiveTests(ServerCase):
         # DEF-v2.2.4-12: nested raw upload and nested empty_dirs into /sub broadcast only /sub/newdir and /sub/a,
         # omitting /sub so clients viewing /sub never refresh.
         (self.root / "sub").mkdir()
+        sub_id = self._dir_id("/sub")
         sock, buf = self.connect_websocket("/_tfb/ws")
         self.addCleanup(sock.close)
         self.recv_ws_frame(sock, buf)  # hello
@@ -1252,7 +1292,7 @@ class TransferAndArchiveTests(ServerCase):
             "POST",
             "/_tfb/api/upload?path=/sub&conflict=rename",
             b"hi",
-            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "newdir/hello.txt"},
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "newdir/hello.txt", "X-TFB-Dest-Id": sub_id},
         )
         self.assertEqual(st_raw, 200, d_raw)
         sock.settimeout(1.0)
@@ -1271,7 +1311,7 @@ class TransferAndArchiveTests(ServerCase):
         mp_dirs, mp_hdrs = self.multipart([
             ("empty_dirs", None, json.dumps(["a/b"]).encode("utf-8")),
         ])
-        st_mp, _h, d_mp = self.json_request("POST", "/_tfb/api/upload?path=/sub", mp_dirs, mp_hdrs)
+        st_mp, _h, d_mp = self.json_request("POST", "/_tfb/api/upload?path=/sub", mp_dirs, {**mp_hdrs, "X-TFB-Dest-Id": sub_id})
         self.assertEqual(st_mp, 200, d_mp)
         mp_paths: list[str] = []
         while True:
@@ -1293,6 +1333,7 @@ class TransferAndArchiveTests(ServerCase):
                 f"Host: {self.host}:{self.port}\r\n"
                 "Content-Type: application/octet-stream\r\n"
                 "X-TFB-Filename: early_dir/aborted.txt\r\n"
+                f"X-TFB-Dest-Id: {sub_id}\r\n"
                 "Content-Length: 4096\r\n"
                 "Connection: close\r\n\r\n"
                 "partial"
@@ -1404,6 +1445,1506 @@ class TransferAndArchiveTests(ServerCase):
         self.assertEqual(s_h200, 200)
         self.assertEqual(self.server.active_transfers, 0)
 
+    def test_v225_wave1b_a18_active_upload_staging_hidden_until_aborted(self) -> None:
+        dest_id = self._dir_id("/")
+        sock = socket.create_connection((self.host, self.port), timeout=5)
+        try:
+            req = (
+                "POST /_tfb/api/upload?path=/ HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "X-TFB-Filename: live_active.bin\r\n"
+                f"X-TFB-Dest-Id: {dest_id}\r\n"
+                "Content-Length: 200000\r\n\r\n"
+            ).encode("ascii") + (b"Q" * 1024)
+            sock.sendall(req)
 
+            deadline = time.monotonic() + 3.0
+            staging_files: list[Path] = []
+            while time.monotonic() < deadline:
+                staging_files = [p for p in self.root.iterdir() if p.name.startswith(".tfb-tmp-")]
+                if staging_files:
+                    break
+                time.sleep(0.01)
+            self.assertTrue(staging_files, "expected active staging file while upload paused mid-body")
 
+            s_lst, _h, d_lst = self.json_request("GET", "/_tfb/api/list?path=/")
+            self.assertEqual(s_lst, 200)
+            listed = {e["name"] for e in d_lst["entries"]}
+            for sf in staging_files:
+                self.assertNotIn(sf.name, listed, f"active staging file leaked into listing: {sf.name}")
+        finally:
+            sock.close()
+
+        deadline_end = time.monotonic() + 5.0
+        while self.server.active_transfers != 0 and time.monotonic() < deadline_end:
+            time.sleep(0.01)
+        self.assertEqual(self.server.active_transfers, 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_v225_wave1b_c01_download_and_raw_weak_etag_cutoff_matrix(self) -> None:
+        cutoff = 2 * 1024 * 1024
+        sizes = (
+            ("c01_2b.bin", b"AA", b"BB"),
+            ("c01_2m.bin", b"A" * cutoff, b"BB" + (b"A" * (cutoff - 2))),
+            ("c01_2m1.bin", b"A" * (cutoff + 1), b"BB" + (b"A" * (cutoff - 1))),
+        )
+        for name, initial, edited in sizes:
+            fp = self.root / name
+            fp.write_bytes(initial)
+            st0 = fp.lstat()
+            is_large = len(initial) > cutoff
+
+            for route in ("download", "raw"):
+                s_get, h_get, _b_get = self.request("GET", f"/_tfb/{route}/{name}")
+                self.assertEqual(s_get, 200, f"{route} {name}")
+                etag = h_get["etag"]
+                if is_large:
+                    self.assertTrue(etag.startswith('W/"'), f"{route} {name} expected weak ETag, got {etag}")
+                else:
+                    self.assertTrue(etag.startswith('"') and etag.endswith('"'), f"{route} {name} expected strong ETag, got {etag}")
+
+                s_hd, h_hd, b_hd = self.request("HEAD", f"/_tfb/{route}/{name}")
+                self.assertEqual(s_hd, 200)
+                self.assertEqual(b_hd, b"")
+                self.assertEqual(h_hd["etag"], etag)
+
+                # If-None-Match without Range: 304 ONLY for strong ETag
+                s_inm, _h_inm, _b_inm = self.request("GET", f"/_tfb/{route}/{name}", headers={"If-None-Match": etag})
+                self.assertEqual(s_inm, 200 if is_large else 304, f"{route} {name} INM={etag}")
+
+                # If-Match + Range: 412 for weak ETag, 206 for strong ETag
+                s_im, _h_im, _b_im = self.request(
+                    "GET", f"/_tfb/{route}/{name}", headers={"If-Match": etag, "Range": "bytes=0-1"}
+                )
+                self.assertEqual(s_im, 412 if is_large else 206, f"{route} {name} If-Match={etag}")
+
+                # If-Range + Range: 200 full body for weak ETag, 206 for strong ETag
+                s_ir, _h_ir, b_ir = self.request(
+                    "GET", f"/_tfb/{route}/{name}", headers={"If-Range": etag, "Range": "bytes=0-1"}
+                )
+                if is_large:
+                    self.assertEqual(s_ir, 200, f"{route} {name} If-Range weak must return 200 full")
+                    self.assertEqual(len(b_ir), len(initial))
+                else:
+                    self.assertEqual(s_ir, 206, f"{route} {name} If-Range strong must return 206")
+                    self.assertEqual(b_ir, b"AA")
+
+            # Same-size 2-byte in-place edit with restored timestamps
+            with open(fp, "r+b") as f_rw:
+                f_rw.write(b"BB")
+            os.utime(fp, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+
+            for route in ("download", "raw"):
+                s_inm2, _h2, b2 = self.request("GET", f"/_tfb/{route}/{name}", headers={"If-None-Match": etag})
+                self.assertEqual(s_inm2, 200, f"{route} {name} stale INM returned {s_inm2}")
+                self.assertEqual(b2[:2], b"BB")
+
+                s_im2, _h3, _b3 = self.request(
+                    "GET", f"/_tfb/{route}/{name}", headers={"If-Match": etag, "Range": "bytes=0-1"}
+                )
+                self.assertEqual(s_im2, 412, f"{route} {name} stale If-Match returned {s_im2}")
+
+                s_ir2, _h4, b4 = self.request(
+                    "GET", f"/_tfb/{route}/{name}", headers={"If-Range": etag, "Range": "bytes=0-1"}
+                )
+                self.assertEqual(s_ir2, 200, f"{route} {name} stale If-Range returned {s_ir2}")
+                self.assertEqual(len(b4), len(edited))
+                self.assertEqual(b4[:2], b"BB")
+
+    def test_v225_wave1b_a09_upload_dest_id_binding_raw_multipart_and_midflight(self) -> None:
+        dest = self.root / "d"
+        dest.mkdir()
+        orig_id = self._dir_id("/d")
+
+        # Normal child addition keeps dir_id valid
+        (dest / "existing_child.txt").write_text("ok", encoding="utf-8")
+        s_ok, _h, d_ok = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/d&conflict=rename",
+            b"one",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "f1.txt", "X-TFB-Dest-Id": orig_id},
+        )
+        self.assertEqual(s_ok, 200, d_ok)
+        self.assertEqual((dest / "f1.txt").read_bytes(), b"one")
+
+        # Replace /d before raw upload, multipart file upload, and multipart empty_dirs -> 409 dest_changed + Connection: close
+        orig_dir = self.root / "d_orig"
+        dest.rename(orig_dir)
+        dest.mkdir()
+        new_id = self._dir_id("/d")
+        self.assertNotEqual(new_id, orig_id)
+
+        st_raw, h_raw, b_raw = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/d&conflict=rename",
+            b"two",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "f2.txt", "X-TFB-Dest-Id": orig_id},
+        )
+        self.assertEqual(st_raw, 409, b_raw)
+        self.assertEqual(b_raw.get("code"), "dest_changed")
+        self.assertEqual(b_raw.get("current_dest_id"), new_id)
+        self.assertEqual(h_raw.get("connection", "").lower(), "close")
+        self.assertEqual(list(dest.iterdir()), [])
+
+        mp_f, mp_fh = self.multipart([("files", "f3.txt", b"three")])
+        st_mp, h_mp, b_mp = self.json_request("POST", "/_tfb/api/upload?path=/d", mp_f, {**mp_fh, "X-TFB-Dest-Id": orig_id})
+        self.assertEqual(st_mp, 409, b_mp)
+        self.assertEqual(b_mp.get("code"), "dest_changed")
+        self.assertEqual(h_mp.get("connection", "").lower(), "close")
+        self.assertEqual(list(dest.iterdir()), [])
+
+        mp_ed, mp_edh = self.multipart([("empty_dirs", None, json.dumps(["sub_a"]).encode("utf-8"))])
+        st_ed, h_ed, b_ed = self.json_request("POST", "/_tfb/api/upload?path=/d", mp_ed, {**mp_edh, "X-TFB-Dest-Id": orig_id})
+        self.assertEqual(st_ed, 409, b_ed)
+        self.assertEqual(b_ed.get("code"), "dest_changed")
+        self.assertEqual(h_ed.get("connection", "").lower(), "close")
+        self.assertEqual(list(dest.iterdir()), [])
+
+        # Mid-transfer destination replacement between multipart parts stops part 2
+        batch_d = self.root / "batch_d"
+        batch_d.mkdir()
+        batch_id = self._dir_id("/batch_d")
+        real_pub = BUNDLE.publish_file_no_clobber
+        swapped = {"done": False}
+
+        def _swap_after_first(tmp_p: Path, dst_p: Path, conflict: str = "rename"):
+            out = real_pub(tmp_p, dst_p, conflict=conflict)
+            if dst_p.name == "part1.txt" and not swapped["done"]:
+                swapped["done"] = True
+                batch_d.rename(self.root / "batch_d_old")
+                batch_d.mkdir()
+            return out
+
+        mp_mid, mp_midh = self.multipart([
+            ("files", "part1.txt", b"first"),
+            ("files", "part2.txt", b"second"),
+        ])
+        with mock.patch.object(BUNDLE, "publish_file_no_clobber", side_effect=_swap_after_first):
+            st_mid, h_mid, b_mid = self.json_request(
+                "POST", "/_tfb/api/upload?path=/batch_d", mp_mid, {**mp_midh, "X-TFB-Dest-Id": batch_id}
+            )
+        self.assertEqual(st_mid, 409, b_mid)
+        self.assertEqual(b_mid.get("code"), "dest_changed")
+        self.assertEqual(h_mid.get("connection", "").lower(), "close")
+        self.assertEqual(b_mid.get("saved"), ["/batch_d/part1.txt"])
+        self.assertEqual((self.root / "batch_d_old" / "part1.txt").read_bytes(), b"first")
+        self.assertEqual(list(batch_d.iterdir()), [])
+
+        # Mid-transfer raw upload replacement before commit discards staging and leaves replacement empty
+        raw_d = self.root / "raw_d"
+        raw_d.mkdir()
+        raw_id = self._dir_id("/raw_d")
+        real_fsync = BUNDLE.fsync_file_and_parent
+        raw_swapped = {"done": False}
+
+        def _swap_before_raw_commit(fd: int, parent: Path):
+            real_fsync(fd, parent)
+            if parent == raw_d and not raw_swapped["done"]:
+                raw_swapped["done"] = True
+                raw_d.rename(self.root / "raw_d_old")
+                raw_d.mkdir()
+
+        with mock.patch.object(BUNDLE, "fsync_file_and_parent", side_effect=_swap_before_raw_commit):
+            st_rm, h_rm, b_rm = self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/raw_d&conflict=rename",
+                b"late-body",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "late.txt", "X-TFB-Dest-Id": raw_id},
+            )
+        self.assertEqual(st_rm, 409, b_rm)
+        self.assertEqual(b_rm.get("code"), "dest_changed")
+        self.assertEqual(h_rm.get("connection", "").lower(), "close")
+        self.assertEqual(list(raw_d.iterdir()), [])
+        self.assertFalse((self.root / "raw_d_old" / "late.txt").exists())
+        self.assertEqual([p for p in (self.root / "raw_d_old").iterdir() if not p.name.startswith(".tfb-tmp-")], [])
+
+    def test_v225_defect_01_upload_whitespace_segments_must_return_400_all_channels(self) -> None:
+        # DEF-v2.2.5-01: multipart file parts returning destination=None from safe_upload_target()
+        # (e.g., leading/trailing whitespace segments) are silently drained to NullWriter with HTTP 200,
+        # and empty_dirs validates whitespace entries too late (after creating earlier dirs) with HTTP 200.
+        import shutil
+
+        root_id = self._dir_id("/")
+        boundary = "WSBOUND"
+        rfc_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="files"; filename="safe.txt"; '
+            "filename*=UTF-8''%20spaced.txt%20\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n"
+            "bad\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        rfc_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}", "X-TFB-Dest-Id": root_id}
+        failures: list[str] = []
+
+        def _check(label: str, st: int, rh: dict[str, str], data: dict[str, object]) -> None:
+            if st != 400:
+                failures.append(f"{label}: expected status 400, got {st} ({data})")
+            elif rh.get("connection", "").lower() != "close":
+                failures.append(f"{label}: expected Connection: close, got {rh.get('connection')!r}")
+            stray = sorted(p.name for p in self.root.iterdir())
+            if stray:
+                failures.append(f"{label}: mutated root entries {stray}")
+                for child in list(self.root.iterdir()):
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+
+        # Raw upload baseline (should already return 400)
+        for endpoint in ("/_tfb/api/upload?path=/", "/?action=upload"):
+            for bad_name in (" spaced.txt ", "sub /a.txt"):
+                st, rh, data = self.json_request(
+                    "POST",
+                    endpoint,
+                    b"bad",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": bad_name, "X-TFB-Dest-Id": root_id},
+                )
+                _check(f"raw {endpoint} {bad_name!r}", st, rh, data)
+
+        # Multipart file parts (filename and RFC 5987 filename*) across API + legacy
+        for endpoint in ("/_tfb/api/upload?path=/", "/?action=upload"):
+            for bad_name in (" spaced.txt ", "sub /a.txt"):
+                mp_body, mp_hdrs = self.multipart([("files", bad_name, b"bad")])
+                st, rh, data = self.json_request("POST", endpoint, mp_body, {**mp_hdrs, "X-TFB-Dest-Id": root_id})
+                _check(f"multipart file {endpoint} {bad_name!r}", st, rh, data)
+
+            st_r, rh_r, d_r = self.json_request("POST", endpoint, rfc_body, rfc_hdrs)
+            _check(f"multipart RFC5987 {endpoint}", st_r, rh_r, d_r)
+
+        # Multipart empty_dirs must reject whitespace segment with 400 BEFORE creating good_dir
+        for endpoint in ("/_tfb/api/upload?path=/", "/?action=upload"):
+            mp_dir, mp_dir_h = self.multipart([
+                ("empty_dirs", None, json.dumps(["good_dir", " spaced "]).encode("utf-8")),
+            ])
+            st_d, rh_d, d_d = self.json_request("POST", endpoint, mp_dir, {**mp_dir_h, "X-TFB-Dest-Id": root_id})
+            if (self.root / "good_dir").exists():
+                failures.append(f"empty_dirs {endpoint}: created good_dir before rejecting whitespace")
+            _check(f"empty_dirs {endpoint}", st_d, rh_d, d_d)
+
+        self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_v225_wave1d_a09_strict_upload_dest_id_428_precedence_and_zero_side_effects(self) -> None:
+        existing = self.root / "existing.txt"
+        existing.write_bytes(b"keep-orig")
+        blocker = self.root / "blocker"
+        blocker.write_bytes(b"not-a-dir")
+        sym_file = self.root / "sym_to_file"
+        sym_file.symlink_to(blocker)
+        upload_dir = self.root / "upload_dir"
+        upload_dir.mkdir()
+
+        def _assert_close_status(label: str, url: str, body, hdrs, exp_status: int, exp_code: str | None = None):
+            st, rh, data = self.json_request("POST", url, body, hdrs)
+            self.assertEqual(st, exp_status, f"{label} expected {exp_status}, got {st}: {data}")
+            if exp_code is not None:
+                self.assertEqual(data.get("code"), exp_code, f"{label}: {data}")
+            self.assertEqual(rh.get("connection", "").lower(), "close", f"{label} missing Connection: close: {rh}")
+            return data
+
+        # ---- 1. Raw single-file upload (API + legacy) ----
+        for ep in ("/_tfb/api/upload?path=/", "/?action=upload"):
+            for label, extra_hdrs in (("missing", {}), ("blank", {"X-TFB-Dest-Id": "   "})):
+                _assert_close_status(
+                    f"raw {ep} {label}",
+                    ep,
+                    b"nope",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": "fresh.txt", **extra_hdrs},
+                    428,
+                    "precondition_required",
+                )
+            # Nested path must NOT mkdir before 428
+            _assert_close_status(
+                f"raw {ep} nested no mkdir",
+                ep,
+                b"nope",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "never_mk/sub/a.txt"},
+                428,
+                "precondition_required",
+            )
+            self.assertFalse((self.root / "never_mk").exists())
+
+            # conflict=skip on existing file must return 428 BEFORE skipping
+            skip_ep = ep.replace("path=/", "path=/&conflict=skip") if "path=/" in ep else ep + "&conflict=skip"
+            _assert_close_status(
+                f"raw {ep} conflict=skip",
+                skip_ep,
+                b"nope",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "existing.txt"},
+                428,
+                "precondition_required",
+            )
+            self.assertEqual(existing.read_bytes(), b"keep-orig")
+
+            # Structural 400 checks run BEFORE 428
+            for bad_name in ("a\\b.txt", " pad.txt ", "sub /a.txt", ".."):
+                _assert_close_status(
+                    f"raw {ep} bad={bad_name!r}",
+                    ep,
+                    b"bad",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": bad_name},
+                    400,
+                )
+
+            # Read-only ancestor 409 path_conflict runs BEFORE 428 with zero mkdir
+            for blocked_name in ("blocker/sub/a.txt", "sym_to_file/a.txt"):
+                _assert_close_status(
+                    f"raw {ep} blocked={blocked_name!r}",
+                    ep,
+                    b"bad",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": blocked_name},
+                    409,
+                    "path_conflict",
+                )
+
+            # Mismatched X-TFB-Dest-Id returns 409 dest_changed
+            _assert_close_status(
+                f"raw {ep} wrong dest_id",
+                ep,
+                b"bad",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "fresh.txt", "X-TFB-Dest-Id": "d1:0:0"},
+                409,
+                "dest_changed",
+            )
+
+        # Target path checks (400 file target, 404 missing dir, 403 escape) before 428
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/existing.txt",
+                b"x",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"},
+            )[0],
+            400,
+        )
+        self.assertEqual(
+            self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/missing_dir",
+                b"x",
+                {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"},
+            )[0],
+            404,
+        )
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as out_tmp:
+            esc_dir = self.root / "esc_dir"
+            esc_dir.symlink_to(Path(out_tmp).resolve())
+            self.assertEqual(
+                self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/esc_dir",
+                    b"x",
+                    {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"},
+                )[0],
+                403,
+            )
+            esc_dir.unlink()
+
+        # ---- 2. Multipart upload (API + legacy) ----
+        mp_file, mp_fh = self.multipart([("files", "mp_fresh.txt", b"hello")])
+        mp_skip, mp_sh = self.multipart([("files", "existing.txt", b"overwrite")])
+        mp_empty_dir, mp_edh = self.multipart([("empty_dirs", None, json.dumps(["never_empty_dir"]).encode("utf-8"))])
+        mp_dummy, mp_dh = self.multipart([("note", None, b"just text")])
+
+        for ep in ("/_tfb/api/upload?path=/", "/?action=upload"):
+            for label, extra_hdrs in (("missing", {}), ("blank", {"X-TFB-Dest-Id": "   "})):
+                d_mp = _assert_close_status(f"mp file {ep} {label}", ep, mp_file, {**mp_fh, **extra_hdrs}, 428, "precondition_required")
+                self.assertEqual(d_mp.get("saved"), [])
+                self.assertEqual(d_mp.get("skipped"), [])
+                self.assertEqual(d_mp.get("created_dirs"), [])
+                self.assertEqual(d_mp.get("dir_results"), [])
+                self.assertEqual(d_mp.get("count"), 0)
+
+            skip_ep = ep.replace("path=/", "path=/&conflict=skip") if "path=/" in ep else ep + "&conflict=skip"
+            _assert_close_status(f"mp skip {ep}", skip_ep, mp_skip, mp_sh, 428, "precondition_required")
+            self.assertEqual(existing.read_bytes(), b"keep-orig")
+
+            d_ed = _assert_close_status(f"mp empty_dirs {ep}", ep, mp_empty_dir, mp_edh, 428, "precondition_required")
+            self.assertEqual(d_ed.get("dir_results"), [])
+            self.assertEqual(d_ed.get("created_dirs"), [])
+            self.assertFalse((self.root / "never_empty_dir").exists())
+
+            _assert_close_status(f"mp dummy {ep}", ep, mp_dummy, mp_dh, 428, "precondition_required")
+
+            # Structural 400 checks before 428
+            self.assertEqual(
+                self.json_request("POST", ep, b"x", {"Content-Type": "multipart/form-data"})[0],
+                400,
+            )
+            self.assertEqual(
+                self.json_request("POST", ep, b"", {"Content-Type": "multipart/form-data; boundary=EMPTYB"})[0],
+                400,
+            )
+            self.assertEqual(
+                self.json_request("POST", ep, b"not-a-boundary", {"Content-Type": "multipart/form-data; boundary=BADB"})[0],
+                400,
+            )
+            for bad_dirs in (["bad\\dir"], [" pad "]):
+                bd, bdh = self.multipart([("empty_dirs", None, json.dumps(bad_dirs).encode("utf-8"))])
+                self.assertEqual(self.json_request("POST", ep, bd, bdh)[0], 400, (ep, bad_dirs))
+            for bad_fname in ("bad\\f.txt", " pad.txt "):
+                bf, bfh = self.multipart([("files", bad_fname, b"x")])
+                self.assertEqual(self.json_request("POST", ep, bf, bfh)[0], 400, (ep, bad_fname))
+
+        # Verify zero stray files/dirs were created anywhere in root
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["blocker", "existing.txt", "sym_to_file", "upload_dir"])
+
+        # Post-428 recovery succeeds when valid X-TFB-Dest-Id is supplied
+        up_id = self._dir_id("/upload_dir")
+        st_ok, _h, d_ok = self.json_request(
+            "POST",
+            "/_tfb/api/upload?path=/upload_dir",
+            b"recovered-bytes",
+            {"Content-Type": "application/octet-stream", "X-TFB-Filename": "ok.txt", "X-TFB-Dest-Id": up_id},
+        )
+        self.assertEqual(st_ok, 200, d_ok)
+        self.assertEqual((upload_dir / "ok.txt").read_bytes(), b"recovered-bytes")
+
+    @staticmethod
+    def _decode_chunked_lenient(raw: bytes) -> tuple[bytes, bool]:
+        """Decode HTTP/1.1 chunked bytes; return (decoded_payload, saw_terminating_zero_chunk)."""
+        out = bytearray()
+        pos = 0
+        total = len(raw)
+        while pos < total:
+            line_end = raw.find(b"\r\n", pos)
+            if line_end < 0:
+                return bytes(out), False
+            size_tok = raw[pos:line_end].split(b";", 1)[0].strip()
+            try:
+                size = int(size_tok, 16)
+            except ValueError:
+                return bytes(out), False
+            pos = line_end + 2
+            if size == 0:
+                return bytes(out), True
+            avail = min(size, total - pos)
+            out.extend(raw[pos : pos + avail])
+            if avail < size:
+                return bytes(out), False
+            pos += size
+            if raw[pos : pos + 2] != b"\r\n":
+                return bytes(out), False
+            pos += 2
+        return bytes(out), False
+
+    def _raw_stream_and_trigger(
+        self,
+        raw_request: bytes,
+        trigger_after_bytes: int,
+        trigger_fn,
+        *,
+        timeout: float = 30.0,
+    ) -> tuple[int, dict[str, str], bytes, bool]:
+        sock = socket.create_connection((self.host, self.port), timeout=timeout)
+        sock.settimeout(timeout)
+        try:
+            sock.sendall(raw_request)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if b"\r\n\r\n" not in buf:
+                raise AssertionError(f"incomplete HTTP response headers: {bytes(buf[:200])!r}")
+            sep = buf.index(b"\r\n\r\n")
+            head = bytes(buf[:sep]).decode("latin-1")
+            body = bytearray(buf[sep + 4 :])
+            lines = head.split("\r\n")
+            status = int(lines[0].split(" ", 2)[1])
+            hdrs: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            triggered = False
+            if trigger_fn is not None and len(body) >= trigger_after_bytes:
+                trigger_fn()
+                triggered = True
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if not triggered and trigger_fn is not None and len(body) >= trigger_after_bytes:
+                    trigger_fn()
+                    triggered = True
+            return status, hdrs, bytes(body), triggered
+        finally:
+            sock.close()
+
+    def test_v225_wave3_a14_archive_special_files_refusal_and_empty_dirs(self) -> None:
+        from pathlib import Path
+
+        # 1. Standalone FIFO, FIFO-only dir, mixed dir with nested FIFO
+        fifo_solo = self.root / "solo.fifo"
+        os.mkfifo(fifo_solo)
+        fifo_only_dir = self.root / "fifo_only"
+        fifo_only_dir.mkdir()
+        os.mkfifo(fifo_only_dir / "pipe.fifo")
+        mixed_dir = self.root / "mixed_dir"
+        (mixed_dir / "sub").mkdir(parents=True)
+        (mixed_dir / "ok.txt").write_bytes(b"ok-bytes")
+        os.mkfifo(mixed_dir / "sub" / "nested.fifo")
+
+        # 2. UNIX domain socket (sun_path < 100 bytes)
+        sock_dir = self.root / "sock_dir"
+        sock_dir.mkdir()
+        sock_path = sock_dir / "svc.sock"
+        if len(str(sock_path).encode("utf-8")) < 100:
+            usock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                usock.bind(str(sock_path))
+            finally:
+                usock.close()
+        else:
+            self.fail(f"unexpectedly long socket path: {sock_path}")
+
+        # 3. Empty dirs after filtering: symlink-only, active-staging-only, nested outer/inner/ symlink-only
+        ext_target = self.root / "regular_target.txt"
+        ext_target.write_bytes(b"target")
+        sym_only = self.root / "sym_only"
+        sym_only.mkdir()
+        (sym_only / "link_to_file").symlink_to(ext_target)
+
+        staging_only = self.root / "staging_only"
+        staging_only.mkdir()
+        st_file = staging_only / ".tfb-tmp-active-1"
+        st_fd = os.open(str(st_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        st_ino = BUNDLE.register_staging_inode(st_file, os.fstat(st_fd))
+        os.close(st_fd)
+        self.addCleanup(lambda: (BUNDLE.unregister_staging_path(st_file, st_ino), st_file.unlink(missing_ok=True)))
+
+        nested_sym = self.root / "outer" / "inner"
+        nested_sym.mkdir(parents=True)
+        (nested_sym / "only_sym").symlink_to(ext_target)
+
+        # Verify special-file refusals across GET, HEAD, POST for zip, tar, tar.gz without hanging
+        cases = [
+            ("/solo.fifo", "solo.fifo"),
+            ("/fifo_only", "fifo_only/pipe.fifo"),
+            ("/mixed_dir", "mixed_dir/sub/nested.fifo"),
+            ("/sock_dir", "sock_dir/svc.sock"),
+        ]
+        for rel, expected_member in cases:
+            for fmt, comp in (("zip", 0), ("tar", 0), ("tar", 1)):
+                st_g, _h, body_g = self.request("GET", f"/_tfb/archive{rel}?format={fmt}&compress={comp}")
+                self.assertEqual(st_g, 403, (rel, fmt, comp))
+                self.assertIn(b"Unsupported archive member", body_g, (rel, fmt, comp))
+
+                st_h, _hh, body_h = self.request("HEAD", f"/_tfb/archive{rel}?format={fmt}&compress={comp}")
+                self.assertEqual(st_h, 403, (rel, fmt, comp))
+                self.assertEqual(body_h, b"", (rel, fmt, comp))
+
+                st_p, _hp, d_p = self.json_request(
+                    "POST",
+                    "/_tfb/api/archive",
+                    {"paths": [rel], "format": fmt, "compress": bool(comp)},
+                )
+                self.assertEqual(st_p, 403, (rel, fmt, comp, d_p))
+                self.assertIs(d_p.get("ok"), False, d_p)
+                self.assertEqual(d_p.get("code"), "unsupported_archive_member", d_p)
+                self.assertIn(expected_member, d_p.get("unsupported_entries", []), (rel, d_p))
+
+        # Verify empty dir preservation after symlink/staging filtering across ZIP, TAR, TAR.GZ
+        for rel, expected_dir in (
+            ("/sym_only", "sym_only"),
+            ("/staging_only", "staging_only"),
+            ("/outer", "outer/inner"),
+        ):
+            st_z, _hz, bz = self.request("GET", f"/_tfb/archive{rel}?format=zip")
+            self.assertEqual(st_z, 200, rel)
+            with zipfile.ZipFile(io.BytesIO(bz), "r") as zf:
+                names = zf.namelist()
+            self.assertIn(expected_dir + "/", names, (rel, names))
+            self.assertFalse(any(".tfb-tmp-active-1" in n for n in names), names)
+
+            for comp, mode in ((0, "r:"), (1, "r:gz")):
+                st_t, _ht, bt = self.request("GET", f"/_tfb/archive{rel}?format=tar&compress={comp}")
+                self.assertEqual(st_t, 200, (rel, comp))
+                with tarfile.open(fileobj=io.BytesIO(bt), mode=mode) as tf:
+                    t_names = [m.name.rstrip("/") for m in tf.getmembers()]
+                    t_dirs = [m.name.rstrip("/") for m in tf.getmembers() if m.isdir()]
+                self.assertIn(expected_dir, t_dirs, (rel, comp, t_names))
+                self.assertFalse(any(".tfb-tmp-active-1" in n for n in t_names), t_names)
+
+        # Unreadable 0o000 regular file (when non-root) returns 403 WITHOUT unsupported_archive_member code
+        if os.geteuid() != 0:
+            unr = self.root / "unreadable.txt"
+            unr.write_bytes(b"secret")
+            os.chmod(unr, 0o000)
+            try:
+                st_u, _hu, d_u = self.json_request("POST", "/_tfb/api/archive", {"paths": ["/unreadable.txt"], "format": "zip"})
+            finally:
+                os.chmod(unr, 0o600)
+            self.assertEqual(st_u, 403, d_u)
+            self.assertNotEqual(d_u.get("code"), "unsupported_archive_member", d_u)
+
+        # Unit check: 6 FIFOs include all 6 entries and (+1 more) preview truncation
+        six_dir = self.root / "six_fifos"
+        six_dir.mkdir()
+        for i in range(6):
+            os.mkfifo(six_dir / f"p{i}.fifo")
+        with self.assertRaises(BUNDLE.ArchiveUnsupportedMemberError) as ctx_6:
+            BUNDLE.preflight_archive_items(self.root, [six_dir])
+        self.assertEqual(len(ctx_6.exception.unsupported_entries), 6)
+        self.assertIn("(+1 more)", str(ctx_6.exception))
+
+    def test_v225_wave3_a07_unmodified_server_streamed_archive_rewrite_and_coarse_sha(self) -> None:
+        import hashlib
+        import random
+
+        size_16m = 16 * 1024 * 1024
+        # Incompressible deterministic pseudo-random 16 MiB A and B so DEFLATE/gzip exceed 256 KiB
+        data_a = random.Random(42).randbytes(size_16m)
+        data_b = random.Random(43).randbytes(size_16m)
+        self.assertEqual(len(data_a), size_16m)
+        self.assertEqual(len(data_b), size_16m)
+
+        # 1. Positive control: stable 16 MiB A + 0-byte file in ZIP (stored & deflated), TAR, TAR.GZ
+        stable_p = self.root / "stable.bin"
+        stable_p.write_bytes(data_a)
+        empty_p = self.root / "empty.bin"
+        empty_p.write_bytes(b"")
+        for fmt, comp in (("zip", 0), ("zip", 1), ("tar", 0), ("tar", 1)):
+            st, _h, body = self.request(
+                "POST",
+                "/_tfb/api/archive",
+                body=json.dumps({"paths": ["/stable.bin", "/empty.bin"], "format": fmt, "compress": bool(comp)}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-TFB-Action": "1"},
+            )
+            self.assertEqual(st, 200, (fmt, comp))
+            if fmt == "zip":
+                with zipfile.ZipFile(io.BytesIO(body), "r") as zf:
+                    self.assertEqual(zf.read("stable.bin"), data_a)
+                    self.assertEqual(zf.read("empty.bin"), b"")
+            else:
+                mode = "r:gz" if comp else "r:"
+                with tarfile.open(fileobj=io.BytesIO(body), mode=mode) as tf:
+                    self.assertEqual(tf.extractfile("stable.bin").read(), data_a)
+                    self.assertEqual(tf.extractfile("empty.bin").read(), b"")
+
+        # 2. Unmodified-server mid-stream in-place rewrite across ZIP stored, ZIP deflated, TAR, TAR.GZ
+        live_p = self.root / "live.bin"
+        for fmt, comp in (("zip", 0), ("zip", 1), ("tar", 0), ("tar", 1)):
+            live_p.write_bytes(data_a)
+
+            def _rewrite_inplace() -> None:
+                with live_p.open("r+b") as fh:
+                    fh.seek(0)
+                    fh.write(data_b)
+                    fh.flush()
+
+            req = (
+                f"GET /_tfb/archive/live.bin?format={fmt}&compress={comp} HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st, hdrs, raw_body, triggered = self._raw_stream_and_trigger(req, 256 * 1024, _rewrite_inplace)
+            self.assertEqual(st, 200, (fmt, comp))
+            self.assertTrue(triggered, f"rewrite did not trigger for {(fmt, comp)}")
+            self.assertEqual(hdrs.get("transfer-encoding", "").lower(), "chunked")
+            decoded, saw_zero = self._decode_chunked_lenient(raw_body)
+            self.assertFalse(saw_zero, f"A07 {(fmt, comp)}: server emitted chunked 0 terminator after mid-stream rewrite")
+            if fmt == "zip":
+                with self.assertRaises(zipfile.BadZipFile, msg=f"A07 {(fmt, comp)}: invalid archive must fail ZipFile"):
+                    with zipfile.ZipFile(io.BytesIO(decoded), "r") as zf:
+                        zf.read("live.bin")
+            else:
+                mode = "r:gz" if comp else "r:"
+                with self.assertRaises((tarfile.ReadError, EOFError, OSError), msg=f"A07 {(fmt, comp)}: invalid TAR must fail"):
+                    with tarfile.open(fileobj=io.BytesIO(decoded), mode=mode) as tf:
+                        for m in tf.getmembers():
+                            tf.extractfile(m).read()
+
+        # 3. Atomic pathname replacement during streaming ZIP and TAR
+        tmp_b = self.root / "replace_src.bin"
+        for fmt in ("zip", "tar"):
+            live_p.write_bytes(data_a)
+            tmp_b.write_bytes(data_b)
+
+            def _atomic_replace() -> None:
+                os.replace(tmp_b, live_p)
+
+            req = (
+                f"GET /_tfb/archive/live.bin?format={fmt}&compress=0 HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st, _hdrs, raw_body, triggered = self._raw_stream_and_trigger(req, 256 * 1024, _atomic_replace)
+            self.assertEqual(st, 200, fmt)
+            self.assertTrue(triggered, fmt)
+            _decoded, saw_zero = self._decode_chunked_lenient(raw_body)
+            self.assertFalse(saw_zero, f"A07 atomic replace {fmt}: expected aborted stream without 0 terminator")
+
+        # 4. Preflight-to-open drift aborts via _archive_open_check
+        drift_p = self.root / "drift.bin"
+        drift_p.write_bytes(b"orig-preflight")
+        plan = BUNDLE.preflight_archive_items(self.root, [drift_p])
+        drift_p.write_bytes(b"changed-before-open!")
+        with drift_p.open("rb") as fh:
+            with self.assertRaises(OSError):
+                BUNDLE._archive_open_check(fh, drift_p, "drift.bin", plan.stat_sigs)
+
+        # 5. Coarse-timestamp <= 2 MiB same-stat rewrite caught by second-pass SHA-256 in _archive_verify_member
+        coarse_p = self.root / "coarse_arc.bin"
+        coarse_p.write_bytes(b"AAAA-1111")
+        with coarse_p.open("r+b") as fh:
+            st0 = os.fstat(fh.fileno())
+            sig0 = BUNDLE._archive_stat_sig(st0)
+            h = hashlib.sha256(b"AAAA-1111")
+            fh.seek(0)
+            fh.write(b"BBBB-2222")
+            fh.flush()
+            same_st = st0
+            with (
+                mock.patch.object(os, "fstat", return_value=same_st),
+                mock.patch.object(type(coarse_p), "stat", return_value=same_st),
+            ):
+                with self.assertRaises(OSError):
+                    BUNDLE._archive_verify_member(fh, coarse_p, sig0, "coarse_arc.bin", h, coarse=True)
+
+    def test_v225_wave3_a08_unmodified_server_download_coherence_and_snapshot(self) -> None:
+        import hashlib
+
+        size_16m = 16 * 1024 * 1024
+        seed_a = b"".join(hashlib.sha256(f"DA-{i}".encode()).digest() for i in range(256))
+        seed_b = b"".join(hashlib.sha256(f"DB-{i}".encode()).digest() for i in range(256))
+        data_a = seed_a * (size_16m // len(seed_a))
+        data_b = seed_b * (size_16m // len(seed_b))
+
+        # 1. > 2 MiB (16 MiB): weak W/ ETag, If-Match 412, If-Range+Range 200 full, unmodified-server mid-stream rewrite aborts short
+        big_p = self.root / "big.bin"
+        big_p.write_bytes(data_a)
+        st_hd, h_hd, _ = self.request("HEAD", "/_tfb/download/big.bin")
+        self.assertEqual(st_hd, 200)
+        weak_etag = h_hd.get("etag", "")
+        self.assertTrue(weak_etag.startswith('W/"'), weak_etag)
+
+        st_im, _h_im, _ = self.request("GET", "/_tfb/download/big.bin", headers={"If-Match": weak_etag, "Range": "bytes=1048576-"})
+        self.assertEqual(st_im, 412)
+        st_ir, _h_ir, b_ir = self.request("GET", "/_tfb/download/big.bin", headers={"If-Range": weak_etag, "Range": "bytes=1048576-"})
+        self.assertEqual(st_ir, 200)
+        self.assertEqual(len(b_ir), size_16m)
+
+        for label, extra_hdr in (("range", "Range: bytes=1048576-\r\n"), ("full", "")):
+            big_p.write_bytes(data_a)
+
+            def _rewrite_big() -> None:
+                with big_p.open("r+b") as fh:
+                    fh.seek(0)
+                    fh.write(data_b)
+                    fh.flush()
+
+            req = (
+                f"GET /_tfb/download/big.bin HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"{extra_hdr}"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st, hdrs, raw_body, triggered = self._raw_stream_and_trigger(req, 256 * 1024, _rewrite_big)
+            expected_len = int(hdrs["content-length"])
+            self.assertEqual(st, 206 if extra_hdr else 200, label)
+            self.assertTrue(triggered, label)
+            self.assertLess(len(raw_body), expected_len, f"A08 {label}: server delivered full Content-Length after mid-stream rewrite")
+
+        # 2. <= 2 MiB (512 KiB): pinned If-Match & If-Range in-memory snapshot survives concurrent rewrite
+        small_a = data_a[: 512 * 1024]
+        small_b = data_b[: 512 * 1024]
+        small_p = self.root / "small.bin"
+        strong_etag = ""
+
+        real_send = BUNDLE.FileBrowserHandler.send_response
+        for cond_hdr in ("If-Match", "If-Range"):
+            small_p.write_bytes(small_a)
+            st_sh, h_sh, _ = self.request("HEAD", "/_tfb/download/small.bin")
+            self.assertEqual(st_sh, 200)
+            strong_etag = h_sh.get("etag", "")
+            self.assertTrue(strong_etag.startswith('"') and strong_etag.endswith('"'), strong_etag)
+            swapped = {"done": False}
+
+            def _swap_after_headers(handler_self, code, message=None):
+                if not swapped["done"] and code == 206:
+                    swapped["done"] = True
+                    with small_p.open("r+b") as fh:
+                        fh.seek(0)
+                        fh.write(small_b)
+                        fh.flush()
+                return real_send(handler_self, code, message)
+
+            with mock.patch.object(BUNDLE.FileBrowserHandler, "send_response", _swap_after_headers):
+                st_p, h_p, b_p = self.request(
+                    "GET",
+                    "/_tfb/download/small.bin",
+                    headers={cond_hdr: strong_etag, "Range": "bytes=131072-524287"},
+                )
+            self.assertEqual(st_p, 206, cond_hdr)
+            self.assertTrue(swapped["done"], cond_hdr)
+            self.assertEqual(h_p.get("etag"), strong_etag, cond_hdr)
+            self.assertEqual(b_p, small_a[131072:524288], cond_hdr)
+
+        # Snapshot mismatch (compute_open_file_sha256 stable=False) falls back to weak W/ ETag
+        real_sha = BUNDLE.compute_open_file_sha256
+
+        def _unstable_sha(fobj, chunk_size=512 * 1024):
+            digest, st2, _ok = real_sha(fobj, chunk_size=chunk_size)
+            return digest, st2, False
+
+        with mock.patch.object(BUNDLE, "compute_open_file_sha256", _unstable_sha):
+            st_u1, h_u1, _ = self.request("GET", "/_tfb/download/small.bin", headers={"If-Match": strong_etag})
+            st_u2, h_u2, b_u2 = self.request(
+                "GET",
+                "/_tfb/download/small.bin",
+                headers={"If-Range": strong_etag, "Range": "bytes=0-15"},
+            )
+        self.assertEqual(st_u1, 412)
+        self.assertTrue(h_u1.get("etag", "").startswith('W/"'))
+        self.assertEqual(st_u2, 200)
+        self.assertTrue(h_u2.get("etag", "").startswith('W/"'))
+        self.assertEqual(len(b_u2), len(small_a))
+
+        # 4. Coarse-timestamp <= 2 MiB final-byte holdback + partial sendfile fallback (Historical 21)
+        class _DummyHandler:
+            cfg = BUNDLE.ServerConfig(root=self.root, bind="127.0.0.1", port=0, chunk_size=64 * 1024)
+            connection = mock.Mock()
+            connection.fileno.return_value = 999
+
+            def __init__(self) -> None:
+                self.wfile = io.BytesIO()
+
+        # Final-byte holdback blocks last byte on coarse SHA mismatch
+        cb_p = self.root / "coarse_dl.bin"
+        cb_p.write_bytes(b"0123456789ABCDEF")
+        dummy = _DummyHandler()
+        with cb_p.open("rb") as f_cb:
+            st_cb = os.fstat(f_cb.fileno())
+            with mock.patch.object(os, "sendfile", side_effect=OSError("no sendfile")):
+                with self.assertRaises(BUNDLE._HttpTransferModifiedError):
+                    BUNDLE._HttpTransferMixin._stream_open_file(
+                        dummy, f_cb, 0, 16, expected_st=st_cb, expected_sha="0" * 64
+                    )
+        self.assertEqual(dummy.wfile.getvalue(), b"0123456789ABCDE")
+        self.assertEqual(len(dummy.wfile.getvalue()), 15)
+
+        # Partial os.sendfile fallback resumes from exact unsent offset without repeating prefix
+        sf_p = self.root / "sf_fallback.bin"
+        sf_payload = bytes(range(256)) * 64  # 16 KiB
+        sf_p.write_bytes(sf_payload)
+        sf_calls: list[tuple[int, int]] = []
+
+        def _partial_sendfile(out_fd, in_fd, offset, count):
+            sf_calls.append((offset, count))
+            if len(sf_calls) == 1:
+                os.lseek(in_fd, offset, os.SEEK_SET)
+                dummy2.wfile.write(os.read(in_fd, 4096))
+                return 4096
+            raise OSError("sendfile interrupted")
+
+        dummy2 = _DummyHandler()
+        with sf_p.open("rb") as f_sf:
+            st_sf = os.fstat(f_sf.fileno())
+            with mock.patch.object(os, "sendfile", side_effect=_partial_sendfile):
+                BUNDLE._HttpTransferMixin._stream_open_file(
+                    dummy2, f_sf, 0, len(sf_payload), expected_st=st_sf, expected_sha=None
+                )
+        self.assertEqual(dummy2.wfile.getvalue(), sf_payload)
+        self.assertEqual(sf_calls[1][0], 4096)
+
+    def test_v225_wave3_a12_multipart_per_part_accounting_all_positions_and_legacy(self) -> None:
+        from pathlib import Path
+
+        root_id = self._dir_id("/")
+        real_target = self.root / "real_target.txt"
+        real_target.write_bytes(b"KEEP-LINK-TARGET")
+        link_p = self.root / "link.txt"
+        link_p.symlink_to(real_target)
+        sym_dir = self.root / "sym_d"
+        sym_dir.symlink_to(real_target)
+        blocker = self.root / "blocker_f"
+        blocker.write_bytes(b"BLOCKER")
+        hl1 = self.root / "hl1.txt"
+        hl2 = self.root / "hl2.txt"
+        hl1.write_bytes(b"HARDLINK-DATA")
+        os.link(hl1, hl2)
+
+        endpoints = ("/_tfb/api/upload?path=/", "/?action=upload")
+        for idx_ep, ep in enumerate(endpoints):
+            hdr_base = {"X-TFB-Dest-Id": root_id}
+
+            # 1. Happy path
+            body_ok, h_ok = self.multipart([
+                ("files", f"hp_{idx_ep}_a.txt", b"aaa"),
+                ("files", f"hp_{idx_ep}_b.txt", b"bbb"),
+            ])
+            st, _rh, d = self.json_request("POST", ep, body_ok, {**h_ok, **hdr_base})
+            self.assertEqual(st, 200, (ep, d))
+            self.assertIs(d["ok"], True)
+            self.assertEqual(d["failed"], [])
+            self.assertEqual(d["submitted_count"], 2)
+            self.assertEqual([r["status"] for r in d["results"]], ["saved", "saved"])
+
+            # 2. Symlink target in LAST, FIRST, and MIDDLE positions
+            tag = f"ep{idx_ep}"
+            pos_cases = [
+                ("last", [(f"{tag}_last_g.txt", b"g"), ("link.txt", b"evil")], ["saved", "failed"], [f"/{tag}_last_g.txt"]),
+                ("first", [("link.txt", b"evil"), (f"{tag}_first_b.txt", b"b"), (f"{tag}_first_c.txt", b"c")], ["failed", "unattempted", "unattempted"], []),
+                ("mid", [(f"{tag}_mid_a.txt", b"a"), ("link.txt", b"evil"), (f"{tag}_mid_c.txt", b"c")], ["saved", "failed", "unattempted"], [f"/{tag}_mid_a.txt"]),
+            ]
+            for pos_name, parts, expected_statuses, expected_saved in pos_cases:
+                mp_body, mp_hdr = self.multipart([("files", fn, data) for fn, data in parts])
+                st, rh, d = self.json_request("POST", ep, mp_body, {**mp_hdr, **hdr_base})
+                self.assertEqual(st, 400, (ep, pos_name, d))
+                self.assertEqual(rh.get("connection", "").lower(), "close", (ep, pos_name))
+                self.assertEqual(d.get("code"), "invalid_upload_target", d)
+                self.assertEqual(d["saved"], expected_saved, (ep, pos_name, d))
+                self.assertEqual(d["failed"], ["link.txt"], (ep, pos_name, d))
+                self.assertEqual(d["submitted_count"], len(parts), (ep, pos_name, d))
+                self.assertEqual([r["status"] for r in d["results"]], expected_statuses, (ep, pos_name, d))
+                self.assertTrue(link_p.is_symlink())
+                self.assertEqual(real_target.read_bytes(), b"KEEP-LINK-TARGET")
+            self.assertFalse((self.root / f"{tag}_first_b.txt").exists())
+            self.assertFalse((self.root / f"{tag}_first_c.txt").exists())
+            self.assertFalse((self.root / f"{tag}_mid_c.txt").exists())
+
+            # 3. empty_dirs invalid/symlink entry + trailing file part
+            ed_body, ed_hdr = self.multipart([
+                ("empty_dirs", None, json.dumps([f"{tag}_ok_d", "sym_d", f"{tag}_skip_d"]).encode("utf-8")),
+                ("files", f"{tag}_trail.txt", b"trail"),
+            ])
+            st_ed, rh_ed, d_ed = self.json_request("POST", ep, ed_body, {**ed_hdr, **hdr_base})
+            self.assertEqual(st_ed, 400, (ep, d_ed))
+            self.assertEqual(rh_ed.get("connection", "").lower(), "close")
+            self.assertEqual(d_ed.get("code"), "invalid_upload_target", d_ed)
+            self.assertEqual([r["status"] for r in d_ed["dir_results"]], ["created", "failed", "unattempted"], d_ed)
+            self.assertEqual(d_ed["submitted_count"], 1, d_ed)
+            self.assertEqual(d_ed["results"][0]["status"], "unattempted", d_ed)
+            self.assertFalse((self.root / f"{tag}_skip_d").exists())
+            self.assertFalse((self.root / f"{tag}_trail.txt").exists())
+
+            # 4. Post-validation errors drain remaining parts and emit unattempted records
+            pc_body, pc_hdr = self.multipart([
+                ("files", f"{tag}_pc_a.txt", b"a"),
+                ("files", "blocker_f/sub.txt", b"x"),
+                ("files", f"{tag}_pc_c.txt", b"c"),
+            ])
+            st_pc, rh_pc, d_pc = self.json_request("POST", ep, pc_body, {**pc_hdr, **hdr_base})
+            self.assertEqual(st_pc, 409, (ep, d_pc))
+            self.assertEqual(d_pc.get("code"), "path_conflict", d_pc)
+            self.assertEqual(rh_pc.get("connection", "").lower(), "close")
+            self.assertEqual([r["status"] for r in d_pc["results"]], ["saved", "failed", "unattempted"], d_pc)
+
+            hl_ep = ep + ("&conflict=overwrite" if "?" in ep else "?conflict=overwrite")
+            hl_body, hl_hdr = self.multipart([
+                ("files", f"{tag}_hl_a.txt", b"a"),
+                ("files", "hl1.txt", b"new-hl"),
+                ("files", f"{tag}_hl_c.txt", b"c"),
+            ])
+            st_hl, rh_hl, d_hl = self.json_request("POST", hl_ep, hl_body, {**hl_hdr, **hdr_base})
+            self.assertEqual(st_hl, 409, (ep, d_hl))
+            self.assertEqual(d_hl.get("code"), "hard_link_split", d_hl)
+            self.assertEqual(rh_hl.get("connection", "").lower(), "close")
+            self.assertEqual([r["status"] for r in d_hl["results"]], ["saved", "failed", "unattempted"], d_hl)
+
+            nc_body, nc_hdr = self.multipart([
+                ("files", f"{tag}_nc_1.txt", b"1"),
+                ("files", f"{tag}_nc_2.txt", b"2"),
+            ])
+            with mock.patch.object(BUNDLE, "publish_file_no_clobber", side_effect=BUNDLE.NoClobberUnsupportedError("no atomic")):
+                st_nc, rh_nc, d_nc = self.json_request("POST", ep, nc_body, {**nc_hdr, **hdr_base})
+            self.assertEqual(st_nc, 409, (ep, d_nc))
+            self.assertEqual(d_nc.get("code"), "no_clobber_unsupported", d_nc)
+            self.assertEqual(rh_nc.get("connection", "").lower(), "close")
+            self.assertEqual([r["status"] for r in d_nc["results"]], ["failed", "unattempted"], d_nc)
+
+            # Pre-loop stale X-TFB-Dest-Id check rejects immediately with zero files written
+            dc_body, dc_hdr = self.multipart([
+                ("files", f"{tag}_dc_1.txt", b"1"),
+                ("files", f"{tag}_dc_2.txt", b"2"),
+            ])
+            st_dc, rh_dc, d_dc = self.json_request("POST", ep, dc_body, {**dc_hdr, "X-TFB-Dest-Id": "d1:dead:beef"})
+            self.assertEqual(st_dc, 409, (ep, d_dc))
+            self.assertEqual(d_dc.get("code"), "dest_changed", d_dc)
+            self.assertEqual(d_dc.get("current_dest_id"), root_id, d_dc)
+            self.assertEqual(rh_dc.get("connection", "").lower(), "close")
+            self.assertFalse((self.root / f"{tag}_dc_1.txt").exists())
+
+            # Mid-multipart dest_changed: swap subdir right after Part 1 commits -> Part 2 fails, Part 3 unattempted
+            sub_dc = self.root / f"sub_dc_{idx_ep}"
+            sub_dc.mkdir()
+            sub_dc_id = self._dir_id(f"/sub_dc_{idx_ep}")
+            sub_ep = f"/_tfb/api/upload?path=/sub_dc_{idx_ep}" if idx_ep == 0 else f"/sub_dc_{idx_ep}?action=upload"
+            real_pub = BUNDLE.publish_file_no_clobber
+            pub_state = {"swapped": False}
+
+            def _pub_then_swap(tmp_p, dest_p, conflict="rename"):
+                res = real_pub(tmp_p, dest_p, conflict=conflict)
+                if not pub_state["swapped"] and dest_p.name == f"{tag}_mdc_1.txt":
+                    pub_state["swapped"] = True
+                    sub_dc.rename(self.root / f"sub_dc_old_{idx_ep}")
+                    sub_dc.mkdir()
+                return res
+
+            mdc_body, mdc_hdr = self.multipart([
+                ("files", f"{tag}_mdc_1.txt", b"p1"),
+                ("files", f"{tag}_mdc_2.txt", b"p2"),
+                ("files", f"{tag}_mdc_3.txt", b"p3"),
+            ])
+            with mock.patch.object(BUNDLE, "publish_file_no_clobber", side_effect=_pub_then_swap):
+                st_mdc, rh_mdc, d_mdc = self.json_request("POST", sub_ep, mdc_body, {**mdc_hdr, "X-TFB-Dest-Id": sub_dc_id})
+            self.assertTrue(pub_state["swapped"], ep)
+            self.assertEqual(st_mdc, 409, (ep, d_mdc))
+            self.assertEqual(d_mdc.get("code"), "dest_changed", d_mdc)
+            self.assertEqual(rh_mdc.get("connection", "").lower(), "close")
+            self.assertEqual(d_mdc.get("saved"), [f"/sub_dc_{idx_ep}/{tag}_mdc_1.txt"], d_mdc)
+            self.assertEqual(d_mdc.get("failed"), [f"{tag}_mdc_2.txt"], d_mdc)
+            self.assertEqual(d_mdc.get("submitted_count"), 3, d_mdc)
+            self.assertEqual([r["status"] for r in d_mdc["results"]], ["saved", "failed", "unattempted"], d_mdc)
+            self.assertEqual(d_mdc.get("current_dest_id"), BUNDLE.make_dir_id(sub_dc), d_mdc)
+
+            # 5. Zero-drain fail-fast: 428 missing header, backslash 400, whitespace 400 after Part 1
+            for ff_label, ff_parts, ff_hdrs, ff_status, ff_code in (
+                ("428", [("files", f"{tag}_ff1.txt", b"1"), ("files", f"{tag}_ff2.txt", b"2")], {}, 428, "precondition_required"),
+                ("bs", [("files", f"{tag}_bs_ok.txt", b"1"), ("files", "bad\\name.txt", b"2"), ("files", f"{tag}_bs_t.txt", b"3")], hdr_base, 400, ""),
+                ("ws", [("files", f"{tag}_ws_ok.txt", b"1"), ("files", " pad.txt ", b"2"), ("files", f"{tag}_ws_t.txt", b"3")], hdr_base, 400, ""),
+            ):
+                ff_body, ff_mp_hdr = self.multipart(ff_parts)
+                st_ff, rh_ff, d_ff = self.json_request("POST", ep, ff_body, {**ff_mp_hdr, **ff_hdrs})
+                self.assertEqual(st_ff, ff_status, (ep, ff_label, d_ff))
+                if ff_code:
+                    self.assertEqual(d_ff.get("code"), ff_code, (ep, ff_label, d_ff))
+                self.assertEqual(rh_ff.get("connection", "").lower(), "close", (ep, ff_label))
+                self.assertTrue(d_ff["failed"], (ep, ff_label, d_ff))
+                self.assertEqual(d_ff["submitted_count"], len(d_ff["results"]), d_ff)
+                self.assertFalse(any(r["status"] == "unattempted" for r in d_ff["results"]), (ep, ff_label, d_ff))
+
+        # 6. Historical 19: truncated multipart body mid-Part-2 records Part 1 saved, Part 2 failed, zero staging residue
+        full_mp, mp_h = self.multipart([
+            ("files", "trunc_p1.txt", b"part1-complete"),
+            ("files", "trunc_p2.txt", b"B" * 4096),
+        ])
+        partial_mp = full_mp[:-3500]
+        sock = socket.create_connection((self.host, self.port), timeout=10)
+        try:
+            raw_hdr = (
+                f"POST /_tfb/api/upload?path=/ HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"X-TFB-Action: 1\r\n"
+                f"X-TFB-Dest-Id: {root_id}\r\n"
+                f"Content-Type: {mp_h['Content-Type']}\r\n"
+                f"Content-Length: {len(full_mp)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            sock.sendall(raw_hdr + partial_mp)
+            sock.shutdown(socket.SHUT_WR)
+            resp_raw = b""
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                resp_raw += chunk
+        finally:
+            sock.close()
+        head_s, _, body_b = resp_raw.partition(b"\r\n\r\n")
+        self.assertIn(b" 400 ", head_s.split(b"\r\n", 1)[0])
+        d_tr = json.loads(body_b.decode("utf-8"))
+        self.assertEqual(d_tr["saved"], ["/trunc_p1.txt"], d_tr)
+        self.assertEqual(d_tr["failed"], ["trunc_p2.txt"], d_tr)
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()))
+
+        # 7. Subsequent retry of unattempted part on fresh connection succeeds
+        retry_body, retry_hdr = self.multipart([("files", "ep0_mid_c.txt", b"retried-ok")])
+        st_r, _hr, d_r = self.json_request("POST", "/_tfb/api/upload?path=/", retry_body, {**retry_hdr, "X-TFB-Dest-Id": root_id})
+        self.assertEqual(st_r, 200, d_r)
+        self.assertEqual((self.root / "ep0_mid_c.txt").read_bytes(), b"retried-ok")
+
+    def test_v225_wave3_combined_a07_a14_c04_archive_staging_special_and_rewrite(self) -> None:
+        import hashlib
+
+        active_dir = self.root / "active_dir"
+        active_dir.mkdir()
+        mix_dir = self.root / "mix_dir"
+        mix_dir.mkdir()
+        (mix_dir / "legit.txt").write_bytes(b"legit-content")
+        os.mkfifo(mix_dir / "pipe.fifo")
+        active_id = self._dir_id("/active_dir")
+
+        total_len = 2 * 1024 * 1024
+        first_half = b"U" * (1024 * 1024)
+        second_half = b"V" * (1024 * 1024)
+
+        up_sock = socket.create_connection((self.host, self.port), timeout=20)
+        try:
+            req_head = (
+                f"POST /_tfb/api/upload?path=/active_dir&conflict=rename HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"X-TFB-Action: 1\r\n"
+                f"X-TFB-Filename: paused.bin\r\n"
+                f"X-TFB-Dest-Id: {active_id}\r\n"
+                f"Content-Type: application/octet-stream\r\n"
+                f"Content-Length: {total_len}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            up_sock.sendall(req_head + first_half)
+
+            deadline = time.monotonic() + 5.0
+            staging_file = None
+            while time.monotonic() < deadline:
+                cands = [p for p in active_dir.iterdir() if p.name.startswith(".tfb-tmp-")]
+                if cands and cands[0].stat().st_size >= 512 * 1024:
+                    staging_file = cands[0]
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(staging_file, "paused raw upload staging file did not appear")
+
+            # Externally rename active_dir -> active_renamed while upload is paused
+            renamed_dir = self.root / "active_renamed"
+            active_dir.rename(renamed_dir)
+
+            # Archive active_renamed: excludes staging bytes and emits empty dir record
+            for fmt in ("zip", "tar"):
+                st_g, _h, bg = self.request("GET", f"/_tfb/archive/active_renamed?format={fmt}")
+                self.assertEqual(st_g, 200, fmt)
+                st_p, _hp, bp = self.request(
+                    "POST",
+                    "/_tfb/api/archive",
+                    body=json.dumps({"paths": ["/active_renamed"], "format": fmt}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-TFB-Action": "1"},
+                )
+                self.assertEqual(st_p, 200, fmt)
+                for blob in (bg, bp):
+                    if fmt == "zip":
+                        with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+                            self.assertEqual(zf.namelist(), ["active_renamed/"])
+                    else:
+                        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as tf:
+                            names = [m.name.rstrip("/") for m in tf.getmembers()]
+                            self.assertEqual(names, ["active_renamed"])
+
+            # Mix dir with regular file + FIFO + registered active staging file lists ONLY FIFO
+            mix_st = mix_dir / ".tfb-tmp-mix-active"
+            mfd = os.open(str(mix_st), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            mino = BUNDLE.register_staging_inode(mix_st, os.fstat(mfd))
+            os.close(mfd)
+            try:
+                st_m, _hm, d_m = self.json_request("POST", "/_tfb/api/archive", {"paths": ["/mix_dir"], "format": "zip"})
+                self.assertEqual(st_m, 403, d_m)
+                self.assertEqual(d_m.get("code"), "unsupported_archive_member", d_m)
+                self.assertEqual(d_m.get("unsupported_entries"), ["mix_dir/pipe.fifo"], d_m)
+            finally:
+                BUNDLE.unregister_staging_path(mix_st, mino)
+                mix_st.unlink(missing_ok=True)
+
+            # Live 16 MiB rewrite during archive aborts without chunked 0 terminator
+            size_16m = 16 * 1024 * 1024
+            data_a = hashlib.sha256(b"CA").digest() * (size_16m // 32)
+            data_b = hashlib.sha256(b"CB").digest() * (size_16m // 32)
+            live_p = self.root / "comb_live.bin"
+            live_p.write_bytes(data_a)
+
+            def _rw() -> None:
+                with live_p.open("r+b") as fh:
+                    fh.seek(0)
+                    fh.write(data_b)
+                    fh.flush()
+
+            req_l = (
+                f"GET /_tfb/archive/comb_live.bin?format=zip&compress=0 HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st_l, _hl, raw_l, trig_l = self._raw_stream_and_trigger(req_l, 256 * 1024, _rw)
+            self.assertEqual(st_l, 200)
+            self.assertTrue(trig_l)
+            _dec, saw_zero = self._decode_chunked_lenient(raw_l)
+            self.assertFalse(saw_zero)
+
+            # Finish paused upload; expect clean rejection (409 dest_changed) and zero staging residue
+            up_sock.sendall(second_half)
+            resp_up = b""
+            while True:
+                c = up_sock.recv(65536)
+                if not c:
+                    break
+                resp_up += c
+            up_head, _, up_body = resp_up.partition(b"\r\n\r\n")
+            self.assertIn(b" 409 ", up_head.split(b"\r\n", 1)[0])
+            self.assertEqual(json.loads(up_body.decode("utf-8")).get("code"), "dest_changed")
+        finally:
+            up_sock.close()
+
+        deadline_clean = time.monotonic() + 5.0
+        while time.monotonic() < deadline_clean:
+            if not any(p.name.startswith(".tfb-tmp-") for p in renamed_dir.iterdir()):
+                break
+            time.sleep(0.02)
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in renamed_dir.iterdir()))
+
+    def test_v225_wave3_defect_a08_download_atomic_replace_must_preserve_open_fd_delivery(self) -> None:
+        # DEF-v2.2.5-03: src/tfb/http_transfer.py compares full _archive_stat_sig(os.fstat(in_fd)),
+        # which includes st_ctime_ns. On POSIX, os.replace(tmp_b, target) decrements the original
+        # inode's st_nlink (1 -> 0) and updates st_ctime_ns even though file bytes and mtime stay
+        # unchanged, causing _stream_open_file() to falsely abort open-fd downloads short of Content-Length.
+        import random
+
+        size_16m = 16 * 1024 * 1024
+        data_a = random.Random(101).randbytes(size_16m)
+        data_b = random.Random(102).randbytes(size_16m)
+        ctrl_p = self.root / "replace_ctrl.bin"
+        tmp_b = self.root / "ctrl_b.tmp"
+
+        for label, extra_hdr, expected_bytes in (
+            ("full", "", data_a),
+            ("range", "Range: bytes=1048576-\r\n", data_a[1048576:]),
+        ):
+            ctrl_p.write_bytes(data_a)
+            tmp_b.write_bytes(data_b)
+
+            def _atomic_swap() -> None:
+                os.replace(tmp_b, ctrl_p)
+
+            req_ctrl = (
+                f"GET /_tfb/download/replace_ctrl.bin HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"{extra_hdr}"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st_c, hdrs_c, body_c, trig_c = self._raw_stream_and_trigger(req_ctrl, 256 * 1024, _atomic_swap)
+            self.assertEqual(st_c, 206 if extra_hdr else 200, label)
+            self.assertTrue(trig_c, label)
+            self.assertEqual(
+                len(body_c),
+                int(hdrs_c["content-length"]),
+                f"DEF-v2.2.5-03 ({label}): atomic pathname replacement aborted open-fd download short of Content-Length",
+            )
+            self.assertEqual(body_c, expected_bytes, label)
+
+    def test_v225_wave3_defect_fix_a08_vstat_nlink_and_coarse_sha_retry_boundaries(self) -> None:
+        import hashlib
+        import random
+        import types
+
+        def _ns_stat(base: os.stat_result, **overrides: int) -> types.SimpleNamespace:
+            return types.SimpleNamespace(
+                st_dev=overrides.get("st_dev", base.st_dev),
+                st_ino=overrides.get("st_ino", base.st_ino),
+                st_size=overrides.get("st_size", base.st_size),
+                st_mtime_ns=overrides.get("st_mtime_ns", base.st_mtime_ns),
+                st_ctime_ns=overrides.get("st_ctime_ns", base.st_ctime_ns),
+                st_nlink=overrides.get("st_nlink", base.st_nlink),
+            )
+
+        # Subtest A: Unmodified-server /_tfb/raw/<path> inline atomic-replace parity
+        size_16m = 16 * 1024 * 1024
+        data_a = random.Random(201).randbytes(size_16m)
+        data_b = random.Random(202).randbytes(size_16m)
+        raw_p = self.root / "raw_ctrl.bin"
+        raw_tmp = self.root / "raw_b.tmp"
+        for label, extra_hdr, expected_bytes in (
+            ("raw_full", "", data_a),
+            ("raw_range", "Range: bytes=1048576-\r\n", data_a[1048576:]),
+        ):
+            raw_p.write_bytes(data_a)
+            raw_tmp.write_bytes(data_b)
+
+            def _swap_raw() -> None:
+                os.replace(raw_tmp, raw_p)
+
+            req_raw = (
+                f"GET /_tfb/raw/raw_ctrl.bin HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"{extra_hdr}"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st_r, hdrs_r, body_r, trig_r = self._raw_stream_and_trigger(req_raw, 256 * 1024, _swap_raw)
+            self.assertEqual(st_r, 206 if extra_hdr else 200, label)
+            self.assertTrue(trig_r, label)
+            self.assertEqual(len(body_r), int(hdrs_r["content-length"]), label)
+            self.assertEqual(body_r, expected_bytes, label)
+
+        # Subtest B: Unmodified-server st_ctime_ns change WITHOUT st_nlink decrease MUST still abort
+        ct_p = self.root / "ctime_only.bin"
+        ct_p.write_bytes(data_a)
+        orig_ct_st = ct_p.stat()
+
+        def _rewrite_restore_mtime() -> None:
+            with ct_p.open("r+b") as fh:
+                fh.seek(0)
+                fh.write(data_b)
+                fh.flush()
+            os.utime(ct_p, ns=(orig_ct_st.st_atime_ns, orig_ct_st.st_mtime_ns))
+            deadline = time.monotonic() + 1.0
+            while ct_p.stat().st_ctime_ns == orig_ct_st.st_ctime_ns and time.monotonic() < deadline:
+                time.sleep(0.01)
+                os.utime(ct_p, ns=(orig_ct_st.st_atime_ns, orig_ct_st.st_mtime_ns))
+
+        req_ct = (
+            f"GET /_tfb/download/ctime_only.bin HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        st_ct, hdrs_ct, body_ct, trig_ct = self._raw_stream_and_trigger(req_ct, 256 * 1024, _rewrite_restore_mtime)
+        after_ct_st = ct_p.stat()
+        self.assertEqual(after_ct_st.st_dev, orig_ct_st.st_dev)
+        self.assertEqual(after_ct_st.st_ino, orig_ct_st.st_ino)
+        self.assertEqual(after_ct_st.st_size, orig_ct_st.st_size)
+        self.assertEqual(after_ct_st.st_mtime_ns, orig_ct_st.st_mtime_ns)
+        self.assertEqual(after_ct_st.st_nlink, orig_ct_st.st_nlink)
+        self.assertNotEqual(after_ct_st.st_ctime_ns, orig_ct_st.st_ctime_ns)
+        self.assertEqual(st_ct, 200)
+        self.assertTrue(trig_ct)
+        self.assertLess(len(body_ct), int(hdrs_ct["content-length"]))
+
+        # Subtest C: Deterministic _stream_open_file() vstat() state machine boundaries
+        class _DummyHandler:
+            cfg = BUNDLE.ServerConfig(root=self.root, bind="127.0.0.1", port=0, chunk_size=4096)
+            connection = mock.Mock()
+            connection.fileno.return_value = 999
+
+            def __init__(self) -> None:
+                self.wfile = io.BytesIO()
+
+        real_fstat = os.fstat
+        vstat_p = self.root / "nc_vstat.bin"
+        vstat_p.write_bytes(bytes(range(256)) * 64)  # 16 KiB
+        with vstat_p.open("rb") as f_vs:
+            base_st = real_fstat(f_vs.fileno())
+            target_fd = f_vs.fileno()
+            vstat_cases = [
+                (
+                    "nlink_increase",
+                    [_ns_stat(base_st, st_nlink=base_st.st_nlink + 1, st_ctime_ns=base_st.st_ctime_ns + 1000)],
+                    0,
+                ),
+                (
+                    "post_replace_second_ctime_bump",
+                    [
+                        _ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 1000),
+                        _ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 2000),
+                    ],
+                    4096,
+                ),
+                (
+                    "nlink_decrease_plus_mtime_drift",
+                    [_ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 1000, st_mtime_ns=base_st.st_mtime_ns + 1000)],
+                    0,
+                ),
+                (
+                    "nlink_decrease_plus_size_drift",
+                    [_ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 1000, st_size=base_st.st_size + 1)],
+                    0,
+                ),
+            ]
+            for label, seq, expected_written in vstat_cases:
+                idx_state = {"i": 0}
+
+                def _scripted_fstat(fd: int, _seq=seq, _idx=idx_state, _tfd=target_fd):
+                    if fd != _tfd:
+                        return real_fstat(fd)
+                    pos = min(_idx["i"], len(_seq) - 1)
+                    _idx["i"] += 1
+                    return _seq[pos]
+
+                dummy = _DummyHandler()
+                f_vs.seek(0)
+                with (
+                    mock.patch.object(os, "sendfile", side_effect=OSError("no sendfile")),
+                    mock.patch.object(os, "fstat", side_effect=_scripted_fstat),
+                ):
+                    with self.assertRaises(BUNDLE._HttpTransferModifiedError, msg=label):
+                        BUNDLE._HttpTransferMixin._stream_open_file(
+                            dummy, f_vs, 0, base_st.st_size, expected_st=base_st, expected_sha=None
+                        )
+                self.assertEqual(len(dummy.wfile.getvalue()), expected_written, label)
+                self.assertLess(len(dummy.wfile.getvalue()), base_st.st_size, label)
+
+        # Subtest D: Coarse-timestamp expected_sha retry loop (all 4 branches)
+        payload_16 = b"0123456789ABCDEF"
+        expected_sha = hashlib.sha256(payload_16).hexdigest()
+        cr_p = self.root / "coarse_retry.bin"
+        cr_p.write_bytes(payload_16)
+        cr_hl1 = self.root / "coarse_retry_hl1.bin"
+        cr_hl2 = self.root / "coarse_retry_hl2.bin"
+        cr_hl1.write_bytes(payload_16)
+        os.link(cr_hl1, cr_hl2)
+
+        with cr_p.open("rb") as f_cr, cr_hl1.open("rb") as f_hl:
+            st1 = real_fstat(f_cr.fileno())
+            st2 = real_fstat(f_hl.fileno())
+            retry_cases = [
+                (
+                    "single_nlink_decrement_retry_ok",
+                    f_cr,
+                    st1,
+                    [
+                        (expected_sha, _ns_stat(st1, st_nlink=st1.st_nlink - 1, st_ctime_ns=st1.st_ctime_ns + 1000), False),
+                        (expected_sha, _ns_stat(st1, st_nlink=st1.st_nlink - 1, st_ctime_ns=st1.st_ctime_ns + 1000), True),
+                    ],
+                    True,
+                    2,
+                ),
+                (
+                    "nlink_decrement_digest_mismatch_abort",
+                    f_cr,
+                    st1,
+                    [
+                        ("0" * 64, _ns_stat(st1, st_nlink=st1.st_nlink - 1, st_ctime_ns=st1.st_ctime_ns + 1000), False),
+                    ],
+                    False,
+                    1,
+                ),
+                (
+                    "double_nlink_decrement_bounded_abort",
+                    f_hl,
+                    st2,
+                    [
+                        (expected_sha, _ns_stat(st2, st_nlink=1, st_ctime_ns=st2.st_ctime_ns + 1000), False),
+                        (expected_sha, _ns_stat(st2, st_nlink=0, st_ctime_ns=st2.st_ctime_ns + 2000), False),
+                    ],
+                    False,
+                    2,
+                ),
+                (
+                    "unstable_without_nlink_decrement_abort",
+                    f_cr,
+                    st1,
+                    [
+                        (expected_sha, _ns_stat(st1, st_nlink=st1.st_nlink, st_ctime_ns=st1.st_ctime_ns + 1000), False),
+                    ],
+                    False,
+                    1,
+                ),
+            ]
+            for label, fh, exp_st, outcomes, should_succeed, expected_calls in retry_cases:
+                calls: list[int] = []
+
+                def _fake_sha(_fobj, chunk_size=512 * 1024, _outcomes=outcomes, _calls=calls):
+                    idx = len(_calls)
+                    _calls.append(idx)
+                    return _outcomes[idx]
+
+                dummy = _DummyHandler()
+                fh.seek(0)
+                with (
+                    mock.patch.object(os, "sendfile", side_effect=OSError("no sendfile")),
+                    mock.patch.object(BUNDLE, "compute_open_file_sha256", side_effect=_fake_sha),
+                ):
+                    if should_succeed:
+                        BUNDLE._HttpTransferMixin._stream_open_file(
+                            dummy, fh, 0, len(payload_16), expected_st=exp_st, expected_sha=expected_sha
+                        )
+                    else:
+                        with self.assertRaises(BUNDLE._HttpTransferModifiedError, msg=label):
+                            BUNDLE._HttpTransferMixin._stream_open_file(
+                                dummy, fh, 0, len(payload_16), expected_st=exp_st, expected_sha=expected_sha
+                            )
+                self.assertEqual(len(calls), expected_calls, label)
+                if should_succeed:
+                    self.assertEqual(dummy.wfile.getvalue(), payload_16, label)
+                else:
+                    self.assertEqual(dummy.wfile.getvalue(), payload_16[:15], label)
 

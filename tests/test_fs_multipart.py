@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -361,23 +362,45 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertEqual(src2.read_bytes(), b"keep-src")
             self.assertEqual(dst_ok.read_bytes(), b"from")
 
-            # plan_move_operations case/Unicode alias collision detection (Witness 37 & R5)
+            # plan_move_operations case/Unicode alias collision detection (Witness 37, C06, A18 & R5)
             m1 = root / "m1"
             m2 = root / "m2"
             dst_dir = root / "dst_dir"
             for d in (m1, m2, dst_dir):
                 d.mkdir()
+            caps = BUNDLE.get_volume_capabilities(dst_dir)
             (m1 / "Cat.txt").write_text("upper", encoding="utf-8")
-            (m2 / "cat.txt").write_text("lower", encoding="utf-8")
+            if not caps["case_insensitive"]:
+                (m2 / "cat.txt").write_text("lower", encoding="utf-8")
+            else:
+                (m2 / "CAT.txt").write_text("lower", encoding="utf-8")
             (m1 / "cafe\u0301.txt").write_text("nfd", encoding="utf-8")
             (m2 / "caf\u00e9.txt").write_text("nfc", encoding="utf-8")
+            cat_second = "/m2/cat.txt" if not caps["case_insensitive"] else "/m2/CAT.txt"
 
-            ops_cs, err_cs = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", "/m2/cat.txt"])
-            self.assertIsNone(err_cs)
-            self.assertEqual(len(ops_cs), 2)
+            with (
+                mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=False),
+                mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=False),
+            ):
+                ops_cs, err_cs = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", cat_second])
+                self.assertIsNone(err_cs)
+                self.assertEqual(len(ops_cs), 2)
 
-            with mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=True):
-                ops_ci, err_ci = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", "/m2/cat.txt"])
+            if not caps["case_insensitive"]:
+                ops_native, err_native = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", "/m2/cat.txt"])
+                self.assertIsNone(err_native)
+                self.assertEqual(len(ops_native), 2)
+            else:
+                ops_native, err_native = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", cat_second])
+                self.assertEqual(ops_native, [])
+                self.assertIsNotNone(err_native)
+                self.assertEqual(err_native[0], 409)
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=True),
+                mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=True),
+            ):
+                ops_ci, err_ci = BUNDLE.plan_move_operations(root, dst_dir, ["/m1/Cat.txt", cat_second])
                 self.assertEqual(ops_ci, [])
                 self.assertIsNotNone(err_ci)
                 self.assertEqual(err_ci[0], 409)
@@ -545,7 +568,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             exdev_dst = root / "exdev_dst"
             exdev_dst.mkdir()
             real_link = os.link
-            real_rename = os.rename
+            real_try_rn = BUNDLE._fs_try_rename_noreplace
 
             def _make_exdev_link(src_obj: Path):
                 src_abs = os.path.abspath(str(src_obj))
@@ -557,15 +580,15 @@ class FilesystemAndMultipartTests(unittest.TestCase):
 
                 return _fake_link
 
-            def _make_exdev_rename(src_obj: Path):
+            def _make_exdev_try_rn(src_obj: Path):
                 src_abs = os.path.abspath(str(src_obj))
 
-                def _fake_rename(s, d):
+                def _fake_try_rn(s: Path, d: Path) -> bool:
                     if os.path.abspath(str(s)) == src_abs:
                         raise OSError(errno.EXDEV, "cross-device link")
-                    return real_rename(s, d)
+                    return real_try_rn(s, d)
 
-                return _fake_rename
+                return _fake_try_rn
 
             # 3a. Regular file: write failure rolls back staging and keeps source
             mv_f = root / "mv_file.bin"
@@ -614,30 +637,38 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertFalse(mv_f2.exists())
             self.assertEqual((exdev_dst / "mv_file2.bin").read_bytes(), b"exdev-ok")
 
-            # 3d. Directory EXDEV: rmtree failure raises CrossDevicePartialMoveError, then happy path succeeds
+            # 3d. Directory EXDEV: source removal failure raises CrossDevicePartialMoveError (rmdir-only), then happy path succeeds
             mv_d = root / "mv_dir"
             mv_d.mkdir()
             (mv_d / "inner.txt").write_bytes(b"dir-bytes")
             real_rmtree = shutil.rmtree
+            mv_d_abs = os.path.abspath(str(mv_d))
 
-            def _fail_src_rmtree(path_obj, *args, **kwargs):
-                if Path(path_obj) == mv_d:
-                    raise PermissionError("cannot remove source dir")
+            def _forbid_mv_d_rmtree(path_obj, *args, **kwargs):
+                p_abs = os.path.abspath(str(path_obj))
+                if p_abs == mv_d_abs or p_abs.startswith(mv_d_abs + os.sep):
+                    raise AssertionError(f"shutil.rmtree must not be called on src: {path_obj}")
                 return real_rmtree(path_obj, *args, **kwargs)
 
+            def _fail_inner_unlink(self_path: Path, missing_ok: bool = False):
+                if self_path == mv_d / "inner.txt":
+                    raise PermissionError("cannot unlink source child")
+                return real_unlink(self_path, missing_ok=missing_ok)
+
             with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_d)),
-                mock.patch.object(shutil, "rmtree", side_effect=_fail_src_rmtree),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_d)),
+                mock.patch.object(shutil, "rmtree", side_effect=_forbid_mv_d_rmtree),
+                mock.patch.object(Path, "unlink", _fail_inner_unlink),
             ):
-                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_d:
                     BUNDLE.move_entry_no_clobber(mv_d, exdev_dst / "mv_dir_partial")
+            self.assertTrue(any("inner.txt" in p for p in ctx_d.exception.retained_sources), ctx_d.exception.retained_sources)
             self.assertEqual((mv_d / "inner.txt").read_bytes(), b"dir-bytes")
             self.assertEqual((exdev_dst / "mv_dir_partial" / "inner.txt").read_bytes(), b"dir-bytes")
 
             with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_d)),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_d)),
+                mock.patch.object(shutil, "rmtree", side_effect=_forbid_mv_d_rmtree),
             ):
                 BUNDLE.move_entry_no_clobber(mv_d, exdev_dst / "mv_dir_ok")
             self.assertFalse(mv_d.exists())
@@ -653,8 +684,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 return real_unlink(self_path, missing_ok=missing_ok)
 
             with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_s)),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_s)),
                 mock.patch.object(Path, "unlink", _fail_sym_unlink),
             ):
                 with self.assertRaises(BUNDLE.CrossDevicePartialMoveError):
@@ -662,10 +692,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertTrue(mv_s.is_symlink())
             self.assertEqual(os.readlink(exdev_dst / "mv_sym_partial"), "exdev-target")
 
-            with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_s)),
-            ):
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_s)):
                 BUNDLE.move_entry_no_clobber(mv_s, exdev_dst / "mv_sym_ok")
             self.assertFalse(mv_s.is_symlink())
             self.assertEqual(os.readlink(exdev_dst / "mv_sym_ok"), "exdev-target")
@@ -690,27 +717,30 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertEqual((copied2 / "a.txt").read_text(encoding="utf-8"), "hello")
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
 
-            # Verify fallback os.rename ENOTEMPTY advances cleanly from "myfolder (2)" to "myfolder (3)"
+            # Verify atomic _fs_try_rename_noreplace EEXIST advances cleanly from "myfolder (2)" to "myfolder (3)"
             import shutil
 
             shutil.rmtree(copied2)
-            real_rename = os.rename
+            real_try_rn = BUNDLE._fs_try_rename_noreplace
             raised_once = {"flag": False}
 
-            def _enotempty_on_2(s, d):
+            def _eexist_on_2(s: Path, d: Path) -> bool:
                 if not raised_once["flag"] and Path(d).name == "myfolder (2)":
                     raised_once["flag"] = True
-                    raise OSError(errno.ENOTEMPTY, "directory not empty")
-                return real_rename(s, d)
+                    raise FileExistsError(errno.EEXIST, "file exists", str(d))
+                return real_try_rn(s, d)
 
-            with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_enotempty_on_2),
-            ):
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_eexist_on_2):
                 copied3 = BUNDLE.copy_tree_staged(src, root, "myfolder", allow_rename=True)
             self.assertTrue(raised_once["flag"])
             self.assertEqual(copied3, root / "myfolder (3)")
             self.assertEqual((copied3 / "a.txt").read_text(encoding="utf-8"), "hello")
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
+
+            # Verify strict_no_clobber=True refuses when atomic rename-noreplace is unavailable
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(src, root, "myfolder", allow_rename=True, strict_no_clobber=True)
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
 
     def test_v224_defect_plan_move_overlaps_and_duplicates_order_independent(self) -> None:
@@ -913,6 +943,1459 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             with self.assertRaises(BUNDLE.DiffFileChangedError):
                 BUNDLE.slice_diff_gap(pa, pb, (0, 3), (0, 3), expected_rev_a=rev_a, expected_rev_b=rev_b)
 
+    def test_v225_wave1b_safe_child_upload_whitespace_and_dir_id(self) -> None:
+        from tfb import fs as tfb_fs
 
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "sub"
+            sub.mkdir()
+
+            bad_children = (" a", "a ", " a ", "\ta", "a\n", "   ", "a/b", "a\\b")
+            for name in bad_children:
+                self.assertIsNone(BUNDLE.safe_child(root, name), f"bundle safe_child accepted {name!r}")
+                self.assertIsNone(tfb_fs.safe_child(root, name), f"dev safe_child accepted {name!r}")
+
+            self.assertEqual(BUNDLE.safe_child(root, "hello world.txt"), root / "hello world.txt")
+            self.assertEqual(tfb_fs.safe_child(root, "hello world.txt"), root / "hello world.txt")
+
+            bad_uploads = (" spaced.txt", "spaced.txt ", " spaced.txt ", "\ta.txt", "a.txt\n", "sub /a.txt", "sub/ a.txt", "   ")
+            for name in bad_uploads:
+                self.assertIsNone(BUNDLE.safe_upload_target(root, root, name), f"bundle safe_upload_target accepted {name!r}")
+                self.assertIsNone(tfb_fs.safe_upload_target(root, root, name), f"dev safe_upload_target accepted {name!r}")
+
+            self.assertEqual(BUNDLE.safe_upload_target(root, root, "my folder/my file.txt"), root / "my folder" / "my file.txt")
+            self.assertEqual(tfb_fs.safe_upload_target(root, root, "my folder/my file.txt"), root / "my folder" / "my file.txt")
+
+            # dir_id format, stability across child additions, change on replace, ValueError on regular file
+            dir_id_1 = BUNDLE.make_dir_id(sub)
+            self.assertTrue(dir_id_1.startswith("d1:"))
+            self.assertEqual(dir_id_1.count(":"), 2)
+            self.assertEqual(tfb_fs.make_dir_id(sub), dir_id_1)
+            (sub / "added.txt").write_text("child", encoding="utf-8")
+            self.assertEqual(BUNDLE.make_dir_id(sub), dir_id_1)
+
+            f_reg = root / "reg.txt"
+            f_reg.write_text("file", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                BUNDLE.make_dir_id(f_reg)
+            with self.assertRaises(ValueError):
+                tfb_fs.make_dir_id(f_reg)
+
+            moved = root / "sub_orig"
+            sub.rename(moved)
+            sub.mkdir()
+            dir_id_2 = BUNDLE.make_dir_id(sub)
+            self.assertNotEqual(dir_id_2, dir_id_1)
+
+    def test_v225_wave1b_volume_capabilities_coarse_rev_and_advisory_lock(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dev = root.stat().st_dev
+            with BUNDLE._FS_VOL_CAPS_GUARD:
+                saved_vol = dict(BUNDLE._FS_VOL_CAPS_CACHE)
+            with BUNDLE._FS_COARSE_TS_GUARD:
+                saved_ts = dict(BUNDLE._FS_COARSE_TS_CACHE)
+            try:
+                with BUNDLE._FS_VOL_CAPS_GUARD:
+                    BUNDLE._FS_VOL_CAPS_CACHE.pop(dev, None)
+                caps = BUNDLE.get_volume_capabilities(root)
+                self.assertEqual(
+                    set(caps.keys()),
+                    {
+                        "case_insensitive",
+                        "unicode_normalizing",
+                        "coarse_timestamps",
+                        "supports_hardlink",
+                        "supports_rename_noreplace",
+                    },
+                )
+                self.assertTrue(all(isinstance(v, bool) for v in caps.values()))
+                self.assertEqual(list(root.iterdir()), [])
+                # Cached call avoids re-probing
+                with mock.patch.object(os, "open", side_effect=AssertionError("expected cache hit")):
+                    caps2 = BUNDLE.get_volume_capabilities(root)
+                self.assertEqual(caps2, caps)
+
+                # allow_probe=False creates zero probe files even when dir mtime is forced to a whole second
+                with BUNDLE._FS_COARSE_TS_GUARD:
+                    BUNDLE._FS_COARSE_TS_CACHE.pop(dev, None)
+                whole_sec = root / "whole_sec"
+                whole_sec.mkdir()
+                os.utime(whole_sec, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+                res_no_probe = BUNDLE._fs_is_coarse_timestamp_dev(whole_sec, allow_probe=False)
+                self.assertIsInstance(res_no_probe, bool)
+                self.assertEqual(list(whole_sec.iterdir()), [])
+
+                # 8-colon coarse entry rev and rev_matches_entry(require_content=...)
+                sample = root / "sample.txt"
+                sample.write_bytes(b"hello-world")
+                st = sample.lstat()
+                sha = hashlib.sha256(b"hello-world").hexdigest()
+                base_rev = BUNDLE._make_base_entry_rev(sample, st)
+                coarse_rev = BUNDLE.make_coarse_entry_rev(st, sha)
+                content_rev = BUNDLE.make_content_rev(st, sha)
+                self.assertEqual(base_rev.count(":"), 6)
+                self.assertEqual(content_rev.count(":"), 7)
+                self.assertEqual(coarse_rev.count(":"), 8)
+                self.assertIn(":h:" + sha[:16], coarse_rev)
+
+                self.assertTrue(BUNDLE.rev_matches_entry(coarse_rev, sample, st, sha))
+                self.assertFalse(BUNDLE.rev_matches_entry(coarse_rev, sample, st, "f" * 64))
+                self.assertFalse(BUNDLE.rev_matches_entry(coarse_rev, sample, st, None))
+                self.assertFalse(BUNDLE.rev_matches_entry(coarse_rev, sample, st, sha, require_content=True))
+                self.assertFalse(BUNDLE.rev_matches_entry(base_rev, sample, st, sha, require_content=True))
+                self.assertTrue(BUNDLE.rev_matches_entry(content_rev, sample, st, sha, require_content=True))
+                self.assertFalse(BUNDLE.rev_matches_entry(content_rev, sample, st, None, require_content=True))
+
+                # advisory_lock_fd acquires and releases flock cleanly
+                with open(sample, "rb") as f_lock:
+                    with BUNDLE.advisory_lock_fd(f_lock.fileno()):
+                        with open(sample, "rb") as f_probe:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(f_probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with open(sample, "rb") as f_probe2:
+                        fcntl.flock(f_probe2.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(f_probe2.fileno(), fcntl.LOCK_UN)
+            finally:
+                with BUNDLE._FS_VOL_CAPS_GUARD:
+                    BUNDLE._FS_VOL_CAPS_CACHE.clear()
+                    BUNDLE._FS_VOL_CAPS_CACHE.update(saved_vol)
+                with BUNDLE._FS_COARSE_TS_GUARD:
+                    BUNDLE._FS_COARSE_TS_CACHE.clear()
+                    BUNDLE._FS_COARSE_TS_CACHE.update(saved_ts)
+
+    def test_v225_wave1b_plan_move_independent_case_and_unicode_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            s1, s2, dst = root / "s1", root / "s2", root / "dst"
+            for d in (s1, s2, dst):
+                d.mkdir()
+            (s1 / "Kit.txt").write_text("upper", encoding="utf-8")
+            (s2 / "kit.txt").write_text("lower", encoding="utf-8")
+            (s1 / "caf\u00e9.txt").write_text("nfc", encoding="utf-8")
+            (s2 / "cafe\u0301.txt").write_text("nfd", encoding="utf-8")
+
+            matrix = (
+                (False, False, True, True),
+                (True, False, False, False),
+                (False, True, True, False),
+                (True, True, False, False),
+            )
+            for ci, uni, expect_case_ok, expect_uni_ok in matrix:
+                with (
+                    mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=ci),
+                    mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=uni),
+                ):
+                    ops_c, err_c = BUNDLE.plan_move_operations(root, dst, ["/s1/Kit.txt", "/s2/kit.txt"])
+                    if expect_case_ok:
+                        self.assertIsNone(err_c, f"ci={ci} uni={uni}")
+                        self.assertEqual(len(ops_c), 2)
+                    else:
+                        self.assertEqual(ops_c, [], f"ci={ci} uni={uni}")
+                        self.assertEqual(err_c[0], 409)
+
+                    for order in (["/s1/caf\u00e9.txt", "/s2/cafe\u0301.txt"], ["/s2/cafe\u0301.txt", "/s1/caf\u00e9.txt"]):
+                        ops_u, err_u = BUNDLE.plan_move_operations(root, dst, order)
+                        if expect_uni_ok:
+                            self.assertIsNone(err_u, f"ci={ci} uni={uni} order={order}")
+                            self.assertEqual(len(ops_u), 2)
+                        else:
+                            self.assertEqual(ops_u, [], f"ci={ci} uni={uni} order={order}")
+                            self.assertEqual(err_u[0], 409)
+
+            # Existing NFD entry in destination blocks NFC incoming item when only unicode_normalizing=True
+            (dst / "cafe\u0301.txt").write_text("existing-nfd", encoding="utf-8")
+            with (
+                mock.patch.object(BUNDLE, "_fs_dir_is_case_insensitive", return_value=False),
+                mock.patch.object(BUNDLE, "_fs_dir_is_unicode_normalizing", return_value=True),
+            ):
+                ops_ex, err_ex = BUNDLE.plan_move_operations(root, dst, ["/s1/caf\u00e9.txt"])
+                self.assertEqual(ops_ex, [])
+                self.assertEqual(err_ex[0], 409)
+
+    def test_v225_defect_02_volume_capabilities_unwritable_dir_must_not_leak_staging(self) -> None:
+        # DEF-v2.2.5-02: get_volume_capabilities() creates nfc_probe via make_staging_path()
+        # before trying to open lower_probe; if lower_probe open raises OSError (e.g., 0o555 dir),
+        # early return skips unregister_staging_path(nfc_probe), leaking into _FS_ACTIVE_STAGING.
+        with tempfile.TemporaryDirectory() as tmp:
+            ro_dir = Path(tmp).resolve() / "ro"
+            ro_dir.mkdir()
+            os.chmod(ro_dir, 0o555)
+            dev = ro_dir.stat().st_dev
+            with BUNDLE._FS_VOL_CAPS_GUARD:
+                saved_vol = dict(BUNDLE._FS_VOL_CAPS_CACHE)
+                BUNDLE._FS_VOL_CAPS_CACHE.pop(dev, None)
+            with BUNDLE._FS_STAGING_LOCK:
+                before_staging = set(BUNDLE._FS_ACTIVE_STAGING)
+            orig_open = os.open
+
+            def _deny_lower_probe(path, flags, mode=0o777, *args, **kwargs):
+                if ".tfb-tmp-ci-a-" in str(path):
+                    raise PermissionError("simulated unwritable directory")
+                return orig_open(path, flags, mode, *args, **kwargs)
+
+            try:
+                if os.geteuid() == 0:
+                    with mock.patch.object(os, "open", side_effect=_deny_lower_probe):
+                        BUNDLE.get_volume_capabilities(ro_dir)
+                else:
+                    BUNDLE.get_volume_capabilities(ro_dir)
+                with BUNDLE._FS_STAGING_LOCK:
+                    after_staging = set(BUNDLE._FS_ACTIVE_STAGING)
+                leaked = sorted(after_staging - before_staging)
+                self.assertEqual(leaked, [], f"get_volume_capabilities leaked staging registrations on unwritable dir: {leaked}")
+            finally:
+                with BUNDLE._FS_STAGING_LOCK:
+                    BUNDLE._FS_ACTIVE_STAGING.intersection_update(before_staging)
+                with BUNDLE._FS_VOL_CAPS_GUARD:
+                    BUNDLE._FS_VOL_CAPS_CACHE.clear()
+                    BUNDLE._FS_VOL_CAPS_CACHE.update(saved_vol)
+                os.chmod(ro_dir, 0o755)
+
+    def test_v225_wave2_c04_inode_staging_dir_fd_unlink_and_ancestor_refcounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            gp = root / "gp"
+            parent = gp / "parent"
+            child_dir = parent / "sub"
+            child_dir.mkdir(parents=True)
+            staged = child_dir / ".tfb-tmp-test-c04"
+            fd = os.open(str(staged), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, b"in-flight-bytes")
+                st_f = os.fstat(fd)
+            finally:
+                os.close(fd)
+
+            dir_fd = BUNDLE.open_dir_fd(child_dir)
+            self.assertGreaterEqual(dir_fd, 0)
+            try:
+                ino_key = BUNDLE.register_staging_inode(staged, st_f)
+                self.assertEqual(ino_key, (st_f.st_dev, st_f.st_ino))
+                self.assertTrue(BUNDLE.is_active_staging_path(staged))
+
+                # Rename parent and grandparent: inode registry keeps tracking active staging file
+                parent_moved = gp / "parent_moved"
+                os.rename(parent, parent_moved)
+                gp_moved = root / "gp_moved"
+                os.rename(gp, gp_moved)
+                moved_staged = gp_moved / "parent_moved" / "sub" / staged.name
+                self.assertTrue(BUNDLE.is_active_staging_path(moved_staged))
+
+                # Unlink via dir_fd removes the owned staging file even after ancestor renames
+                self.assertTrue(BUNDLE.unlink_staging_by_dir_fd(dir_fd, staged.name, ino_key, staged))
+                self.assertFalse(moved_staged.exists())
+
+                BUNDLE.unregister_staging_path(staged, ino_key)
+                with BUNDLE._FS_STAGING_LOCK:
+                    self.assertNotIn(ino_key, BUNDLE._FS_ACTIVE_STAGING_INODES)
+                    self.assertNotIn(ino_key, BUNDLE._FS_STAGING_PATH_INODES.values())
+                    self.assertNotIn(BUNDLE._fs_staging_key(staged), BUNDLE._FS_ACTIVE_STAGING)
+
+                # If an unrelated user file replaces the same .tfb-tmp-* name (different inode), dir_fd refuses unlink
+                user_file = gp_moved / "parent_moved" / "sub" / ".tfb-tmp-user-same"
+                user_file.write_bytes(b"unrelated-user-data")
+                wrong_ino = (st_f.st_dev, st_f.st_ino + 999999)
+                self.assertFalse(BUNDLE.unlink_staging_by_dir_fd(dir_fd, user_file.name, wrong_ino, staged.parent / user_file.name))
+                self.assertTrue(user_file.exists())
+                self.assertEqual(user_file.read_bytes(), b"unrelated-user-data")
+            finally:
+                BUNDLE.close_fd_quiet(dir_fd)
+
+            # Ancestor refcount tracking for nested path root/a/b/c (excludes root)
+            a_dir = root / "a"
+            b_dir = a_dir / "b"
+            c_dir = b_dir / "c"
+            c_dir.mkdir(parents=True)
+            k1 = BUNDLE.track_active_upload_ancestors(root, c_dir)
+            k2 = BUNDLE.track_active_upload_ancestors(root, b_dir)
+            try:
+                self.assertFalse(BUNDLE.has_active_upload_in_dir(root.stat()))
+                self.assertTrue(BUNDLE.has_active_upload_in_dir(a_dir.stat()))
+                self.assertTrue(BUNDLE.has_active_upload_in_dir(b_dir.stat()))
+                self.assertTrue(BUNDLE.has_active_upload_in_dir(c_dir.stat()))
+
+                BUNDLE.release_active_upload_ancestors(k1)
+                k1 = []
+                # Shared ancestors a, b stay guarded until k2 releases; leaf c is released
+                self.assertTrue(BUNDLE.has_active_upload_in_dir(a_dir.stat()))
+                self.assertTrue(BUNDLE.has_active_upload_in_dir(b_dir.stat()))
+                self.assertFalse(BUNDLE.has_active_upload_in_dir(c_dir.stat()))
+
+                BUNDLE.release_active_upload_ancestors(k2)
+                k2 = []
+                self.assertFalse(BUNDLE.has_active_upload_in_dir(a_dir.stat()))
+                self.assertFalse(BUNDLE.has_active_upload_in_dir(b_dir.stat()))
+                self.assertFalse(BUNDLE.has_active_upload_in_dir(c_dir.stat()))
+            finally:
+                BUNDLE.release_active_upload_ancestors(k1)
+                BUNDLE.release_active_upload_ancestors(k2)
+
+    def test_v225_wave2_a05_no_clobber_primitives_and_refusal(self) -> None:
+        import ctypes
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+
+            # 1. Native _fs_try_rename_noreplace: move when absent, EEXIST when present, False on ENOSYS/ENOTSUP
+            s1 = root / "rn_s1.txt"
+            d1 = root / "rn_d1.txt"
+            s1.write_bytes(b"first")
+            self.assertTrue(BUNDLE._fs_try_rename_noreplace(s1, d1))
+            self.assertFalse(s1.exists())
+            self.assertEqual(d1.read_bytes(), b"first")
+
+            s2 = root / "rn_s2.txt"
+            s2.write_bytes(b"second")
+            with self.assertRaises(FileExistsError):
+                BUNDLE._fs_try_rename_noreplace(s2, d1)
+            self.assertEqual(d1.read_bytes(), b"first")
+            self.assertEqual(s2.read_bytes(), b"second")
+
+            for sim_errno in (errno.ENOSYS, errno.ENOTSUP):
+                calls: list[tuple[int, int]] = []
+
+                class _FakeLibc:
+                    class _Fn:
+                        argtypes = None
+                        restype = None
+
+                        def __call__(self, at1, p1, at2, p2, fl):
+                            calls.append((at1, fl))
+                            ctypes.set_errno(sim_errno)
+                            return -1
+
+                    renameat2 = _Fn()
+                    renameatx_np = _Fn()
+
+                with mock.patch.object(ctypes, "CDLL", return_value=_FakeLibc()):
+                    self.assertFalse(BUNDLE._fs_try_rename_noreplace(s2, root / "rn_none.txt"))
+                self.assertTrue(calls)
+
+            # 2. Simulated Darwin renameatx_np(AT_FDCWD=-2, RENAME_EXCL=4)
+            darwin_calls: list[tuple[int, int, int]] = []
+            darwin_state = {"rc": 0, "err": 0}
+
+            class _FakeDarwinFn:
+                argtypes = None
+                restype = None
+
+                def __call__(self, at1, p1, at2, p2, fl):
+                    darwin_calls.append((at1, at2, fl))
+                    if darwin_state["rc"] != 0:
+                        ctypes.set_errno(darwin_state["err"])
+                    return darwin_state["rc"]
+
+            class _FakeDarwinLibc:
+                renameatx_np = _FakeDarwinFn()
+
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(ctypes, "CDLL", return_value=_FakeDarwinLibc()),
+            ):
+                self.assertTrue(BUNDLE._fs_try_rename_noreplace(s2, root / "dw_ok.txt"))
+                darwin_state["rc"], darwin_state["err"] = -1, errno.EEXIST
+                with self.assertRaises(FileExistsError):
+                    BUNDLE._fs_try_rename_noreplace(s2, d1)
+                darwin_state["rc"], darwin_state["err"] = -1, errno.ENOTSUP
+                self.assertFalse(BUNDLE._fs_try_rename_noreplace(s2, root / "dw_unsup.txt"))
+            self.assertEqual(darwin_calls, [(-2, -2, 4), (-2, -2, 4), (-2, -2, 4)])
+
+            # 3. publish_file_no_clobber refuses (no os.replace fallback) when linkless + rename-noreplace absent
+            replace_calls: list[tuple[str, str]] = []
+            real_replace = os.replace
+
+            def _trap_replace(src_p, dst_p):
+                replace_calls.append((str(src_p), str(dst_p)))
+                return real_replace(src_p, dst_p)
+
+            tmp_skip_absent = BUNDLE.make_staging_path(root)
+            tmp_skip_absent.write_bytes(b"skip-absent")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
+                mock.patch.object(os, "replace", side_effect=_trap_replace),
+            ):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError) as ctx_s:
+                    BUNDLE.publish_file_no_clobber(tmp_skip_absent, root / "absent.txt", conflict="skip")
+            self.assertEqual(ctx_s.exception.errno, errno.ENOTSUP)
+            self.assertFalse(tmp_skip_absent.exists())
+            self.assertFalse((root / "absent.txt").exists())
+            self.assertEqual(replace_calls, [])
+
+            # Existing target under conflict="skip" still returns None cleanly and preserves existing file
+            existing = root / "taken.txt"
+            existing.write_bytes(b"winner")
+            tmp_skip_hit = BUNDLE.make_staging_path(root)
+            tmp_skip_hit.write_bytes(b"loser")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
+                mock.patch.object(os, "replace", side_effect=_trap_replace),
+            ):
+                self.assertIsNone(BUNDLE.publish_file_no_clobber(tmp_skip_hit, existing, conflict="skip"))
+            self.assertFalse(tmp_skip_hit.exists())
+            self.assertEqual(existing.read_bytes(), b"winner")
+            self.assertEqual(replace_calls, [])
+
+            # conflict="rename" reaches unused "taken (1).txt" and raises NoClobberUnsupportedError
+            tmp_ren = BUNDLE.make_staging_path(root)
+            tmp_ren.write_bytes(b"ren-bytes")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
+                mock.patch.object(os, "replace", side_effect=_trap_replace),
+            ):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.publish_file_no_clobber(tmp_ren, existing, conflict="rename")
+            self.assertFalse(tmp_ren.exists())
+            self.assertEqual(existing.read_bytes(), b"winner")
+            self.assertFalse((root / "taken (1).txt").exists())
+            self.assertEqual(replace_calls, [])
+
+            # 4. rename_dir_no_clobber: ok, FileExistsError, NoClobberUnsupportedError
+            d_src = root / "d_src"
+            d_src.mkdir()
+            (d_src / "f.txt").write_bytes(b"dir")
+            d_dst = root / "d_dst"
+            BUNDLE.rename_dir_no_clobber(d_src, d_dst)
+            self.assertFalse(d_src.exists())
+            self.assertEqual((d_dst / "f.txt").read_bytes(), b"dir")
+            d_src2 = root / "d_src2"
+            d_src2.mkdir()
+            with self.assertRaises(FileExistsError):
+                BUNDLE.rename_dir_no_clobber(d_src2, d_dst)
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.rename_dir_no_clobber(d_src2, root / "d_unsup")
+            self.assertTrue(d_src2.is_dir())
+
+            # 5. move_entry_no_clobber on regular file refuses when atomic primitives absent
+            mv_f = root / "mv_nc.txt"
+            mv_f.write_bytes(b"keep-me")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
+            ):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.move_entry_no_clobber(mv_f, root / "mv_nc_dst.txt")
+            self.assertEqual(mv_f.read_bytes(), b"keep-me")
+            self.assertFalse((root / "mv_nc_dst.txt").exists())
+
+            # 6. copy_tree_staged(..., allow_rename=False, strict_no_clobber=True) cleans staging on refusal
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_dst, root, "d_copy_strict", allow_rename=False, strict_no_clobber=True)
+            self.assertFalse((root / "d_copy_strict").exists())
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
+
+    def test_v225_wave2_c08_secondary_data_linux_and_darwin_unit(self) -> None:
+        import ctypes
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "sec_src.txt"
+            dst = root / "sec_dst.txt"
+            src.write_bytes(b"main")
+            dst.write_bytes(b"main")
+            sym = root / "sec_sym"
+            sym.symlink_to(src)
+
+            # _fs_read_rsrc_fork must return None on a symlink without following it
+            self.assertIsNone(BUNDLE._fs_read_rsrc_fork(sym))
+
+            # Linux real user.* xattr round-trip, symlink exclusion, mismatch, and ENOTSUP error
+            if sys.platform.startswith("linux") and hasattr(os, "setxattr"):
+                os.setxattr(src, "user.tfb_text", b"hello-xattr")
+                os.setxattr(src, "user.tfb_bin", b"\x00\x01\xff\xfe")
+                os.setxattr(src, "user.tfb_empty", b"")
+                sec = BUNDLE.read_secondary_data(src)
+                self.assertEqual(
+                    sec,
+                    {
+                        "user.tfb_text": b"hello-xattr",
+                        "user.tfb_bin": b"\x00\x01\xff\xfe",
+                        "user.tfb_empty": b"",
+                    },
+                )
+                self.assertEqual(BUNDLE.read_secondary_data(sym), {})
+                BUNDLE.write_and_verify_secondary_data(dst, sec, src)
+                self.assertEqual(BUNDLE.read_secondary_data(dst), sec)
+
+                # Read-back mismatch raises SecondaryDataUnsupportedError with exact failed_attrs
+                dst_bad = root / "sec_bad.txt"
+                dst_bad.write_bytes(b"main")
+                with mock.patch.object(BUNDLE, "_fs_read_single_xattr", return_value=b"corrupt"):
+                    with self.assertRaises(BUNDLE.SecondaryDataUnsupportedError) as ctx_mm:
+                        BUNDLE.write_and_verify_secondary_data(dst_bad, {"user.tfb_text": b"expected"}, src)
+                self.assertEqual(ctx_mm.exception.failed_attrs, ["user.tfb_text"])
+
+                # ENOTSUP from os.setxattr raises SecondaryDataUnsupportedError
+                dst_en = root / "sec_en.txt"
+                dst_en.write_bytes(b"main")
+                with mock.patch.object(os, "setxattr", side_effect=OSError(errno.ENOTSUP, "not supported")):
+                    with self.assertRaises(BUNDLE.SecondaryDataUnsupportedError) as ctx_en:
+                        BUNDLE.write_and_verify_secondary_data(dst_en, {"user.a": b"1", "user.b": b"2"}, src)
+                self.assertEqual(sorted(ctx_en.exception.failed_attrs), ["user.a", "user.b"])
+
+            # Simulated macOS Darwin xattr/resource-fork filtering and verification
+            excluded_keys = (
+                "com.apple.quarantine",
+                "com.apple.provenance",
+                "com.apple.macl",
+                "com.apple.decmpfs",
+                "com.apple.rootless",
+                "com.apple.lastuseddate#PS",
+                "com.apple.security.macl",
+                "com.apple.system.test",
+                "com.apple.acl.test",
+                "com.apple.genstore.test",
+            )
+            fake_store: dict[bytes, bytes] = {
+                b"com.apple.ResourceFork": b"fork-bytes-123",
+                b"org.example.marker": b"keep-marker",
+            }
+            for ek in excluded_keys:
+                fake_store[ek.encode("utf-8")] = b"excluded"
+            written_darwin: dict[bytes, bytes] = {}
+            darwin_ctrl = {"fail_set": False, "corrupt_rsrc_fork": False}
+
+            class _FakeDarwinXattrLibc:
+                def listxattr(self, _path_b, buf, size, _opts):
+                    raw = b"\x00".join(fake_store.keys()) + b"\x00"
+                    if buf is None or size == 0:
+                        return len(raw)
+                    ctypes.memmove(buf, raw, len(raw))
+                    return len(raw)
+
+                def getxattr(self, _path_b, name_b, buf, size, _pos, _opts):
+                    data = written_darwin.get(name_b) if name_b in written_darwin else fake_store.get(name_b)
+                    if data is None:
+                        ctypes.set_errno(93)
+                        return -1
+                    if buf is None or size == 0:
+                        return len(data)
+                    ctypes.memmove(buf, data, len(data))
+                    return len(data)
+
+                def setxattr(self, _path_b, name_b, val_b, length, _pos, _opts):
+                    if darwin_ctrl["fail_set"]:
+                        ctypes.set_errno(errno.ENOTSUP)
+                        return -1
+                    written_darwin[name_b] = bytes(val_b[:length])
+                    return 0
+
+            def _fake_rsrc_read(p: Path):
+                if p.is_symlink():
+                    return None
+                if darwin_ctrl["corrupt_rsrc_fork"]:
+                    return b"mismatched-fork"
+                return written_darwin.get(b"com.apple.ResourceFork")
+
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(BUNDLE, "_fs_darwin_libc", return_value=_FakeDarwinXattrLibc()),
+                mock.patch.object(BUNDLE, "_fs_read_rsrc_fork", side_effect=_fake_rsrc_read),
+            ):
+                dw_sec = BUNDLE.read_secondary_data(src)
+                self.assertEqual(
+                    dw_sec,
+                    {
+                        "com.apple.ResourceFork": b"fork-bytes-123",
+                        "org.example.marker": b"keep-marker",
+                    },
+                )
+                for ek in excluded_keys:
+                    self.assertNotIn(ek, dw_sec)
+
+                BUNDLE.write_and_verify_secondary_data(dst, dw_sec, src)
+                self.assertEqual(written_darwin[b"com.apple.ResourceFork"], b"fork-bytes-123")
+                self.assertEqual(written_darwin[b"org.example.marker"], b"keep-marker")
+
+                # Mismatched ..namedfork/rsrc read-back fails loudly
+                darwin_ctrl["corrupt_rsrc_fork"] = True
+                with self.assertRaises(BUNDLE.SecondaryDataUnsupportedError) as ctx_rf:
+                    BUNDLE.write_and_verify_secondary_data(dst, {"com.apple.ResourceFork": b"fork-bytes-123"}, src)
+                self.assertEqual(ctx_rf.exception.failed_attrs, ["com.apple.ResourceFork"])
+
+                # setxattr returning -1 fails loudly for custom xattr
+                darwin_ctrl["corrupt_rsrc_fork"] = False
+                darwin_ctrl["fail_set"] = True
+                with self.assertRaises(BUNDLE.SecondaryDataUnsupportedError) as ctx_ds:
+                    BUNDLE.write_and_verify_secondary_data(dst, {"org.example.marker": b"keep-marker"}, src)
+                self.assertEqual(ctx_ds.exception.failed_attrs, ["org.example.marker"])
+
+    def test_v225_wave2_c02_and_a03_copy_verified_and_exdev_rmdir_unit(self) -> None:
+        import shutil
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "orig.bin"
+            src.write_bytes(b"A" * 8192)
+            os.chmod(src, 0o640)
+            old_ns = (1_700_000_000_000_000_000, 1_700_000_123_000_000_000)
+            os.utime(src, ns=old_ns)
+            has_xattr = sys.platform.startswith("linux") and hasattr(os, "setxattr")
+            if has_xattr:
+                os.setxattr(src, "user.copy_tag", b"v1")
+
+            # 1. copy_file_verified happy path preserves bytes, mode, mtime, xattrs
+            dst_ok = root / "copy_ok.bin"
+            st_c, sha_c, sec_c, _ = BUNDLE.copy_file_verified(src, dst_ok, chunk_size=2048)
+            self.assertEqual(dst_ok.read_bytes(), b"A" * 8192)
+            self.assertEqual(dst_ok.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(dst_ok.stat().st_mtime_ns, old_ns[1])
+            self.assertEqual(sha_c, hashlib.sha256(b"A" * 8192).hexdigest())
+            if has_xattr:
+                self.assertEqual(sec_c, {"user.copy_tag": b"v1"})
+                self.assertEqual(os.getxattr(dst_ok, "user.copy_tag"), b"v1")
+
+            # 2. expected_st mismatch before open raises CopyCoherenceError with zero dst residue
+            src_other = root / "other.bin"
+            src_other.write_bytes(b"B" * 8192)
+            dst_exp = root / "copy_exp.bin"
+            with self.assertRaises(BUNDLE.CopyCoherenceError):
+                BUNDLE.copy_file_verified(src, dst_exp, expected_st=src_other.lstat())
+            self.assertFalse(dst_exp.exists())
+
+            # 3. Forced mid-copy rewrite, truncate, and append raise CopyCoherenceError (max_retries=0)
+            real_copyobj = shutil.copyfileobj
+            for pattern, mutator in (
+                ("rewrite", lambda p: p.write_bytes(b"B" * 8192)),
+                ("truncate", lambda p: p.write_bytes(b"A" * 1024)),
+                ("append", lambda p: p.write_bytes(b"A" * 8192 + b"Z" * 512)),
+            ):
+                p_src = root / f"mut_{pattern}.bin"
+                p_src.write_bytes(b"A" * 8192)
+                p_dst = root / f"mut_{pattern}_dst.bin"
+
+                def _mutate_mid_copy(inp, out, length=16384, _p=p_src, _m=mutator):
+                    out.write(inp.read(1024))
+                    _m(_p)
+                    return real_copyobj(inp, out, length=length)
+
+                with mock.patch.object(shutil, "copyfileobj", side_effect=_mutate_mid_copy):
+                    with self.assertRaises(BUNDLE.CopyCoherenceError, msg=pattern):
+                        BUNDLE.copy_file_verified(p_src, p_dst, chunk_size=2048, max_retries=0)
+                self.assertFalse(p_dst.exists(), pattern)
+
+            # 4. max_retries=1 succeeds cleanly after a one-shot rewrite
+            p_retry = root / "retry.bin"
+            p_retry.write_bytes(b"A" * 8192)
+            p_retry_dst = root / "retry_dst.bin"
+            retry_mtime_ns = 1_700_005_000_000_000_000
+            fired = {"done": False}
+
+            def _rewrite_once(inp, out, length=16384):
+                out.write(inp.read(1024))
+                if not fired["done"]:
+                    fired["done"] = True
+                    p_retry.write_bytes(b"B" * 8192)
+                    os.utime(p_retry, ns=(retry_mtime_ns, retry_mtime_ns))
+                return real_copyobj(inp, out, length=length)
+
+            with mock.patch.object(shutil, "copyfileobj", side_effect=_rewrite_once):
+                BUNDLE.copy_file_verified(p_retry, p_retry_dst, chunk_size=2048, max_retries=1)
+            self.assertTrue(fired["done"])
+            self.assertEqual(p_retry_dst.read_bytes(), b"B" * 8192)
+            self.assertEqual(p_retry_dst.stat().st_mtime_ns, retry_mtime_ns)
+
+            # 5. Coarse-timestamp 2nd-pass SHA-256 catches same-size write with unchanged stat signature
+            p_coarse = root / "coarse.bin"
+            p_coarse.write_bytes(b"A" * 4096)
+            p_coarse_dst = root / "coarse_dst.bin"
+            pinned_sig = BUNDLE._fs_stat_sig(p_coarse.lstat())
+
+            def _coarse_rewrite(inp, out, length=16384):
+                out.write(inp.read(1024))
+                with open(p_coarse, "r+b") as rw:
+                    rw.seek(0)
+                    rw.write(b"X" * 16)
+                return real_copyobj(inp, out, length=length)
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_is_coarse_timestamp_dev", return_value=True),
+                mock.patch.object(BUNDLE, "_fs_stat_sig", return_value=pinned_sig),
+                mock.patch.object(shutil, "copyfileobj", side_effect=_coarse_rewrite),
+            ):
+                with self.assertRaises(BUNDLE.CopyCoherenceError):
+                    BUNDLE.copy_file_verified(p_coarse, p_coarse_dst, chunk_size=1024, max_retries=0)
+            self.assertFalse(p_coarse_dst.exists())
+
+            # 6. Secondary-data drift mid-copy triggers CopyCoherenceError
+            if has_xattr:
+                p_xdrift = root / "xdrift.bin"
+                p_xdrift.write_bytes(b"A" * 4096)
+                os.setxattr(p_xdrift, "user.marker", b"before")
+                p_xdrift_dst = root / "xdrift_dst.bin"
+
+                def _drift_xattr(inp, out, length=16384):
+                    os.setxattr(p_xdrift, "user.marker", b"after")
+                    return real_copyobj(inp, out, length=length)
+
+                with mock.patch.object(shutil, "copyfileobj", side_effect=_drift_xattr):
+                    with self.assertRaises(BUNDLE.CopyCoherenceError):
+                        BUNDLE.copy_file_verified(p_xdrift, p_xdrift_dst, chunk_size=1024, max_retries=0)
+                self.assertFalse(p_xdrift_dst.exists())
+
+            # 7. move_entry_exdev_verified: zero shutil.rmtree(src), happy paths, late child, leaf mutation, symlink retarget
+            real_rmtree = shutil.rmtree
+            ex_dst = root / "ex_dst"
+            ex_dst.mkdir()
+
+            def _forbid_src_rmtree(src_root: Path):
+                sr_abs = os.path.abspath(str(src_root))
+
+                def _guard(path_obj, *args, **kwargs):
+                    p_abs = os.path.abspath(str(path_obj))
+                    if p_abs == sr_abs or p_abs.startswith(sr_abs + os.sep):
+                        raise AssertionError(f"shutil.rmtree must not be called on src: {path_obj}")
+                    return real_rmtree(path_obj, *args, **kwargs)
+
+                return _guard
+
+            # 7a. Happy path: file, symlink, nested dir (with xattr + mtime)
+            ex_f = root / "ex_f.bin"
+            ex_f.write_bytes(b"file-ex")
+            os.utime(ex_f, ns=old_ns)
+            if has_xattr:
+                os.setxattr(ex_f, "user.ex", b"keep-f")
+            with mock.patch.object(shutil, "rmtree", side_effect=_forbid_src_rmtree(ex_f)):
+                BUNDLE.move_entry_exdev_verified(ex_f, ex_dst / "ex_f.bin")
+            self.assertFalse(ex_f.exists())
+            self.assertEqual((ex_dst / "ex_f.bin").read_bytes(), b"file-ex")
+            self.assertEqual((ex_dst / "ex_f.bin").stat().st_mtime_ns, old_ns[1])
+            if has_xattr:
+                self.assertEqual(os.getxattr(ex_dst / "ex_f.bin", "user.ex"), b"keep-f")
+
+            ex_s = root / "ex_s"
+            ex_s.symlink_to("target-1")
+            with mock.patch.object(shutil, "rmtree", side_effect=_forbid_src_rmtree(ex_s)):
+                BUNDLE.move_entry_exdev_verified(ex_s, ex_dst / "ex_s")
+            self.assertFalse(ex_s.is_symlink())
+            self.assertEqual(os.readlink(ex_dst / "ex_s"), "target-1")
+
+            ex_d = root / "ex_d"
+            (ex_d / "sub").mkdir(parents=True)
+            (ex_d / "sub" / "nested.txt").write_bytes(b"nested-data")
+            (ex_d / "lnk").symlink_to("sub/nested.txt")
+            os.utime(ex_d / "sub" / "nested.txt", ns=old_ns)
+            if has_xattr:
+                os.setxattr(ex_d / "sub" / "nested.txt", "user.ex", b"keep-n")
+            with mock.patch.object(shutil, "rmtree", side_effect=_forbid_src_rmtree(ex_d)):
+                BUNDLE.move_entry_exdev_verified(ex_d, ex_dst / "ex_d")
+            self.assertFalse(ex_d.exists())
+            self.assertEqual((ex_dst / "ex_d" / "sub" / "nested.txt").read_bytes(), b"nested-data")
+            self.assertEqual(os.readlink(ex_dst / "ex_d" / "lnk"), "sub/nested.txt")
+            if has_xattr:
+                self.assertEqual(os.getxattr(ex_dst / "ex_d" / "sub" / "nested.txt", "user.ex"), b"keep-n")
+
+            # 7b. Late child added inside src/sub after copy -> retained_sources contains it & file intact
+            d_late = root / "d_late"
+            (d_late / "sub").mkdir(parents=True)
+            (d_late / "sub" / "initial.txt").write_bytes(b"init")
+            real_copy_staged = BUNDLE._fs_copy_tree_staged_with_manifest
+
+            def _add_late_child(*args, **kwargs):
+                res = real_copy_staged(*args, **kwargs)
+                (d_late / "sub" / "late.jpg").write_bytes(b"LATE-CHILD")
+                return res
+
+            with (
+                mock.patch.object(shutil, "rmtree", side_effect=_forbid_src_rmtree(d_late)),
+                mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_add_late_child),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_late:
+                    BUNDLE.move_entry_exdev_verified(d_late, ex_dst / "d_late")
+            self.assertEqual((d_late / "sub" / "late.jpg").read_bytes(), b"LATE-CHILD")
+            self.assertTrue(any("late.jpg" in p for p in ctx_late.exception.retained_sources), ctx_late.exception.retained_sources)
+            self.assertEqual((ex_dst / "d_late" / "sub" / "initial.txt").read_bytes(), b"init")
+
+            # 7c. Leaf file mutated after copy before unlink -> modified leaf retained
+            d_mut = root / "d_mut"
+            d_mut.mkdir()
+            mut_leaf = d_mut / "leaf.txt"
+            mut_leaf.write_bytes(b"before-mut")
+
+            def _mutate_leaf_after_copy(*args, **kwargs):
+                res = real_copy_staged(*args, **kwargs)
+                mut_leaf.write_bytes(b"after-mut-keep")
+                return res
+
+            with (
+                mock.patch.object(shutil, "rmtree", side_effect=_forbid_src_rmtree(d_mut)),
+                mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_mutate_leaf_after_copy),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_mut:
+                    BUNDLE.move_entry_exdev_verified(d_mut, ex_dst / "d_mut")
+            self.assertEqual(mut_leaf.read_bytes(), b"after-mut-keep")
+            self.assertTrue(any("leaf.txt" in p for p in ctx_mut.exception.retained_sources), ctx_mut.exception.retained_sources)
+
+            # 7d. Symlink retargeted after copy before unlink -> retargeted symlink retained
+            s_retgt = root / "s_retgt"
+            s_retgt.symlink_to("orig-target")
+            real_symlink = os.symlink
+
+            def _retarget_after_copy(tgt, dst_p):
+                real_symlink(tgt, dst_p)
+                if Path(dst_p) == ex_dst / "s_retgt":
+                    s_retgt.unlink()
+                    real_symlink("new-target", s_retgt)
+
+            with (
+                mock.patch.object(shutil, "rmtree", side_effect=_forbid_src_rmtree(s_retgt)),
+                mock.patch.object(os, "symlink", side_effect=_retarget_after_copy),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_sym:
+                    BUNDLE.move_entry_exdev_verified(s_retgt, ex_dst / "s_retgt")
+            self.assertTrue(s_retgt.is_symlink())
+            self.assertEqual(os.readlink(s_retgt), "new-target")
+            self.assertEqual(os.readlink(ex_dst / "s_retgt"), "orig-target")
+            self.assertTrue(any("s_retgt" in p for p in ctx_sym.exception.retained_sources), ctx_sym.exception.retained_sources)
+
+    def test_v225_wave2_defect_c08_readonly_mode_file_with_xattr_save_copy_exdev_move(self) -> None:
+        # DEF-v2.2.5-01: os.fchmod(0o444) before write_and_verify_secondary_data() causes EACCES on
+        # user.* xattrs / resource forks, falsely raising SecondaryDataUnsupportedError / HTTP 409.
+        import http.client
+        import json
+        import sys
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            has_linux_xattr = sys.platform.startswith("linux") and hasattr(os, "setxattr")
+            has_darwin_xattr = sys.platform == "darwin"
+
+            src_copy = root / "ro_copy.txt"
+            src_copy.write_bytes(b"readonly-copy-data")
+            src_ex = root / "ro_exdev.txt"
+            src_ex.write_bytes(b"readonly-exdev-data")
+            src_http = root / "ro_http.txt"
+            src_http.write_bytes(b"readonly-http-data")
+
+            if has_linux_xattr:
+                for p in (src_copy, src_ex, src_http):
+                    os.setxattr(p, "user.marker", b"keep-ro")
+            elif has_darwin_xattr:
+                for p in (src_copy, src_ex, src_http):
+                    BUNDLE.write_and_verify_secondary_data(p, {"org.example.marker": b"keep-ro"}, p)
+
+            for p in (src_copy, src_ex, src_http):
+                os.chmod(p, 0o444)
+
+            expected_sec = BUNDLE.read_secondary_data(src_copy)
+            self.assertTrue(expected_sec, "expected fixture to carry a real secondary attribute")
+
+            # 1. copy_file_verified on 0o444 file with xattr
+            dst_copy = root / "ro_copy_out.txt"
+            BUNDLE.copy_file_verified(src_copy, dst_copy)
+            self.assertEqual(dst_copy.read_bytes(), b"readonly-copy-data")
+            self.assertEqual(dst_copy.stat().st_mode & 0o777, 0o444)
+            self.assertEqual(BUNDLE.read_secondary_data(dst_copy), expected_sec)
+
+            # 2. move_entry_exdev_verified on 0o444 file with xattr (use /dev/shm when distinct st_dev)
+            shm_base = Path("/dev/shm")
+            use_shm = shm_base.is_dir() and os.access(shm_base, os.W_OK) and shm_base.stat().st_dev != root.stat().st_dev
+            with tempfile.TemporaryDirectory(dir=str(shm_base if use_shm else root)) as ex_tmp:
+                ex_dst = Path(ex_tmp).resolve() / "ro_exdev_out.txt"
+                BUNDLE.move_entry_exdev_verified(src_ex, ex_dst)
+                self.assertFalse(src_ex.exists())
+                self.assertEqual(ex_dst.read_bytes(), b"readonly-exdev-data")
+                self.assertEqual(ex_dst.stat().st_mode & 0o777, 0o444)
+                self.assertEqual(BUNDLE.read_secondary_data(ex_dst), expected_sec)
+
+            # 3. HTTP POST /_tfb/api/copy and POST /_tfb/api/save on 0o444 file with xattr
+            dst_dir = root / "dst"
+            dst_dir.mkdir()
+            cfg = BUNDLE.ServerConfig(
+                root=root,
+                bind="127.0.0.1",
+                port=0,
+                read_only=False,
+                token=None,
+                follow_symlinks=False,
+                ws_ping_interval=0.0,
+            )
+            srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+            thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thr.start()
+            host, port = srv.server_address[:2]
+
+            def _http(method: str, path: str, body=None):
+                conn = http.client.HTTPConnection(host, port, timeout=10)
+                try:
+                    payload = json.dumps(body).encode("utf-8") if isinstance(body, dict) else None
+                    hdrs = {"Content-Type": "application/json"} if payload is not None else {}
+                    if method == "POST":
+                        hdrs["X-TFB-Action"] = "1"
+                    conn.request(method, path, body=payload, headers=hdrs)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            try:
+                st_l, d_l = _http("GET", "/_tfb/api/list?path=/")
+                self.assertEqual(st_l, 200)
+                ent = next(e for e in d_l["entries"] if e["name"] == "ro_http.txt")
+                dst_id = BUNDLE.make_dir_id(dst_dir)
+
+                st_cp, b_cp = _http(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {
+                        "sources": ["/ro_http.txt"],
+                        "destination": "/dst",
+                        "expected": {"/ro_http.txt": {"kind": ent["kind"], "rev": ent["rev"]}},
+                        "expected_dest_id": dst_id,
+                    },
+                )
+                self.assertEqual(st_cp, 200, b_cp)
+                self.assertEqual((dst_dir / "ro_http.txt").stat().st_mode & 0o777, 0o444)
+                self.assertEqual(BUNDLE.read_secondary_data(dst_dir / "ro_http.txt"), expected_sec)
+
+                st_ed, d_ed = _http("GET", "/_tfb/api/text?path=/ro_http.txt&mode=edit")
+                self.assertEqual(st_ed, 200, d_ed)
+                st_sv, b_sv = _http(
+                    "POST",
+                    "/_tfb/api/save",
+                    {"path": "/ro_http.txt", "content": "updated-ro", "expected_rev": d_ed["rev"]},
+                )
+                self.assertEqual(st_sv, 200, b_sv)
+                self.assertEqual(src_http.read_bytes(), b"updated-ro")
+                self.assertEqual(src_http.stat().st_mode & 0o777, 0o444)
+                self.assertEqual(BUNDLE.read_secondary_data(src_http), expected_sec)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=2)
+
+    def test_v225_wave2d_strict_copy_tree_exdev_propagate_and_rmdir_only_lock(self) -> None:
+        import ctypes
+        import inspect
+        import shutil
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src_f = root / "ex_src.txt"
+            dst_f = root / "ex_dst.txt"
+            src_f.write_bytes(b"exdev-propagate")
+
+            # 1. _fs_try_rename_noreplace propagates EXDEV directly on Linux & macOS; False only when unsupported
+            for plat, fn_attr, expected_args in (
+                ("linux", "renameat2", (-100, -100, 1)),
+                ("darwin", "renameatx_np", (-2, -2, 4)),
+            ):
+                calls: list[tuple[int, int, int]] = []
+                state = {"rc": -1, "err": errno.EXDEV}
+
+                class _Fn:
+                    argtypes = None
+                    restype = None
+
+                    def __call__(self, at1, _p1, at2, _p2, fl):
+                        calls.append((at1, at2, fl))
+                        if state["rc"] != 0:
+                            ctypes.set_errno(state["err"])
+                        return state["rc"]
+
+                fake_libc = types.SimpleNamespace(**{fn_attr: _Fn()})
+                with (
+                    mock.patch.object(sys, "platform", plat),
+                    mock.patch.object(ctypes, "CDLL", return_value=fake_libc),
+                ):
+                    with self.assertRaises(OSError) as ctx_ex:
+                        BUNDLE._fs_try_rename_noreplace(src_f, dst_f)
+                    self.assertEqual(ctx_ex.exception.errno, errno.EXDEV, plat)
+                    self.assertEqual(src_f.read_bytes(), b"exdev-propagate")
+
+                    state["err"] = errno.EEXIST
+                    with self.assertRaises(FileExistsError):
+                        BUNDLE._fs_try_rename_noreplace(src_f, dst_f)
+
+                    unsup_errnos = (
+                        errno.ENOSYS,
+                        errno.EINVAL,
+                        getattr(errno, "ENOTSUP", errno.EINVAL),
+                        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+                    )
+                    for u_err in unsup_errnos:
+                        state["err"] = u_err
+                        self.assertFalse(BUNDLE._fs_try_rename_noreplace(src_f, dst_f), f"{plat} errno={u_err}")
+                self.assertTrue(calls)
+                self.assertTrue(all(c == expected_args for c in calls), calls)
+
+            with mock.patch.object(sys, "platform", "win32"):
+                self.assertFalse(BUNDLE._fs_try_rename_noreplace(src_f, dst_f))
+
+            # 2. copy_tree_staged & _fs_copy_tree_staged_with_manifest default strict_no_clobber=True and remove os.rename fallback
+            for fn in (BUNDLE.copy_tree_staged, BUNDLE._fs_copy_tree_staged_with_manifest):
+                param = inspect.signature(fn).parameters.get("strict_no_clobber")
+                self.assertIsNotNone(param, f"{fn.__name__} missing strict_no_clobber")
+                self.assertEqual(param.kind, inspect.Parameter.KEYWORD_ONLY)
+                self.assertIs(param.default, True)
+
+            d_src = root / "strict_src"
+            d_src.mkdir()
+            (d_src / "a.txt").write_bytes(b"strict-copy-data")
+            real_rename = os.rename
+
+            def _trap_rename(s, d):
+                raise AssertionError(f"os.rename fallback must not be called: {s} -> {d}")
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_trap_rename),
+            ):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "def_ren", allow_rename=True)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "def_noren", allow_rename=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "exp_false_ren", allow_rename=True, strict_no_clobber=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "exp_false_noren", allow_rename=False, strict_no_clobber=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE._fs_copy_tree_staged_with_manifest(d_src, root, "priv_false", allow_rename=False, strict_no_clobber=False)
+
+                # Broken symlink occupying destination preserves link and raises FileExistsError / advances rename candidate
+                broken = root / "broken_slot"
+                broken.symlink_to(root / "does_not_exist")
+                with self.assertRaises(FileExistsError):
+                    BUNDLE.copy_tree_staged(d_src, root, "broken_slot", allow_rename=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError) as ctx_adv:
+                    BUNDLE.copy_tree_staged(d_src, root, "broken_slot", allow_rename=True)
+                self.assertIn("broken_slot (1)", str(ctx_adv.exception))
+                self.assertTrue(broken.is_symlink())
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
+
+            # 3. _fs_move_exdev_no_clobber unconditionally uses rmdir-only cleanup even on same st_dev
+            ex_dst = root / "ex_same_dev_dst"
+            ex_dst.mkdir()
+            real_rmtree = shutil.rmtree
+            real_copy_staged = BUNDLE._fs_copy_tree_staged_with_manifest
+
+            def _guard_src_rmtree(src_root: Path):
+                sr_abs = os.path.abspath(str(src_root))
+
+                def _fn(path_obj, *args, **kwargs):
+                    p_abs = os.path.abspath(str(path_obj))
+                    if p_abs == sr_abs or p_abs.startswith(sr_abs + os.sep):
+                        raise AssertionError(f"shutil.rmtree must not be called on src: {path_obj}")
+                    return real_rmtree(path_obj, *args, **kwargs)
+
+                return _fn
+
+            d_ok = root / "same_dev_ok"
+            (d_ok / "sub").mkdir(parents=True)
+            (d_ok / "sub" / "f.txt").write_bytes(b"ok-same-dev")
+            with mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(d_ok)):
+                BUNDLE._fs_move_exdev_no_clobber(d_ok, ex_dst / "same_dev_ok")
+            self.assertFalse(d_ok.exists())
+            self.assertEqual((ex_dst / "same_dev_ok" / "sub" / "f.txt").read_bytes(), b"ok-same-dev")
+
+            d_late = root / "same_dev_late"
+            d_late.mkdir()
+            (d_late / "init.txt").write_bytes(b"init-bytes")
+
+            def _inject_late(*args, **kwargs):
+                res = real_copy_staged(*args, **kwargs)
+                (d_late / "late.jpg").write_bytes(b"LATE-SAME-DEV")
+                return res
+
+            with (
+                mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(d_late)),
+                mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_inject_late),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_late:
+                    BUNDLE._fs_move_exdev_no_clobber(d_late, ex_dst / "same_dev_late")
+            self.assertEqual((d_late / "late.jpg").read_bytes(), b"LATE-SAME-DEV")
+            self.assertTrue(any("late.jpg" in p for p in ctx_late.exception.retained_sources), ctx_late.exception.retained_sources)
+            self.assertEqual((ex_dst / "same_dev_late" / "init.txt").read_bytes(), b"init-bytes")
+
+            d_mut = root / "same_dev_mut"
+            d_mut.mkdir()
+            mut_leaf = d_mut / "leaf.txt"
+            mut_leaf.write_bytes(b"before")
+
+            def _inject_mut(*args, **kwargs):
+                res = real_copy_staged(*args, **kwargs)
+                mut_leaf.write_bytes(b"after-keep")
+                return res
+
+            with (
+                mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(d_mut)),
+                mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_inject_mut),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_mut:
+                    BUNDLE._fs_move_exdev_no_clobber(d_mut, ex_dst / "same_dev_mut")
+            self.assertEqual(mut_leaf.read_bytes(), b"after-keep")
+            self.assertTrue(any("leaf.txt" in p for p in ctx_mut.exception.retained_sources), ctx_mut.exception.retained_sources)
+
+            d_nc = root / "same_dev_nc"
+            d_nc.mkdir()
+            (d_nc / "k.txt").write_bytes(b"keep-nc")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_trap_rename),
+            ):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE._fs_move_exdev_no_clobber(d_nc, ex_dst / "same_dev_nc")
+            self.assertEqual((d_nc / "k.txt").read_bytes(), b"keep-nc")
+            self.assertFalse((ex_dst / "same_dev_nc").exists())
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in ex_dst.iterdir()))
+
+            # 4. move_entry_no_clobber direct EXDEV & distinct-st_dev routing + error propagation outside try/except
+            real_try_rn = BUNDLE._fs_try_rename_noreplace
+            real_link = os.link
+            mv_f = root / "rt_file.txt"
+            mv_f.write_bytes(b"rt-f")
+            mv_d = root / "rt_dir"
+            mv_d.mkdir()
+            (mv_d / "inner.txt").write_bytes(b"rt-d")
+            mv_s = root / "rt_sym"
+            mv_s.symlink_to("rt-target")
+
+            for src_obj, dst_name, label in (
+                (mv_f, "rt_file.txt", "file"),
+                (mv_d, "rt_dir", "dir"),
+                (mv_s, "rt_sym", "symlink"),
+            ):
+                s_abs = os.path.abspath(str(src_obj))
+
+                def _exdev_on_src(s: Path, d: Path, _sa=s_abs) -> bool:
+                    if os.path.abspath(str(s)) == _sa:
+                        raise OSError(errno.EXDEV, "cross-device")
+                    return real_try_rn(s, d)
+
+                def _trap_link_src(s, d, _sa=s_abs):
+                    if os.path.abspath(str(s)) == _sa:
+                        raise AssertionError(f"os.link must not be called on {label}")
+                    return real_link(s, d)
+
+                def _trap_rn_src(s, d, _sa=s_abs):
+                    if os.path.abspath(str(s)) == _sa:
+                        raise AssertionError(f"os.rename must not be called on {label}")
+                    return real_rename(s, d)
+
+                with (
+                    mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_on_src),
+                    mock.patch.object(os, "link", side_effect=_trap_link_src),
+                    mock.patch.object(os, "rename", side_effect=_trap_rn_src),
+                    mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(src_obj)),
+                ):
+                    BUNDLE.move_entry_no_clobber(src_obj, ex_dst / dst_name)
+                self.assertFalse(src_obj.exists() or src_obj.is_symlink(), label)
+            self.assertEqual((ex_dst / "rt_file.txt").read_bytes(), b"rt-f")
+            self.assertEqual((ex_dst / "rt_dir" / "inner.txt").read_bytes(), b"rt-d")
+            self.assertEqual(os.readlink(ex_dst / "rt_sym"), "rt-target")
+
+            # Non-EXDEV OSError from _fs_try_rename_noreplace propagates without invoking _fs_move_exdev_no_clobber
+            eacces_src = root / "eacces.txt"
+            eacces_src.write_bytes(b"stay")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=PermissionError(errno.EACCES, "denied")),
+                mock.patch.object(BUNDLE, "_fs_move_exdev_no_clobber", side_effect=AssertionError("must not call exdev")),
+            ):
+                with self.assertRaises(PermissionError):
+                    BUNDLE.move_entry_no_clobber(eacces_src, ex_dst / "eacces.txt")
+            self.assertEqual(eacces_src.read_bytes(), b"stay")
+
+            # Distinct st_dev when _fs_try_rename_noreplace returns False routes dir & symlink outside try/except OSError
+            real_lstat = Path.lstat
+            for is_dir in (True, False):
+                xd_src = root / ("xd_dir" if is_dir else "xd_sym")
+                if is_dir:
+                    xd_src.mkdir()
+                else:
+                    xd_src.symlink_to("xd-tgt")
+                xd_dst = ex_dst / xd_src.name
+
+                def _fake_lstat(self_p: Path, _target=xd_src):
+                    st = real_lstat(self_p)
+                    if self_p == _target:
+                        attrs = {k: getattr(st, k) for k in dir(st) if k.startswith("st_")}
+                        attrs["st_dev"] = st.st_dev + 99999
+                        return types.SimpleNamespace(**attrs)
+                    return st
+
+                with (
+                    mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(Path, "lstat", _fake_lstat),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                    mock.patch.object(BUNDLE, "_fs_move_exdev_no_clobber") as mock_exdev,
+                ):
+                    BUNDLE.move_entry_no_clobber(xd_src, xd_dst)
+                    mock_exdev.assert_called_once_with(xd_src, xd_dst)
+
+                # Errors raised by _fs_move_exdev_no_clobber MUST propagate (never swallowed by st_dev guard)
+                for err_obj in (
+                    OSError(errno.ENOSPC, "disk full"),
+                    BUNDLE.NoClobberUnsupportedError("no-clobber"),
+                    BUNDLE.CrossDevicePartialMoveError(xd_src, xd_dst, "partial", retained_sources=[str(xd_src)]),
+                ):
+                    with (
+                        mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                        mock.patch.object(Path, "lstat", _fake_lstat),
+                        mock.patch.object(os, "rename", side_effect=_trap_rename),
+                        mock.patch.object(BUNDLE, "_fs_move_exdev_no_clobber", side_effect=err_obj),
+                    ):
+                        with self.assertRaises(type(err_obj)):
+                            BUNDLE.move_entry_no_clobber(xd_src, xd_dst)
+
+    def test_v225_wave3_move_entry_no_clobber_removes_same_dev_os_rename_fallback(self) -> None:
+        import ast
+        from tfb import fs as tfb_fs
+
+        fs_src_text = (REPO_ROOT / "src" / "tfb" / "fs.py").read_text(encoding="utf-8")
+        tree = ast.parse(fs_src_text)
+        os_rename_calls = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "os"
+            and node.func.attr == "rename"
+        ]
+        self.assertEqual(os_rename_calls, [], f"unexpected os.rename() calls in src/tfb/fs.py lines: {os_rename_calls}")
+
+        def _trap_rename(s, d):
+            raise AssertionError(f"os.rename fallback must never be invoked: {s} -> {d}")
+
+        base_dir = "/dev/shm" if (Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)) else None
+        for label, mod in (("bundle", BUNDLE), ("modular", tfb_fs)):
+            with tempfile.TemporaryDirectory(dir=base_dir) as tmp:
+                root = Path(tmp).resolve()
+                # Same-device directory
+                d_src = root / "d_src"
+                d_src.mkdir()
+                (d_src / "inside.txt").write_bytes(b"keep-dir")
+                d_dst_absent = root / "d_dst_absent"
+                d_dst_exists = root / "d_dst_exists"
+                d_dst_exists.mkdir()
+                with (
+                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                ):
+                    with self.assertRaises(mod.NoClobberUnsupportedError):
+                        mod.move_entry_no_clobber(d_src, d_dst_absent)
+                    self.assertTrue(d_src.is_dir(), label)
+                    self.assertEqual((d_src / "inside.txt").read_bytes(), b"keep-dir", label)
+                    self.assertFalse(d_dst_absent.exists(), label)
+                    with self.assertRaises(FileExistsError):
+                        mod.move_entry_no_clobber(d_src, d_dst_exists)
+                    self.assertTrue(d_src.is_dir(), label)
+
+                # Same-device symlink
+                target_f = root / "target.txt"
+                target_f.write_bytes(b"target-bytes")
+                sym_src = root / "sym_src"
+                sym_src.symlink_to("target.txt")
+                sym_dst_absent = root / "sym_dst_absent"
+                sym_dst_exists = root / "sym_dst_exists"
+                sym_dst_exists.write_bytes(b"existing-occupant")
+                self.assertEqual(sym_src.lstat().st_dev, sym_dst_absent.parent.stat().st_dev, f"{label}: expected single st_dev dir")
+                with (
+                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                ):
+                    with self.assertRaises(mod.NoClobberUnsupportedError):
+                        mod.move_entry_no_clobber(sym_src, sym_dst_absent)
+                    self.assertTrue(sym_src.is_symlink(), label)
+                    self.assertEqual(os.readlink(sym_src), "target.txt", label)
+                    self.assertFalse(sym_dst_absent.exists() or sym_dst_absent.is_symlink(), label)
+                    with self.assertRaises(FileExistsError):
+                        mod.move_entry_no_clobber(sym_src, sym_dst_exists)
+                    self.assertTrue(sym_src.is_symlink(), label)
+                    self.assertEqual(sym_dst_exists.read_bytes(), b"existing-occupant", label)
+
+                # Same-device regular file with os.link returning ENOTSUP
+                f_src = root / "f_src.txt"
+                f_src.write_bytes(b"file-bytes")
+                f_dst_absent = root / "f_dst_absent.txt"
+                f_dst_exists = root / "f_dst_exists.txt"
+                f_dst_exists.write_bytes(b"existing-file")
+                no_link_err = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
+                with (
+                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(os, "link", side_effect=OSError(no_link_err, "not supported")),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                ):
+                    with self.assertRaises(mod.NoClobberUnsupportedError):
+                        mod.move_entry_no_clobber(f_src, f_dst_absent)
+                    self.assertEqual(f_src.read_bytes(), b"file-bytes", label)
+                    self.assertFalse(f_dst_absent.exists(), label)
+                    with self.assertRaises(FileExistsError):
+                        mod.move_entry_no_clobber(f_src, f_dst_exists)
+                    self.assertEqual(f_src.read_bytes(), b"file-bytes", label)
+                    self.assertEqual(f_dst_exists.read_bytes(), b"existing-file", label)
+
+    def test_v225_wave3_diff_split_lines_unicode_separators_unit(self) -> None:
+        self.assertEqual(BUNDLE._diff_split_lines(""), ([], []))
+        self.assertEqual(BUNDLE._diff_split_lines("a\nb\n"), (["a", "b"], ["\n", "\n"]))
+        self.assertEqual(BUNDLE._diff_split_lines("a\r\nb\r\n"), (["a", "b"], ["\r\n", "\r\n"]))
+        self.assertEqual(BUNDLE._diff_split_lines("a\rb"), (["a", "b"], ["\r", ""]))
+        self.assertEqual(BUNDLE._diff_split_lines("a\r\nb\nc\rd"), (["a", "b", "c", "d"], ["\r\n", "\n", "\r", ""]))
+        self.assertEqual(BUNDLE._diff_split_lines("solo"), (["solo"], [""]))
+
+        separators = [
+            ("U+2028", "\u2028"),
+            ("U+2029", "\u2029"),
+            ("NEL", "\u0085"),
+            ("FF", "\x0c"),
+            ("VT", "\x0b"),
+            ("FS", "\x1c"),
+            ("GS", "\x1d"),
+            ("RS", "\x1e"),
+        ]
+        for label, sep in separators:
+            sample = f"abc{sep}def"
+            lines, ends = BUNDLE._diff_split_lines(sample + "\n")
+            self.assertEqual(lines, [sample], label)
+            self.assertEqual(ends, ["\n"], label)
+
+        text_separators = [
+            ("U+2028", "\u2028"),
+            ("U+2029", "\u2029"),
+            ("NEL", "\u0085"),
+            ("FF", "\x0c"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for label, sep in text_separators:
+                for eol_name, nl in (("LF", "\n"), ("CRLF", "\r\n"), ("None", ""), ("CR", "\r")):
+                    pa = root / f"{label}_{eol_name}_a.txt"
+                    pb = root / f"{label}_{eol_name}_b.txt"
+                    pa.write_bytes(f"abc{sep}def{nl}".encode("utf-8"))
+                    pb.write_bytes(f"abc{sep}xyz{nl}".encode("utf-8"))
+                    res = BUNDLE.compute_file_diff(root, pa, pb)
+                    self.assertEqual(res["mode"], "text", (label, eol_name))
+                    self.assertEqual(res["a"]["lines"], 1, (label, eol_name))
+                    self.assertEqual(res["b"]["lines"], 1, (label, eol_name))
+                    expected_export = eol_name in ("LF", "CRLF", "None")
+                    self.assertIs(res["patch_exportable"], expected_export, (label, eol_name, res.get("patch_block_reason")))
+
+                # Mixed EOL stays unexportable and preserves separators inside lines
+                ma = root / f"{label}_mix_a.txt"
+                mb = root / f"{label}_mix_b.txt"
+                ma.write_bytes(f"a{sep}1\r\nb{sep}2\n".encode("utf-8"))
+                mb.write_bytes(f"a{sep}1\r\nb{sep}3\n".encode("utf-8"))
+                res_m = BUNDLE.compute_file_diff(root, ma, mb)
+                self.assertEqual(res_m["a"]["lines"], 2, label)
+                self.assertIs(res_m["patch_exportable"], False, label)
+
+                # slice_diff_gap keeps Unicode separator intact on one line
+                ga = root / f"{label}_gap_a.txt"
+                gb = root / f"{label}_gap_b.txt"
+                gap_line = f"mid{sep}keep"
+                ga.write_bytes((f"head\n{gap_line}\n" + "\n".join(f"eq{i}" for i in range(10)) + "\ntail_a\n").encode("utf-8"))
+                gb.write_bytes((f"head\n{gap_line}\n" + "\n".join(f"eq{i}" for i in range(10)) + "\ntail_b\n").encode("utf-8"))
+                sliced, err = BUNDLE.slice_diff_gap(ga, gb, (1, 2), (1, 2))
+                self.assertIsNone(err, label)
+                self.assertEqual(sliced["rows"][0]["text_a"], gap_line, label)
+                self.assertEqual(sliced["rows"][0]["text_b"], gap_line, label)
+
+    def test_v225_wave3_risk_matrix_r1_r2_enospc_flush_and_eio_unlink_boundaries(self) -> None:
+        import http.client
+        import json
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Risk #1/#2 (R1, R2): ENOSPC during fsync_file_and_parent in HTTP Save leaves prior file intact & zero staging residue
+            doc = root / "important.txt"
+            doc.write_text("original-committed\n", encoding="utf-8")
+            cfg = BUNDLE.ServerConfig(
+                root=root,
+                bind="127.0.0.1",
+                port=0,
+                read_only=False,
+                token=None,
+                follow_symlinks=False,
+                ws_ping_interval=0.0,
+            )
+            srv = BUNDLE.ReusableTCPServer(("127.0.0.1", 0), BUNDLE.FileBrowserHandler, config=cfg)
+            thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thr.start()
+            host, port = srv.server_address[:2]
+
+            def _http(method: str, path: str, body=None, hdrs=None):
+                conn = http.client.HTTPConnection(host, port, timeout=10)
+                try:
+                    payload = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+                    h = dict(hdrs or {})
+                    if method == "POST":
+                        h.setdefault("X-TFB-Action", "1")
+                    if isinstance(body, dict):
+                        h.setdefault("Content-Type", "application/json")
+                    conn.request(method, path, body=payload, headers=h)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            try:
+                st_e, d_e = _http("GET", "/_tfb/api/text?path=/important.txt&mode=edit")
+                self.assertEqual(st_e, 200)
+                with mock.patch.object(BUNDLE, "fsync_file_and_parent", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    st_s, d_s = _http(
+                        "POST",
+                        "/_tfb/api/save",
+                        {"path": "/important.txt", "content": "should-not-replace\n", "expected_rev": d_e["rev"]},
+                    )
+                self.assertGreaterEqual(st_s, 400, d_s)
+                self.assertFalse(d_s.get("ok"), d_s)
+                self.assertEqual(doc.read_text(encoding="utf-8"), "original-committed\n")
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in root.iterdir()))
+
+                # Also verify ENOSPC during raw upload leaves zero staging residue and existing file untouched
+                with mock.patch.object(BUNDLE, "fsync_file_and_parent", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    st_u, d_u = _http(
+                        "POST",
+                        "/_tfb/api/upload?path=/&conflict=overwrite",
+                        body=b"new-upload-bytes",
+                        hdrs={
+                            "Content-Type": "application/octet-stream",
+                            "X-TFB-Filename": "important.txt",
+                            "X-TFB-Dest-Id": BUNDLE.make_dir_id(root),
+                        },
+                    )
+                self.assertGreaterEqual(st_u, 400, d_u)
+                self.assertEqual(doc.read_text(encoding="utf-8"), "original-committed\n")
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in root.iterdir()))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=2)
+
+            # Risk #3 (R2): Simulated EIO on source unlink during EXDEV move retains source & raises CrossDevicePartialMoveError
+            src_eio = root / "src_eio.bin"
+            dst_eio = root / "dst_eio.bin"
+            src_eio.write_bytes(b"eio-payload-data")
+            real_unlink = Path.unlink
+
+            def _fail_unlink(self_path: Path, *args, **kwargs):
+                if self_path.resolve() == src_eio.resolve():
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_unlink(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", _fail_unlink):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_eio:
+                    BUNDLE.move_entry_exdev_verified(src_eio, dst_eio)
+            self.assertEqual(src_eio.read_bytes(), b"eio-payload-data")
+            self.assertEqual(dst_eio.read_bytes(), b"eio-payload-data")
+            self.assertTrue(
+                any("src_eio.bin" in p for p in ctx_eio.exception.retained_sources),
+                ctx_eio.exception.retained_sources,
+            )
 
 

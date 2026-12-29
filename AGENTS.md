@@ -67,6 +67,7 @@ Before running `git commit` in a fresh environment or session:
 - **Merge-Commit-only (`--no-ff`) PRs** for `test -> dev` and `dev -> main`. Always push `origin/dev` **before** pushing `test`.
 - **Mandatory user confirmation:** Obtain explicit user approval before every `git commit`, `git push`, branch merge, PR creation/merge, or release tag.
 - **Version release sync:** On every release, synchronize `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` version docstring, rebuilt `file_browser.py`, all 4 `docs/screenshots/*.png` (regenerated via `scripts/generate_screenshots.py` against the rebuilt bundle), `CHANGELOG.md`, `README.md`, `docs/design.md`, and the active upgrade plan — zero `tests/` edits on `dev` once version-decoupled.
+- **Canonical lifecycle naming (`v2.2.5+`):** Use `Prep-A/B` -> `Wave 1a/1b...` -> `Release-A/B/C` (retiring legacy `Phase` numbering) per [docs/architecture/dev-test-workflow.md](docs/architecture/dev-test-workflow.md).
 
 ## Verification & Testing Gate (Mandatory)
 
@@ -74,5 +75,5 @@ Before running `git commit` in a fresh environment or session:
   - `python3 -BP scripts/build.py --check --stats` exits `0` within [budgets.json](docs/architecture/budgets.json) ceilings.
   - `node --check` passes on frontend JS sources.
   - `python3 -BP -m unittest -v test_file_browser.py` passes 100% with **`0 skipped`** (Playwright real-browser E2E MUST run, zero console/page errors, zero unexpected native dialogs, zero non-loopback requests).
-  - Once installed (Phase 4), run `python3 -BP scripts/verify.py --full` as the single mandatory verification gate.
+  - Run `python3 -BP scripts/verify.py --full` as the single mandatory verification gate.
 - Every new feature/fix ships with 5-layer coverage (Unit/Boundary, HTTP/API & Security, Bundle Parity/CLI, Playwright E2E desktop + `360px` + Light/Dark + `--read-only`, Adversarial/Regression) authored in an Independent Test Conversation on `test`.

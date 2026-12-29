@@ -1,13 +1,13 @@
 ---
 name: release-version
-description: "Orchestrates the three-stage release process: Phase 6a dev release sync (version bump, bundle rebuild, screenshots, docs, zero tests/ edits), Phase 6b independent test final sign-off, and Phase 6c Human release gate (Rulesets, merge settings, push ordering, Merge Commit PR to main, tag, and post-release branch sync). Use when preparing a versioned release. Not for feature development, mid-cycle QA testing, or standalone screenshot updates."
+description: "Orchestrates the three-stage release process: Release-A dev release sync (version bump, bundle rebuild, screenshots, docs, zero tests/ edits), Release-B independent test final sign-off, and Release-C Human release gate (Rulesets, merge settings, push ordering, Merge Commit PR to main, tag, and post-release branch sync). Use when preparing a versioned release. Not for feature development, mid-cycle QA testing, or standalone screenshot updates."
 ---
 
 # Release Version Workflow
 
-Structured release checklist enforcing zero `tests/` edits on `dev`, SHA-bound final verification on `test`, and explicit Human confirmation before every Git/GitHub publication step. See [dev-test-workflow.md](../../../docs/architecture/dev-test-workflow.md) and [AGENTS.md](../../../AGENTS.md).
+Structured release checklist enforcing zero `tests/` edits on `dev`, SHA-bound final verification on `test`, and explicit Human confirmation before every Git/GitHub publication step. From `v2.2.5` onward, `Release-A/B/C` replaces legacy `Phase 6a/6b/6c` naming per [dev-test-workflow.md](../../../docs/architecture/dev-test-workflow.md). See [AGENTS.md](../../../AGENTS.md) for repository invariants.
 
-## Phase 6a — Dev Release Sync (`dev`, Zero `tests/` or Governance Edits)
+## Release-A — Dev Release Sync (`dev`, Zero `tests/` or Governance Edits)
 
 1. Ensure the multi-branch fetch refspec is configured (`+refs/heads/*:refs/remotes/origin/*`) and fast-forward `dev` to pick up merged `test -> dev` commits:
    ```bash
@@ -27,7 +27,7 @@ Structured release checklist enforcing zero `tests/` edits on `dev`, SHA-bound f
 6. Run `python3 -BP scripts/verify.py --full --mode dev-provenance --base origin/main` (`0 skipped`).
 7. Verify dynamic Git commit identity per [AGENTS.md](../../../AGENTS.md) and obtain **explicit user confirmation** before committing `dev_sha_rc` on `dev`.
 
-## Phase 6b — Final Release Verification Sign-Off (`test`, Local Pre-Push)
+## Release-B — Final Release Verification Sign-Off (`test`, Local Pre-Push)
 
 *(Run inside a fresh Independent Test Conversation. Do **not** push `test` before `origin/dev` holds `dev_sha_rc`.)*
 
@@ -39,7 +39,7 @@ Structured release checklist enforcing zero `tests/` edits on `dev`, SHA-bound f
 3. Run `python3 -BP scripts/verify.py --full --mode static` against the exact shipped `file_browser.py` bundle (`0 skipped`, `0 failures`, `0 errors`).
 4. Issue the final SHA-Bound Release Verification Receipt. Any subsequent non-prose edit on `dev` invalidates this receipt.
 
-## Phase 6c — Human Release Gate
+## Release-C — Human Release Gate
 
 With **explicit user confirmation before every command/action**:
 

@@ -16,6 +16,7 @@
 - `test_ws_security_cli.py` — WebSocket framing, CSRF, `--read-only`, `--token`, CLI/NIC binding, watcher, EXIF guards, canonical `/_tfb/*` security matrix
 - `test_frontend_build_and_http.py` — HTML minifier, esbuild compile + `node --check`, determinism/ceilings, shell gzip/ETag/304, `TCP_NODELAY`
 - `test_edge_cases_and_cli.py` — dev/bundle parity, API edge cases, static dialog/`<select>` checks, WS Ping heartbeat, CLI errors
+- `test_cross_storage.py` — `CrossStorageAndCliTests`: multi-storage capabilities (APFS/HFSX/FAT32), coarse timestamps (`C01`), real `curl` CLI matrix (`C03`), Unicode normalization move (`C06`)
 - `e2e_harness.py` — `_SubprocessServer`, `E2EBaseCase` (single Playwright skip & `_open_page` listeners)
 - `test_e2e_core_layout.py` — `E2ECoreLayoutTests`: boot, theme, toolbar, scroll cues, breadcrumbs, layout shift
 - `test_e2e_crud_upload.py` — `E2ECrudUploadTests`: CRUD, WS sync, readonly/token, upload dock/FIFO, confirm/copy

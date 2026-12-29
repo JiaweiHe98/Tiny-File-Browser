@@ -84,7 +84,11 @@ function buildCrumbNode(crumb, { isRoot, isCurrent, onNavigate = null }) {
         node.setAttribute("aria-current", "page");
     } else {
         node.href = crumb.href || encodePathSegments(crumb.path);
-        if (!onNavigate) node.dataset.dropDir = crumb.path;
+        if (!onNavigate) {
+            node.dataset.dropDir = crumb.path;
+            const did = (state.breadcrumbDirIds && state.breadcrumbDirIds[crumb.path]) || "";
+            if (did) node.dataset.dropDirId = did;
+        }
         node.addEventListener("click", (ev) => {
             ev.preventDefault();
             ev.stopPropagation();

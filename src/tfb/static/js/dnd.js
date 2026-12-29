@@ -188,6 +188,9 @@ document.addEventListener("drop", async (ev) => {
         try { paths = JSON.parse(ev.dataTransfer.getData(TFB_DRAG_MIME) || "[]"); } catch (_) { paths = []; }
     }
     const dropTarget = dest || state.currentPath;
+    const dropDestId = targetEl
+        ? (targetEl.dataset.dropDirId || (dest === state.currentPath ? (state.currentDirId || "") : ((resolveEntry(dest) && resolveEntry(dest).dir_id) || "")))
+        : (state.currentDirId || "");
     const dropConflict = state.conflictPolicy || "rename";
     const dropSnapshot = isExt ? snapshotDroppedItems(ev) : null;
     clearDragState();
@@ -202,16 +205,16 @@ document.addEventListener("drop", async (ev) => {
         try {
             const op = copyMode ? "copy" : "move";
             const body = { sources: paths, destination: dest };
-            if (!copyMode) {
-                const expected = {};
-                for (const p of paths) {
-                    const item = resolveEntry(p);
-                    if (item && (item.kind || item.rev)) {
-                        expected[p] = { kind: item.kind || "", rev: item.rev || "" };
-                    }
+            if (dropDestId) body.expected_dest_id = dropDestId;
+            const expected = {};
+            for (const p of paths) {
+                const item = resolveEntry(p);
+                if (item && (item.kind || item.rev)) {
+                    const resolvedRev = await _resolveCoarseFileRev(item);
+                    expected[p] = { kind: item.kind || "", rev: resolvedRev };
                 }
-                body.expected = expected;
             }
+            if (Object.keys(expected).length) body.expected = expected;
             const res = await apiPost("/_tfb/api/" + op, body);
             if (Array.isArray(res.results)) {
                 applyBatchResults(res.results);
@@ -239,7 +242,7 @@ document.addEventListener("drop", async (ev) => {
     }
 
     const { files, emptyDirs, errors } = await collectDroppedEntries(dropSnapshot);
-    uploadQueue(files, emptyDirs, dropTarget, { conflict: dropConflict, enumErrors: errors });
+    uploadQueue(files, emptyDirs, dropTarget, { conflict: dropConflict, enumErrors: errors, targetDirId: dropDestId });
 });
 
 document.addEventListener("dragend", clearDragState);

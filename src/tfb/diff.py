@@ -32,6 +32,23 @@ _DIFF_MAX_INTRALINE_CHARS = 500
 _DIFF_MIN_SIMILARITY = 0.25
 _DIFF_TAIL_ALIGN_SCAN = 4096
 _DIFF_TOKEN_RE = re.compile(r"\w+|\s+|[^\w\s]")
+_DIFF_EOL_RE = re.compile(r"\r\n|\n|\r")
+
+
+def _diff_split_lines(text: str) -> tuple[list[str], list[str]]:
+    if not text:
+        return [], []
+    lines: list[str] = []
+    ends: list[str] = []
+    pos = 0
+    for m in _DIFF_EOL_RE.finditer(text):
+        lines.append(text[pos : m.start()])
+        ends.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        lines.append(text[pos:])
+        ends.append("")
+    return lines, ends
 
 
 class DiffFileChangedError(OSError):
@@ -141,11 +158,9 @@ def _diff_inspect_text(
         text = payload.decode("utf-8", errors="replace")
     eol = _diff_detect_eol(text)
     trailing_nl = text.endswith("\n") or text.endswith("\r")
-    lines = text.splitlines()
+    lines, all_ends = _diff_split_lines(text)
     lines_truncated = len(lines) > max_lines
-    line_ends: list[str] = []
-    if eol == "Mixed" and not lines_truncated:
-        line_ends = [ln[len(ln.rstrip("\r\n")) :] for ln in text.splitlines(keepends=True)]
+    line_ends: list[str] = all_ends if (eol == "Mixed" and not lines_truncated) else []
     if lines_truncated:
         lines = lines[-max_lines:] if tail else lines[:max_lines]
     return {
@@ -460,8 +475,8 @@ def compute_file_diff(
         sha_b, st_b = _diff_stable_sha256(path_b, st_b)
         exif_a = extract_image_exif(path_a)
         exif_b = extract_image_exif(path_b)
-        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a)
-        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b)
+        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a, allow_probe=False)
+        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b, allow_probe=False)
         meta_a.update({"width": exif_a.get("width"), "height": exif_a.get("height"), "format": exif_a.get("format"), "sha256": sha_a, "rev": rev_a})
         meta_b.update({"width": exif_b.get("width"), "height": exif_b.get("height"), "format": exif_b.get("format"), "sha256": sha_b, "rev": rev_b})
         identical: bool | None = (sha_a == sha_b) if (sha_a is not None and sha_b is not None) else (False if size_a != size_b else None)
@@ -484,8 +499,8 @@ def compute_file_diff(
             sha_a, st_a = _diff_stable_sha256(path_a, st_a)
         if sha_b is None:
             sha_b, st_b = _diff_stable_sha256(path_b, st_b)
-        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a)
-        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b)
+        rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a, allow_probe=False)
+        rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b, allow_probe=False)
         meta_a.update({"sha256": sha_a, "rev": rev_a})
         meta_b.update({"sha256": sha_b, "rev": rev_b})
         identical_bin: bool | None = (sha_a == sha_b) if (sha_a is not None and sha_b is not None) else (False if total_a != total_b else None)
@@ -685,8 +700,8 @@ def compute_file_diff(
         exact_identical=exact_identical,
     )
 
-    rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a)
-    rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b)
+    rev_a = make_content_rev(st_a, sha_a) if sha_a is not None else make_entry_rev(path_a, st_a, allow_probe=False)
+    rev_b = make_content_rev(st_b, sha_b) if sha_b is not None else make_entry_rev(path_b, st_b, allow_probe=False)
 
     meta_a.update({
         "lines": len(lines_a),

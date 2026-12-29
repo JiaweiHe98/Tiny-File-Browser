@@ -23,6 +23,20 @@ python3 -BP scripts/verify.py --full --mode test-diff --base origin/dev --receip
 
 *(Attach or link completed [Traceability Matrix](./traceability-matrix.md).)*
 
+## Per-ID Audit Disposition Table
+
+*(Required whenever an audit report under `docs/audits/` is referenced; use one row per audit ID even when tests are shared.)*
+
+| ID & Priority | Candidate SHA & Role | Fixture, Platform & Event Order | Baseline vs Candidate Outcome | Independent Test Path & Evidence | Disposition & Remaining Boundary |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `<ID / P0..P2>` | `<sha / role>` | `<fs capabilities, client, harness>` | `<baseline vs candidate>` | `<tests/...::Class.test_method>` | `<verified fixed / safely disabled / policy resolved / open / unverified>` |
+
+## Untested Environments & Remaining Boundaries
+
+*(Mandatory. Never count an unavailable OS, filesystem, network share, or hardware fault condition as a pass.)*
+
+- `<None — or list untested platforms/conditions (e.g., Windows NTFS ADS, exFAT, SMB/NFS, sudden power loss, physical USB unplug) and affected features>`
+
 ## Defects Found & Verified Fixed
 
 - `<None — or list Defect IDs, test_repro_sha, and fix dev_sha verified green>`

@@ -311,6 +311,122 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 BUNDLE.resolve_browse_path(root, "/p.txt", encoded=False),
             )
 
+    def test_v225_wave2_dev_vs_bundle_parity(self) -> None:
+        from tfb import fs as tfb_fs
+
+        exc_names = (
+            "NoClobberUnsupportedError",
+            "SecondaryDataUnsupportedError",
+            "CopyCoherenceError",
+            "CrossDevicePartialMoveError",
+        )
+        fn_names = (
+            "register_staging_inode",
+            "open_dir_fd",
+            "unlink_staging_by_dir_fd",
+            "track_active_upload_ancestors",
+            "release_active_upload_ancestors",
+            "has_active_upload_in_dir",
+            "close_fd_quiet",
+            "rename_dir_no_clobber",
+            "read_secondary_data",
+            "write_and_verify_secondary_data",
+            "copy_file_verified",
+            "move_entry_exdev_verified",
+        )
+        for name in exc_names:
+            self.assertTrue(issubclass(getattr(tfb_fs, name), OSError), f"tfb.fs missing {name}")
+            self.assertTrue(issubclass(getattr(BUNDLE, name), OSError), f"BUNDLE missing {name}")
+        for name in fn_names:
+            self.assertTrue(callable(getattr(tfb_fs, name, None)), f"tfb.fs missing {name}")
+            self.assertTrue(callable(getattr(BUNDLE, name, None)), f"BUNDLE missing {name}")
+
+        # Verify behavioral parity on CrossDevicePartialMoveError.retained_sources and SecondaryDataUnsupportedError.failed_attrs
+        e_dev = tfb_fs.CrossDevicePartialMoveError(Path("/a"), Path("/b"), "drift", retained_sources=["/a/late"])
+        e_bun = BUNDLE.CrossDevicePartialMoveError(Path("/a"), Path("/b"), "drift", retained_sources=["/a/late"])
+        self.assertEqual(e_dev.retained_sources, e_bun.retained_sources)
+
+        s_dev = tfb_fs.SecondaryDataUnsupportedError(Path("/a"), ["user.k"])
+        s_bun = BUNDLE.SecondaryDataUnsupportedError(Path("/a"), ["user.k"])
+        self.assertEqual(s_dev.failed_attrs, s_bun.failed_attrs)
+        self.assertEqual(s_dev.errno, s_bun.errno)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            f = root / "parity_w2.txt"
+            f.write_bytes(b"wave2-parity")
+            sym = root / "parity_sym"
+            sym.symlink_to(f)
+            self.assertEqual(tfb_fs.read_secondary_data(f), BUNDLE.read_secondary_data(f))
+            self.assertIsNone(tfb_fs._fs_read_rsrc_fork(sym))
+            self.assertIsNone(BUNDLE._fs_read_rsrc_fork(sym))
+
+    def test_v225_wave2d_dev_vs_bundle_strict_lock_parity(self) -> None:
+        import ctypes
+        import errno
+        import inspect
+        import shutil
+        import sys
+        import types
+        from tfb import fs as tfb_fs
+
+        for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+            for fn_name in ("copy_tree_staged", "_fs_copy_tree_staged_with_manifest"):
+                param = inspect.signature(getattr(mod, fn_name)).parameters["strict_no_clobber"]
+                self.assertEqual(param.kind, inspect.Parameter.KEYWORD_ONLY, f"{label}.{fn_name}")
+                self.assertIs(param.default, True, f"{label}.{fn_name}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src_f = root / "p_ex_src.txt"
+            src_f.write_bytes(b"exdev")
+            dst_f = root / "p_ex_dst.txt"
+
+            class _ExdevFn:
+                argtypes = None
+                restype = None
+
+                def __call__(self, *_args):
+                    ctypes.set_errno(errno.EXDEV)
+                    return -1
+
+            fn_attr = "renameat2" if sys.platform.startswith("linux") else "renameatx_np"
+            fake_libc = types.SimpleNamespace(**{fn_attr: _ExdevFn()})
+            for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+                with mock.patch.object(ctypes, "CDLL", return_value=fake_libc):
+                    with self.assertRaises(OSError) as ctx:
+                        mod._fs_try_rename_noreplace(src_f, dst_f)
+                self.assertEqual(ctx.exception.errno, errno.EXDEV, label)
+
+            d_src = root / "p_tree"
+            d_src.mkdir()
+            (d_src / "file.txt").write_bytes(b"tree-parity")
+            for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+                with mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False):
+                    with self.assertRaises(mod.NoClobberUnsupportedError, msg=f"{label} default"):
+                        mod.copy_tree_staged(d_src, root, f"out_def_{label}", allow_rename=False)
+                    with self.assertRaises(mod.NoClobberUnsupportedError, msg=f"{label} explicit False"):
+                        mod.copy_tree_staged(d_src, root, f"out_f_{label}", allow_rename=False, strict_no_clobber=False)
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()), label)
+
+            real_rmtree = shutil.rmtree
+            for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+                mv_src = root / f"p_mv_{label}"
+                mv_src.mkdir()
+                (mv_src / "child.txt").write_bytes(b"rmdir-only")
+                mv_abs = os.path.abspath(str(mv_src))
+
+                def _forbid(p, *args, _ma=mv_abs, **kwargs):
+                    pa = os.path.abspath(str(p))
+                    if pa == _ma or pa.startswith(_ma + os.sep):
+                        raise AssertionError(f"shutil.rmtree called on src for {label}: {p}")
+                    return real_rmtree(p, *args, **kwargs)
+
+                with mock.patch.object(shutil, "rmtree", side_effect=_forbid):
+                    mod._fs_move_exdev_no_clobber(mv_src, root / f"p_mv_dst_{label}")
+                self.assertFalse(mv_src.exists(), label)
+                self.assertEqual((root / f"p_mv_dst_{label}" / "child.txt").read_bytes(), b"rmdir-only")
+
     def test_v224_wave1d_dev_vs_bundle_strict_428_and_backslash_parity(self) -> None:
         import http.client
         from tfb import config as tfb_config
@@ -594,6 +710,121 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
             sb, _, _ = _get(bhp, "/_tfb/raw/s_v.txt", headers={"If-Match": '"wrong"'})
             self.assertEqual((sd, sb), (412, 412))
 
+    def test_v225_wave1d_dev_vs_bundle_strict_lock_parity(self) -> None:
+        import http.client
+        from urllib.parse import quote
+        from tfb import config as tfb_config
+        from tfb import http_handler as tfb_http_handler
+        from tfb import server as tfb_server
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _req(hp: tuple[str, int], method: str, path: str, body: bytes | str | None = None, headers: dict[str, str] | None = None):
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            conn = http.client.HTTPConnection(hp[0], hp[1], timeout=5)
+            try:
+                conn.request(method, path, body=raw, headers=headers or {})
+                resp = conn.getresponse()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                payload = json.loads(resp.read().decode("utf-8"))
+                return resp.status, hdrs, payload
+            finally:
+                conn.close()
+
+        boundary = "W1DPARITY"
+        mp_file = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="files"; filename="u.txt"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+            "data\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_dir = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="empty_dirs"\r\n\r\n'
+            '["never_dir"]\r\n'
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+        json_hdr = {"Content-Type": "application/json"}
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            rd = Path(d_dev).resolve()
+            rb = Path(d_bun).resolve()
+            for r in (rd, rb):
+                (r / "a.txt").write_text("orig-a", encoding="utf-8")
+                (r / "b.txt").write_text("orig-b", encoding="utf-8")
+                (r / "blocker").write_text("not-dir", encoding="utf-8")
+                (r / "dst").mkdir()
+
+            dhp = _spawn(tfb_config, tfb_server, tfb_http_handler, rd)
+            bhp = _spawn(BUNDLE, BUNDLE, BUNDLE, rb)
+
+            def _build_matrix(hp: tuple[str, int]) -> list[tuple[str, str, bytes | str, dict[str, str], int, bool]]:
+                _, _, ls_root = _req(hp, "GET", "/_tfb/api/list?path=/")
+                entries = {e["name"]: e for e in ls_root["entries"]}
+                a_rev = str(entries["a.txt"]["rev"])
+                b_rev = str(entries["b.txt"]["rev"])
+                a_spec = {"kind": "file", "rev": a_rev}
+                dst_id = str(entries["dst"]["dir_id"])
+                return [
+                    ("save_list_rev", "/_tfb/api/save", json.dumps({"path": "/a.txt", "content": "x", "expected_rev": a_rev}), json_hdr, 409, False),
+                    ("rename_no_kind", "/_tfb/api/rename", json.dumps({"path": "/a.txt", "new_name": "n.txt", "expected_rev": a_rev}), json_hdr, 428, False),
+                    ("legacy_rename_no_kind", "/a.txt?action=rename", f"name=n.txt&expected_rev={quote(a_rev, safe='')}", form_hdr, 428, False),
+                    ("move_no_dest_id", "/_tfb/api/move", json.dumps({"sources": ["/a.txt"], "destination": "/dst", "expected": {"/a.txt": a_spec}}), json_hdr, 428, False),
+                    ("move_noop_no_dest_id", "/_tfb/api/move", json.dumps({"sources": ["/a.txt"], "destination": "/", "expected": {"/a.txt": a_spec}}), json_hdr, 428, False),
+                    ("copy_no_expected", "/_tfb/api/copy", json.dumps({"sources": ["/a.txt"], "destination": "/dst", "expected_dest_id": dst_id}), json_hdr, 428, False),
+                    ("copy_bare_str", "/_tfb/api/copy", json.dumps({"sources": ["/a.txt"], "destination": "/dst", "expected": {"/a.txt": a_rev}, "expected_dest_id": dst_id}), json_hdr, 428, False),
+                    ("copy_no_dest_id", "/_tfb/api/copy", json.dumps({"sources": ["/a.txt"], "destination": "/dst", "expected": {"/a.txt": a_spec}}), json_hdr, 428, False),
+                    ("delete_dict_no_kind", "/_tfb/api/delete", json.dumps({"paths": ["/a.txt"], "expected": {"/a.txt": {"rev": a_rev}}}), json_hdr, 428, False),
+                    ("legacy_delete_no_kind", f"/a.txt?action=delete&expected_rev={quote(a_rev, safe='')}", b"", {}, 428, False),
+                    ("upload_raw_no_dest", "/_tfb/api/upload?path=/", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "u.txt"}, 428, True),
+                    ("upload_raw_nested_no_dest", "/_tfb/api/upload?path=/", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "never/x.txt"}, 428, True),
+                    ("upload_raw_skip_no_dest", "/_tfb/api/upload?path=/&conflict=skip", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"}, 428, True),
+                    ("upload_raw_blocker", "/_tfb/api/upload?path=/", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "blocker/x.txt"}, 409, True),
+                    ("upload_mp_file_no_dest", "/_tfb/api/upload?path=/", mp_file, mp_hdrs, 428, True),
+                    ("upload_mp_dir_no_dest", "/_tfb/api/upload?path=/", mp_dir, mp_hdrs, 428, True),
+                    ("legacy_upload_raw_no_dest", "/?action=upload", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "u.txt"}, 428, True),
+                    ("legacy_upload_mp_no_dest", "/?action=upload", mp_file, mp_hdrs, 428, True),
+                    ("delete_bare_typed_ok", "/_tfb/api/delete", json.dumps({"paths": ["/b.txt"], "expected": {"/b.txt": b_rev}}), json_hdr, 200, False),
+                ]
+
+            dev_matrix = _build_matrix(dhp)
+            bun_matrix = _build_matrix(bhp)
+            for dev_item, bun_item in zip(dev_matrix, bun_matrix):
+                label, d_url, d_body, d_hdrs, exp_st, expect_close = dev_item
+                _, b_url, b_body, b_hdrs, _, _ = bun_item
+                sd, hd, pd = _req(dhp, "POST", d_url, d_body, d_hdrs)
+                sb, hb, pb = _req(bhp, "POST", b_url, b_body, b_hdrs)
+                self.assertEqual((sd, sb), (exp_st, exp_st), f"{label}: dev={pd} bun={pb}")
+                self.assertEqual(pd.get("ok"), pb.get("ok"), label)
+                self.assertEqual(pd.get("code"), pb.get("code"), label)
+                self.assertEqual(pd.get("reason"), pb.get("reason"), label)
+                if expect_close:
+                    self.assertEqual(hd.get("connection", "").lower(), "close", label)
+                    self.assertEqual(hb.get("connection", "").lower(), "close", label)
+
+            for r in (rd, rb):
+                self.assertEqual((r / "a.txt").read_text(encoding="utf-8"), "orig-a")
+                self.assertFalse((r / "b.txt").exists())
+                self.assertFalse((r / "never").exists())
+                self.assertEqual(sorted(p.name for p in r.iterdir()), ["a.txt", "blocker", "dst"])
+                self.assertEqual(list((r / "dst").iterdir()), [])
+
 
 class ApiErrorAndEdgeCaseTests(ServerCase):
     def test_get_head_direct_file_empty_file_and_errors(self) -> None:
@@ -724,8 +955,20 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         (self.root / "plain.txt").write_text("p", encoding="utf-8")
 
         # Copy directory tree + symlink into dest
+        src_tree_spec = self._entry_spec("/src_tree")
+        my_link_spec = self._entry_spec("/my_link")
+        plain_spec = self._entry_spec("/plain.txt")
+        dest_dir_id = self._dir_id("/dest")
+        root_dir_id = self._dir_id("/")
         s_cp, _h, p_cp = self.json_request(
-            "POST", "/_tfb/api/copy", {"sources": ["/src_tree", "/my_link"], "destination": "/dest"}
+            "POST",
+            "/_tfb/api/copy",
+            {
+                "sources": ["/src_tree", "/my_link"],
+                "destination": "/dest",
+                "expected": {"/src_tree": src_tree_spec, "/my_link": my_link_spec},
+                "expected_dest_id": dest_dir_id,
+            },
         )
         self.assertEqual(s_cp, 200)
         self.assertEqual(p_cp["count"], 2)
@@ -734,7 +977,14 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
 
         # Copying again deduplicates automatically
         s_cp2, _h, p_cp2 = self.json_request(
-            "POST", "/_tfb/api/copy", {"sources": ["/plain.txt"], "destination": "/"}
+            "POST",
+            "/_tfb/api/copy",
+            {
+                "sources": ["/plain.txt"],
+                "destination": "/",
+                "expected": {"/plain.txt": plain_spec},
+                "expected_dest_id": root_dir_id,
+            },
         )
         self.assertEqual(s_cp2, 200)
         self.assertIn("/plain (1).txt", p_cp2["copied"])
@@ -757,7 +1007,12 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         s_noop, _h, p_noop = self.json_request(
             "POST",
             "/_tfb/api/move",
-            {"sources": ["/plain.txt"], "destination": "/", "expected": {"/plain.txt": mv_by_name["plain.txt"]}},
+            {
+                "sources": ["/plain.txt"],
+                "destination": "/",
+                "expected": {"/plain.txt": mv_by_name["plain.txt"]},
+                "expected_dest_id": root_dir_id,
+            },
         )
         self.assertEqual((s_noop, p_noop["count"]), (200, 0))
         # Conflict move
@@ -765,7 +1020,12 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
             self.json_request(
                 "POST",
                 "/_tfb/api/move",
-                {"sources": ["/src_tree"], "destination": "/dest", "expected": {"/src_tree": mv_by_name["src_tree"]}},
+                {
+                    "sources": ["/src_tree"],
+                    "destination": "/dest",
+                    "expected": {"/src_tree": mv_by_name["src_tree"]},
+                    "expected_dest_id": dest_dir_id,
+                },
             )[0],
             409,
         )
@@ -781,12 +1041,13 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
         self.assertEqual(self.json_request("POST", "/_tfb/api/upload?path=/", b"garbage\r\n", {"Content-Type": "multipart/form-data; boundary=B"})[0], 400)
 
         # Raw upload with invalid filename & overwrite-a-directory error (no temp residue!)
+        root_id = self._dir_id("/")
         self.assertEqual(
-            self.json_request("POST", "/_tfb/api/upload?path=/", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": ".."})[0],
+            self.json_request("POST", "/_tfb/api/upload?path=/", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "..", "X-TFB-Dest-Id": root_id})[0],
             400,
         )
         self.assertEqual(
-            self.json_request("POST", "/_tfb/api/upload?path=/&conflict=overwrite", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "existing_dir"})[0],
+            self.json_request("POST", "/_tfb/api/upload?path=/&conflict=overwrite", b"abc", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "existing_dir", "X-TFB-Dest-Id": root_id})[0],
             403,
         )
         self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()))
@@ -796,7 +1057,7 @@ class ApiErrorAndEdgeCaseTests(ServerCase):
             ("note", None, b"ignored field"),
             ("files", "report;v2.txt", b"semi-ok"),
         ])
-        s_leg, _h, p_leg = self.json_request("POST", "/?action=upload", body, hdrs)
+        s_leg, _h, p_leg = self.json_request("POST", "/?action=upload", body, {**hdrs, "X-TFB-Dest-Id": root_id})
         self.assertEqual(s_leg, 200)
         self.assertEqual(p_leg["saved"], ["/report;v2.txt"])
         self.assertEqual((self.root / "report;v2.txt").read_bytes(), b"semi-ok")

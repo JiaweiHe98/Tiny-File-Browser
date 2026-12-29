@@ -33,7 +33,7 @@ Check [docs/README.md](../../../docs/README.md) before editing so facts live in 
 
 ## 4. Verify
 
-Run the static guardrail check (once installed in Phase 4):
+Run the static guardrail check:
 
 ```bash
 python3 -BP scripts/check_guardrails.py

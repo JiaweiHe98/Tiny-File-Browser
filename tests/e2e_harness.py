@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -107,6 +109,265 @@ class _SubprocessServer:
                 proc.stderr.close()
 
 
+def _read_chunked_body(initial: bytes, sock: socket.socket) -> bytes:
+    """Read an HTTP/1.1 Transfer-Encoding: chunked body from initial buffer + sock."""
+    buf = bytearray(initial)
+    out = bytearray()
+    while True:
+        while b"\r\n" not in buf:
+            more = sock.recv(65536)
+            if not more:
+                return bytes(out)
+            buf.extend(more)
+        line_end = buf.index(b"\r\n")
+        size_token = bytes(buf[:line_end]).split(b";", 1)[0].strip()
+        del buf[: line_end + 2]
+        chunk_len = int(size_token, 16)
+        if chunk_len == 0:
+            while b"\r\n" not in buf:
+                more = sock.recv(4096)
+                if not more:
+                    break
+                buf.extend(more)
+            return bytes(out)
+        while len(buf) < chunk_len + 2:
+            more = sock.recv(65536)
+            if not more:
+                break
+            buf.extend(more)
+        out.extend(buf[:chunk_len])
+        del buf[: chunk_len + 2]
+
+
+class _DelayingHttpProxy:
+    """Pure-stdlib loopback HTTP/1.1 + WS forwarding proxy with configurable ACK delays and hooks."""
+
+    def __init__(self, upstream_port: int, upstream_host: str = "127.0.0.1") -> None:
+        self.upstream_host = upstream_host
+        self.upstream_port = upstream_port
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(64)
+        self._sock.settimeout(0.1)
+        self.port: int = self._sock.getsockname()[1]
+        self.base_url: str = f"http://127.0.0.1:{self.port}"
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._rules: list[tuple[str, str, float, object]] = []
+        self.log: list[dict[str, object]] = []
+        self.hook_errors: list[BaseException] = []
+        self._accept_thread: threading.Thread | None = None
+
+    def start(self) -> "_DelayingHttpProxy":
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=2.0)
+
+    def add_rule(self, method: str, path_prefix: str, delay: float = 0.0, hook=None) -> None:
+        with self._lock:
+            self._rules.append((method.upper(), path_prefix, float(delay), hook))
+
+    def clear_rules(self) -> None:
+        with self._lock:
+            self._rules.clear()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                client, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
+            t.start()
+
+    @staticmethod
+    def _parse_headers(raw_head: bytes) -> tuple[str, list[tuple[str, str]], dict[str, str]]:
+        lines = raw_head.decode("latin-1").split("\r\n")
+        start_line = lines[0]
+        hdr_list: list[tuple[str, str]] = []
+        hdr_map: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                ks, vs = k.strip(), v.strip()
+                hdr_list.append((ks, vs))
+                hdr_map[ks.lower()] = vs
+        return start_line, hdr_list, hdr_map
+
+    def _relay_ws(self, client: socket.socket, upstream: socket.socket) -> None:
+        socks = [client, upstream]
+        try:
+            while not self._stop.is_set():
+                readable, _, _ = select.select(socks, [], [], 0.2)
+                for src in readable:
+                    data = src.recv(65536)
+                    if not data:
+                        return
+                    dst = upstream if src is client else client
+                    dst.sendall(data)
+        except OSError:
+            return
+
+    def _handle_client(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            client.settimeout(15.0)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = client.recv(65536)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            sep = buf.index(b"\r\n\r\n")
+            raw_head = bytes(buf[:sep])
+            leftover = bytes(buf[sep + 4 :])
+            start_line, hdr_list, hdr_map = self._parse_headers(raw_head)
+            parts = start_line.split(" ")
+            if len(parts) < 2:
+                return
+            method = parts[0].upper()
+            target = parts[1]
+
+            upstream = socket.create_connection((self.upstream_host, self.upstream_port), timeout=15.0)
+            upstream.settimeout(30.0)
+
+            if hdr_map.get("upgrade", "").lower() == "websocket":
+                upstream.sendall(raw_head + b"\r\n\r\n" + leftover)
+                self._relay_ws(client, upstream)
+                return
+
+            te = hdr_map.get("transfer-encoding", "").lower()
+            if "chunked" in te:
+                req_body = _read_chunked_body(leftover, client)
+            else:
+                cl = int(hdr_map.get("content-length", "0") or "0")
+                body_buf = bytearray(leftover)
+                while len(body_buf) < cl:
+                    chunk = client.recv(min(65536, cl - len(body_buf)))
+                    if not chunk:
+                        break
+                    body_buf.extend(chunk)
+                req_body = bytes(body_buf[:cl])
+
+            # Forward to upstream with Connection: close and explicit Content-Length (preserving Host/Origin for CSRF).
+            fwd_lines = [start_line]
+            for k, v in hdr_list:
+                kl = k.lower()
+                if kl in ("connection", "transfer-encoding", "content-length", "keep-alive"):
+                    continue
+                fwd_lines.append(f"{k}: {v}")
+            fwd_lines.append(f"Content-Length: {len(req_body)}")
+            fwd_lines.append("Connection: close")
+            upstream.sendall(("\r\n".join(fwd_lines) + "\r\n\r\n").encode("latin-1") + req_body)
+
+            resp_buf = bytearray()
+            while b"\r\n\r\n" not in resp_buf:
+                chunk = upstream.recv(65536)
+                if not chunk:
+                    break
+                resp_buf.extend(chunk)
+            if b"\r\n\r\n" not in resp_buf:
+                return
+            r_sep = resp_buf.index(b"\r\n\r\n")
+            r_head_raw = bytes(resp_buf[:r_sep])
+            r_rest = bytearray(resp_buf[r_sep + 4 :])
+            r_status_line, r_hdr_list, r_hdr_map = self._parse_headers(r_head_raw)
+            r_parts = r_status_line.split(" ")
+            r_status = int(r_parts[1]) if len(r_parts) >= 2 and r_parts[1].isdigit() else 0
+
+            if method != "HEAD" and r_status not in (204, 304):
+                if "content-length" in r_hdr_map:
+                    r_cl = int(r_hdr_map["content-length"] or "0")
+                    while len(r_rest) < r_cl:
+                        chunk = upstream.recv(min(65536, r_cl - len(r_rest)))
+                        if not chunk:
+                            break
+                        r_rest.extend(chunk)
+                else:
+                    while True:
+                        chunk = upstream.recv(65536)
+                        if not chunk:
+                            break
+                        r_rest.extend(chunk)
+            resp_body = bytes(r_rest)
+
+            with self._lock:
+                matched_rules = [
+                    (delay, hook)
+                    for r_method, r_prefix, delay, hook in self._rules
+                    if (r_method in ("*", method)) and target.startswith(r_prefix)
+                ]
+                self.log.append({
+                    "method": method,
+                    "path": target,
+                    "req_body": req_body,
+                    "status": r_status,
+                    "resp_body": resp_body,
+                })
+
+            hook_action: dict[str, object] | None = None
+            for delay, hook in matched_rules:
+                if hook is not None:
+                    try:
+                        res = hook(method, target, req_body, r_status, resp_body)
+                        if isinstance(res, dict) and hook_action is None:
+                            hook_action = res
+                    except BaseException as exc:
+                        with self._lock:
+                            self.hook_errors.append(exc)
+                if delay > 0:
+                    time.sleep(delay)
+
+            if hook_action is not None:
+                act = hook_action.get("action")
+                if act == "drop":
+                    return
+                if act == "replace":
+                    rep_status = int(hook_action.get("status", r_status))  # type: ignore[arg-type]
+                    rep_body = bytes(hook_action.get("body", b""))  # type: ignore[arg-type]
+                    rep_ct = str(hook_action.get("content_type", "application/json"))
+                    out_lines = [
+                        f"HTTP/1.1 {rep_status} OK",
+                        f"Content-Type: {rep_ct}",
+                        f"Content-Length: {len(rep_body)}",
+                        "Connection: close",
+                    ]
+                    client.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + rep_body)
+                    return
+
+            out_lines = [r_status_line]
+            for k, v in r_hdr_list:
+                if k.lower() in ("connection", "keep-alive"):
+                    continue
+                out_lines.append(f"{k}: {v}")
+            out_lines.append("Connection: close")
+            client.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + resp_body)
+        except OSError:
+            return
+        finally:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
 @unittest.skipUnless(
     sync_playwright is not None or os.environ.get("TFB_REQUIRE_E2E") == "1",
     "playwright is not installed",
@@ -165,6 +426,11 @@ class E2EBaseCase(unittest.TestCase):
         self.addCleanup(srv.stop)
         return srv
 
+    def _start_delaying_proxy(self, upstream_port: int) -> _DelayingHttpProxy:
+        proxy = _DelayingHttpProxy(upstream_port).start()
+        self.addCleanup(proxy.stop)
+        return proxy
+
     def _make_temp_dir(self) -> Path:
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
@@ -179,6 +445,7 @@ class E2EBaseCase(unittest.TestCase):
         reduced_motion: str = "no-preference",
         has_touch: bool = False,
         expected_http_error_statuses: tuple[int, ...] = (),
+        expected_net_errors: tuple[str, ...] = (),
     ):
         ctx = self._browser.new_context(
             viewport={"width": viewport[0], "height": viewport[1]},
@@ -205,10 +472,13 @@ class E2EBaseCase(unittest.TestCase):
             self.assertEqual(native_dialogs, [], f"Unexpected native browser dialogs: {native_dialogs}")
             self.assertEqual(page_errors, [], f"Uncaught page errors: {page_errors}")
             if not allow_console_errors:
-                if expected_http_error_statuses:
+                if expected_http_error_statuses or expected_net_errors:
                     allowed_markers = tuple(
                         f"Failed to load resource: the server responded with a status of {code} "
                         for code in expected_http_error_statuses
+                    ) + tuple(
+                        f"Failed to load resource: {err}"
+                        for err in expected_net_errors
                     )
                     unexpected_console_errors = [
                         msg for msg in console_errors if not any(marker in msg for marker in allowed_markers)

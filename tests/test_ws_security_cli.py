@@ -253,11 +253,13 @@ class NetworkCliAndBundleTests(unittest.TestCase):
                 # 1. Raw conflict=skip body drain held > idle timeout
                 sock = socket.create_connection((host, port), timeout=5)
                 try:
+                    root_dir_id = BUNDLE.make_dir_id(root)
                     hdr = (
                         "POST /_tfb/api/upload?path=/&conflict=skip HTTP/1.1\r\n"
                         f"Host: {host}:{port}\r\n"
                         "Content-Type: application/octet-stream\r\n"
                         "X-TFB-Filename: existing.txt\r\n"
+                        f"X-TFB-Dest-Id: {root_dir_id}\r\n"
                         "Content-Length: 2048\r\n"
                         "Connection: close\r\n\r\n"
                     ).encode("ascii")
@@ -330,10 +332,23 @@ class NetworkCliAndBundleTests(unittest.TestCase):
                 def _run_copy() -> None:
                     conn = http.client.HTTPConnection(host, port, timeout=5)
                     try:
+                        src_p = root / "copy_src.txt"
+                        src_st = src_p.lstat()
+                        cp_body = {
+                            "sources": ["/copy_src.txt"],
+                            "destination": "/dest",
+                            "expected": {
+                                "/copy_src.txt": {
+                                    "kind": "file",
+                                    "rev": BUNDLE.make_entry_rev(src_p, src_st),
+                                }
+                            },
+                            "expected_dest_id": BUNDLE.make_dir_id(root / "dest"),
+                        }
                         conn.request(
                             "POST",
                             "/_tfb/api/copy",
-                            body=json.dumps({"sources": ["/copy_src.txt"], "destination": "/dest"}).encode("utf-8"),
+                            body=json.dumps(cp_body).encode("utf-8"),
                             headers={"Content-Type": "application/json"},
                         )
                         r = conn.getresponse()
@@ -702,15 +717,31 @@ class WsWatchAndExifReadOnlyTokenTests(ServerCase):
         sock, buf = self.connect_websocket("/_tfb/ws")
         self.addCleanup(sock.close)
         _op, _hello = self.recv_ws_frame(sock, buf)
-        self.send_masked_ws_frame(sock, json.dumps({"type": "watch", "path": "/dir%20one"}).encode("utf-8"), opcode=1)
-        time.sleep(0.1)
+        self.send_masked_ws_frame(
+            sock,
+            json.dumps({"type": "watch", "path": "/dir%20one", "report_status": True}).encode("utf-8"),
+            opcode=1,
+        )
+        ws_op, ws_payload = self.recv_ws_frame(sock, buf)
+        self.assertEqual(ws_op, 1)
+        watch_status = json.loads(ws_payload.decode("utf-8"))
+        self.assertEqual(watch_status.get("type"), "watch_status")
+        self.assertEqual(watch_status.get("path"), "/dir%20one")
         (pct_dir / "arrive.txt").write_text("inside literal percent dir", encoding="utf-8")
-        ev_op, ev_payload = self.recv_ws_frame(sock, buf)
-        self.assertEqual(ev_op, 1)
-        ev = json.loads(ev_payload.decode("utf-8"))
-        self.assertEqual(ev["type"], "changed")
-        self.assertEqual(ev["action"], "external")
-        self.assertEqual(ev["path"], "/dir%20one")
+        seen: list[dict[str, object]] = []
+        matched = False
+        for _ in range(4):
+            ev_op, ev_payload = self.recv_ws_frame(sock, buf)
+            if ev_op != 1:
+                continue
+            ev = json.loads(ev_payload.decode("utf-8"))
+            seen.append(ev)
+            if ev.get("type") == "changed":
+                self.assertNotEqual(ev.get("path"), "/dir one", f"double-decoded watch path: {ev}")
+                if ev.get("action") == "external" and ev.get("path") == "/dir%20one":
+                    matched = True
+                    break
+        self.assertTrue(matched, f"never received /dir%20one external event; saw={seen}")
 
     def test_v224_wave3_ws_hello_and_watch_status_frames(self) -> None:
         sock, buf = self.connect_websocket("/_tfb/ws")
@@ -1245,5 +1276,300 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             self.assertEqual(st_d, 409)
             self.assertEqual(d_d.get("code"), "file_changed")
 
+    def test_v225_wave1d_auth_csrf_readonly_precedence_over_strict_lock_routes(self) -> None:
+        tok = "wave1d-sec-precedence-tok"
+        auth_hdr = {"Authorization": f"Bearer {tok}"}
+        wrong_auth_hdr = {"Authorization": "Bearer wrong-token"}
+        boundary = "W1DSECMP"
+        mp_file = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="files"; filename="up.txt"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+            "data\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_dir = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="empty_dirs"\r\n\r\n'
+            '["never_dir"]\r\n'
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
 
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "hello.txt").write_text("keep-intact", encoding="utf-8")
+            (root / "sub").mkdir()
+
+            ro_host, ro_port = self._start_matrix_server(root, token=tok, read_only=True)
+            w_host, w_port = self._start_matrix_server(root, token=tok, read_only=False)
+            ro_same = {**auth_hdr, "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+            w_same = {**auth_hdr, "Origin": f"http://{w_host}:{w_port}", "Sec-Fetch-Site": "same-origin"}
+
+            _ls_st, _ls_h, ls_data = self._req_json(w_host, w_port, "GET", "/_tfb/api/list?path=/", headers=auth_hdr)
+            self.assertEqual(_ls_st, 200)
+            hello_ent = next(e for e in ls_data["entries"] if e["name"] == "hello.txt")
+            hello_list_rev = str(hello_ent["rev"])
+            hello_spec = {"kind": str(hello_ent["kind"]), "rev": hello_list_rev}
+
+            from urllib.parse import quote as _quote
+            cases: list[tuple[str, str, bytes | str, dict[str, str], int, str, str]] = [
+                ("/_tfb/api/save", "save list_rev", json.dumps({"path": "/hello.txt", "content": "x", "expected_rev": hello_list_rev}), {"Content-Type": "application/json"}, 409, "reason", "edit_baseline_required"),
+                ("/_tfb/api/rename", "rename rev-only", json.dumps({"path": "/hello.txt", "new_name": "r.txt", "expected_rev": hello_list_rev}), {"Content-Type": "application/json"}, 428, "code", "precondition_required"),
+                ("/hello.txt?action=rename", "legacy rename rev-only", f"name=r.txt&expected_rev={_quote(hello_list_rev, safe='')}", form_hdr, 428, "code", "precondition_required"),
+                ("/_tfb/api/move", "move no dest_id", json.dumps({"sources": ["/hello.txt"], "destination": "/sub", "expected": {"/hello.txt": hello_spec}}), {"Content-Type": "application/json"}, 428, "code", "precondition_required"),
+                ("/_tfb/api/copy", "copy no expected/dest_id", json.dumps({"sources": ["/hello.txt"], "destination": "/sub"}), {"Content-Type": "application/json"}, 428, "code", "precondition_required"),
+                ("/_tfb/api/copy", "copy no dest_id", json.dumps({"sources": ["/hello.txt"], "destination": "/sub", "expected": {"/hello.txt": hello_spec}}), {"Content-Type": "application/json"}, 428, "code", "precondition_required"),
+                ("/_tfb/api/delete", "delete dict no kind", json.dumps({"paths": ["/hello.txt"], "expected": {"/hello.txt": {"rev": hello_list_rev}}}), {"Content-Type": "application/json"}, 428, "code", "precondition_required"),
+                (f"/hello.txt?action=delete&expected_rev={_quote(hello_list_rev, safe='')}", "legacy delete rev-only", b"", {}, 428, "code", "precondition_required"),
+                ("/_tfb/api/upload?path=/", "api upload raw no dest_id", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"}, 428, "code", "precondition_required"),
+                ("/_tfb/api/upload?path=/", "api upload mp file no dest_id", mp_file, mp_hdrs, 428, "code", "precondition_required"),
+                ("/_tfb/api/upload?path=/", "api upload mp empty_dirs no dest_id", mp_dir, mp_hdrs, 428, "code", "precondition_required"),
+                ("/?action=upload", "legacy upload raw no dest_id", b"x", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "a.txt"}, 428, "code", "precondition_required"),
+                ("/?action=upload", "legacy upload mp no dest_id", mp_file, mp_hdrs, 428, "code", "precondition_required"),
+            ]
+
+            for url, label, body, base_hdrs, exp_st, field_key, field_val in cases:
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers=base_hdrs)[0], 401, f"{label} no auth")
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **wrong_auth_hdr})[0], 401, f"{label} bad auth")
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **auth_hdr, "Origin": "http://evil.example"})[0], 403, f"{label} origin")
+                self.assertEqual(self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **auth_hdr, "Sec-Fetch-Site": "cross-site"})[0], 403, f"{label} cross-site")
+                st_ro, _, d_ro = self._req(ro_host, ro_port, "POST", url, body=body, headers={**base_hdrs, **ro_same})
+                self.assertEqual(st_ro, 403, f"{label} read-only")
+                self.assertIn("read-only", str(json.loads(d_ro.decode("utf-8")).get("error", "")))
+
+                st_w, _, d_w = self._req(w_host, w_port, "POST", url, body=body, headers={**base_hdrs, **w_same})
+                payload_w = json.loads(d_w.decode("utf-8"))
+                self.assertEqual(st_w, exp_st, f"{label} writable expected {exp_st}: {payload_w}")
+                self.assertEqual(payload_w.get(field_key), field_val, f"{label} writable: {payload_w}")
+
+            # Canonical read-only-safe exception: POST /_tfb/api/archive succeeds with auth + CSRF on --read-only
+            st_arc, _h_arc, arc_body = self._req(
+                ro_host,
+                ro_port,
+                "POST",
+                "/_tfb/api/archive",
+                body=json.dumps({"paths": ["/hello.txt"], "format": "zip"}),
+                headers={"Content-Type": "application/json", **ro_same},
+            )
+            self.assertEqual(st_arc, 200)
+            self.assertTrue(arc_body.startswith(b"PK"))
+
+            self.assertEqual((root / "hello.txt").read_text(encoding="utf-8"), "keep-intact")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["hello.txt", "sub"])
+            self.assertEqual(list((root / "sub").iterdir()), [])
+
+    def test_v225_wave2_c04_guard_ordering_and_readonly_archive_staging_filter(self) -> None:
+        import io
+        import json
+        import os
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            updir = root / "updir"
+            updir.mkdir()
+            staged = updir / ".tfb-tmp-active-ro"
+            fd = os.open(str(staged), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, b"partial-staging")
+                st_f = os.fstat(fd)
+            finally:
+                os.close(fd)
+
+            ro_host, ro_port = self._start_matrix_server(root, token="sec-tok", read_only=True)
+            auth_hdr = {"X-TFB-Token": "sec-tok"}
+            ro_same = {**auth_hdr, "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+            up_ancestors = BUNDLE.track_active_upload_ancestors(root, updir)
+            up_ino = BUNDLE.register_staging_inode(staged, st_f)
+            try:
+                st_ls, _h, d_ls = self._req_json(ro_host, ro_port, "GET", "/_tfb/api/list?path=/", headers=auth_hdr)
+                self.assertEqual(st_ls, 200)
+                up_ent = next(e for e in d_ls["entries"] if e["name"] == "updir")
+                body = json.dumps({"path": "/updir", "new_name": "renamed", "expected_kind": "dir", "expected_rev": up_ent["rev"]})
+                hdrs = {"Content-Type": "application/json"}
+
+                # Auth (401) and CSRF (403) must fire BEFORE active_upload_in_parent (409)
+                self.assertEqual(self._req(ro_host, ro_port, "POST", "/_tfb/api/rename", body=body, headers=hdrs)[0], 401)
+                self.assertEqual(
+                    self._req(ro_host, ro_port, "POST", "/_tfb/api/rename", body=body, headers={**hdrs, **auth_hdr, "Origin": "http://evil.example"})[0],
+                    403,
+                )
+
+                # Read-only (403) must fire BEFORE active_upload_in_parent (409) on rename/move/delete
+                st_rn, _h, b_rn = self._req(ro_host, ro_port, "POST", "/_tfb/api/rename", body=body, headers={**hdrs, **ro_same})
+                self.assertEqual(st_rn, 403, b_rn)
+                st_mv, _h, b_mv = self._req(
+                    ro_host, ro_port, "POST", "/_tfb/api/move",
+                    body=json.dumps({"sources": ["/updir"], "destination": "/", "expected": {"/updir": {"kind": "dir", "rev": up_ent["rev"]}}, "expected_dest_id": BUNDLE.make_dir_id(root)}),
+                    headers={**hdrs, **ro_same},
+                )
+                self.assertEqual(st_mv, 403, b_mv)
+                st_del, _h, b_del = self._req(
+                    ro_host, ro_port, "POST", "/_tfb/api/delete",
+                    body=json.dumps({"paths": ["/updir"], "expected": {"/updir": {"kind": "dir", "rev": up_ent["rev"]}}}),
+                    headers={**hdrs, **ro_same},
+                )
+                self.assertEqual(st_del, 403, b_del)
+
+                # Read-only-safe POST /_tfb/api/archive excludes active staging even after external parent rename
+                moved_dir = root / "updir_moved"
+                os.rename(updir, moved_dir)
+                st_arc, _h, arc_bytes = self._req(
+                    ro_host, ro_port, "POST", "/_tfb/api/archive",
+                    body=json.dumps({"paths": ["/updir_moved"], "format": "zip"}),
+                    headers={**hdrs, **ro_same},
+                )
+                self.assertEqual(st_arc, 200)
+                with zipfile.ZipFile(io.BytesIO(arc_bytes)) as zf:
+                    self.assertEqual(zf.namelist(), ["updir_moved/"])
+            finally:
+                BUNDLE.unregister_staging_path(staged, up_ino)
+                BUNDLE.release_active_upload_ancestors(up_ancestors)
+
+    def test_v225_wave3_security_precedence_a14_archive_a12_multipart_and_bundle_parity(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            os.mkfifo(root / "sec.fifo")
+            target_f = root / "tgt.txt"
+            target_f.write_bytes(b"SECRET-LINK-TARGET")
+            (root / "sec_link.txt").symlink_to(target_f)
+            (root / "ua.txt").write_bytes("abc\u2028def\n".encode("utf-8"))
+            (root / "ub.txt").write_bytes("abc\u2028xyz\n".encode("utf-8"))
+            big_f = root / "big_parity.bin"
+            big_f.write_bytes(b"Z" * (2 * 1024 * 1024 + 1))
+
+            # 1. Token + Read-Only server: auth (401), CSRF (403), read-only (403) precedence
+            ro_host, ro_port = self._start_matrix_server(root, token="w3-tok", read_only=True)
+            root_id = BUNDLE.make_dir_id(root)
+            same = {"Host": f"{ro_host}:{ro_port}", "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+            auth_h = {"Authorization": "Bearer w3-tok"}
+            bad_csrf = {"Host": f"{ro_host}:{ro_port}", "Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"}
+
+            # POST /_tfb/api/archive on FIFO: 401 before 403 unsupported; 403 CSRF before unsupported; 403 unsupported UNDER read-only
+            arc_body = json.dumps({"paths": ["/sec.fifo"], "format": "zip"}).encode("utf-8")
+            st_401, _h, b_401 = self._req(ro_host, ro_port, "POST", "/_tfb/api/archive", body=arc_body, headers={"Content-Type": "application/json", **same})
+            self.assertEqual(st_401, 401, b_401)
+            st_csrf, _h, b_csrf = self._req(ro_host, ro_port, "POST", "/_tfb/api/archive", body=arc_body, headers={"Content-Type": "application/json", **auth_h, **bad_csrf})
+            self.assertEqual(st_csrf, 403, b_csrf)
+            self.assertNotIn(b"unsupported_archive_member", b_csrf)
+            st_ro_arc, _h, b_ro_arc = self._req(ro_host, ro_port, "POST", "/_tfb/api/archive", body=arc_body, headers={"Content-Type": "application/json", **auth_h, **same})
+            self.assertEqual(st_ro_arc, 403, b_ro_arc)
+            d_ro_arc = json.loads(b_ro_arc.decode("utf-8"))
+            self.assertEqual(d_ro_arc.get("code"), "unsupported_archive_member", d_ro_arc)
+
+            # GET /_tfb/archive/sec.fifo: 401 unauth; 403 HTML under read-only with auth
+            st_ga, _h, _bg = self._req(ro_host, ro_port, "GET", "/_tfb/archive/sec.fifo?format=zip", headers=same)
+            self.assertEqual(st_ga, 401)
+            st_gr, _h, b_gr = self._req(ro_host, ro_port, "GET", "/_tfb/archive/sec.fifo?format=zip", headers={**auth_h, **same})
+            self.assertEqual(st_gr, 403)
+            self.assertIn(b"Unsupported archive member", b_gr)
+
+            # Multipart symlink upload: 401 -> 403 CSRF -> 403 read-only BEFORE 400 invalid_upload_target
+            boundary = "W3BOUNDARY123"
+            mp_body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="files"; filename="sec_link.txt"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+                "evil\r\n"
+                f"--{boundary}--\r\n"
+            ).encode("utf-8")
+            mp_ct = {"Content-Type": f"multipart/form-data; boundary={boundary}", "X-TFB-Dest-Id": root_id}
+            st_m1, _h, _b = self._req(ro_host, ro_port, "POST", "/_tfb/api/upload?path=/", body=mp_body, headers={**mp_ct, **same})
+            self.assertEqual(st_m1, 401)
+            st_m2, _h, _b = self._req(ro_host, ro_port, "POST", "/_tfb/api/upload?path=/", body=mp_body, headers={**mp_ct, **auth_h, **bad_csrf})
+            self.assertEqual(st_m2, 403)
+            st_m3, _h, b_m3 = self._req(ro_host, ro_port, "POST", "/_tfb/api/upload?path=/", body=mp_body, headers={**mp_ct, **auth_h, **same})
+            self.assertEqual(st_m3, 403, b_m3)
+            self.assertNotIn(b"invalid_upload_target", b_m3)
+            self.assertEqual(target_f.read_bytes(), b"SECRET-LINK-TARGET")
+
+            # 2. Bundle CLI subprocess parity check (file_browser.py)
+            bundle_path = Path(__file__).resolve().parent.parent / "file_browser.py"
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(bundle_path), "--root", str(root), "--bind", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                assert proc.stdout is not None
+                port = 0
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if "Listening:" in line:
+                        port = int(line.strip().rsplit(":", 1)[1])
+                        break
+                self.assertGreater(port, 0, "file_browser.py subprocess failed to start")
+                host = "127.0.0.1"
+                same_b = {"Host": f"{host}:{port}", "Origin": f"http://{host}:{port}", "Sec-Fetch-Site": "same-origin"}
+
+                # A14 FIFO 403 JSON
+                st_pa, _h, b_pa = self._req(
+                    host, port, "POST", "/_tfb/api/archive",
+                    body=json.dumps({"paths": ["/sec.fifo"], "format": "zip"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **same_b},
+                )
+                self.assertEqual(st_pa, 403, b_pa)
+                self.assertEqual(json.loads(b_pa.decode("utf-8")).get("code"), "unsupported_archive_member")
+
+                # A12 multipart results/submitted_count
+                root_id = BUNDLE.make_dir_id(root)
+                boundary = "W3PARITYB"
+                mp_b = (
+                    f"--{boundary}\r\n"
+                    'Content-Disposition: form-data; name="files"; filename="parity_ok.txt"\r\n'
+                    "Content-Type: application/octet-stream\r\n\r\n"
+                    "ok\r\n"
+                    f"--{boundary}\r\n"
+                    'Content-Disposition: form-data; name="files"; filename="sec_link.txt"\r\n'
+                    "Content-Type: application/octet-stream\r\n\r\n"
+                    "bad\r\n"
+                    f"--{boundary}--\r\n"
+                ).encode("utf-8")
+                st_pm, _h, b_pm = self._req(
+                    host, port, "POST", "/_tfb/api/upload?path=/",
+                    body=mp_b,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "X-TFB-Dest-Id": root_id, **same_b},
+                )
+                self.assertEqual(st_pm, 400, b_pm)
+                d_pm = json.loads(b_pm.decode("utf-8"))
+                self.assertEqual(d_pm.get("submitted_count"), 2, d_pm)
+                self.assertEqual([r["status"] for r in d_pm.get("results", [])], ["saved", "failed"], d_pm)
+
+                # A15 diff U+2028 lines == 1
+                st_pd, _h, b_pd = self._req(host, port, "GET", "/_tfb/api/diff?a=/ua.txt&b=/ub.txt", headers=same_b)
+                self.assertEqual(st_pd, 200, b_pd)
+                d_pd = json.loads(b_pd.decode("utf-8"))
+                self.assertEqual(d_pd["a"]["lines"], 1, d_pd)
+                self.assertEqual(d_pd["b"]["lines"], 1, d_pd)
+
+                # A08 weak W/ ETag > 2 MiB
+                st_pw, h_pw, _b_pw = self._req(host, port, "HEAD", "/_tfb/download/big_parity.bin", headers=same_b)
+                self.assertEqual(st_pw, 200)
+                etag_pw = h_pw.get("etag", "") if isinstance(h_pw, dict) else ""
+                if not etag_pw and hasattr(h_pw, "get"):
+                    etag_pw = h_pw.get("ETag", "")
+                self.assertTrue(str(etag_pw).startswith('W/"'), repr(h_pw))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
 
