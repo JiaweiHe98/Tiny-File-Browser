@@ -1,6 +1,6 @@
 # Build Pipeline, Artifact Budgets & Waiver Policy
 
-> **Baseline:** `v2.2.4`  
+> **Baseline:** `v2.2.5`  
 > **Single Machine-Readable Source of Truth:** [budgets.json](budgets.json) and [../waivers.json](../waivers.json)
 
 ---
@@ -12,7 +12,7 @@
 1. **Parity & tool-pin checks:** Verifies `VERSION` matches `src/tfb/config.py:__version__`, and verifies the installed `esbuild --version` matches the exact pin in `package.json` (`0.28.2`, `devDependencies` only).
 2. **AST Python extraction:** Parses each of the 16 modules in `MODULE_ORDER` (`config.py`, `fs.py`, `exif.py`, `diff.py`, `multipart.py`, `archive.py`, `ws.py`, `watcher.py`, `http_base.py`, `http_api_read.py`, `http_api_write.py`, `http_transfer.py`, `http_upload.py`, `http_handler.py`, `server.py`, `cli.py`), strips module docstrings, relative imports, multi-statement function/class docstrings, and full-line comments (via `tokenize`, safe against `#` inside multiline strings), keeps identifiers unmangled, and hoists deduplicated stdlib imports to the top.
 3. **Static asset compilation:** Reads the mandatory `src/tfb/static/manifest.json` (`schema_version: 1`, shared identically with `src/tfb/assets.py`) to concatenate the 9 ordered CSS stylesheets and wrap the 20 ordered JS scripts inside a single `"use strict"` IIFE, compiles CSS (`--loader=css --minify`) and JS (`--loader=js --minify --target=es2020`) via pinned `esbuild` over stdin/stdout (zero temp files), and minifies `index.html` via stdlib `minify_html()`.
-4. **Pre-gzipped embedded shell:** Compresses the compiled shell with `gzip.compress(..., compresslevel=9, mtime=0)`, wraps `base85` bytes into 100-char ASCII literal lines (`_EMBEDDED_SHELL_GZIP_B85`), and emits the thread-safe `ShellAsset` cache (`get_shell_asset()` + `render_shell_html()`) after `ws.py` (replacing dev-only `src/tfb/assets.py`).
+4. **Pre-gzipped embedded shell:** Compresses the compiled shell with `gzip.compress(..., compresslevel=9, mtime=0)`, normalizes RFC 1952 header OS byte offset 9 to `0x03` (`A17`) for byte-identical Linux/macOS builds, wraps `base85` bytes into 100-char ASCII literal lines (`_EMBEDDED_SHELL_GZIP_B85`), and emits the thread-safe `ShellAsset` cache (`get_shell_asset()` + `render_shell_html()`) after `ws.py` (replacing dev-only `src/tfb/assets.py`).
 5. **Validation & modes:** Syntax-checks the generated bundle via `ast.parse()` before writing `file_browser.py`. Supports `--check` (byte-exact determinism) and `--stats` (module and compression breakdown).
 
 Never edit `file_browser.py` directly. Always modify `src/tfb/` and regenerate via `python3 -BP scripts/build.py`, then verify with `python3 -BP scripts/build.py --check --stats`.
@@ -30,16 +30,16 @@ To prevent unit confusion across build stats, tests, and Antigravity context lim
 
 All numeric limits below mirror the canonical values in [budgets.json](budgets.json):
 
-### 2.1 Artifact Size Ceilings & Measured `v2.2.4` Baseline
+### 2.1 Artifact Size Ceilings & Measured `v2.2.5` Baseline
 
-*(Ceilings reflect Human-approved `WAIVER-v2.2.4-01` and `WAIVER-v2.2.4-02` in [../waivers.json](../waivers.json).)*
+*(Ceilings reflect Human-approved `WAIVER-v2.2.4-01`, `WAIVER-v2.2.4-02`, and `WAIVER-v2.2.5-01` in [../waivers.json](../waivers.json).)*
 
-| Metric | `budgets.json` Key | Enforced Ceiling | `v2.2.4` Measured | Headroom |
+| Metric | `budgets.json` Key | Enforced Ceiling | `v2.2.5` Measured | Headroom |
 | :--- | :--- | :---: | :---: | :---: |
-| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 368,640 B` (`360 KiB`) | `359,765 B` (`351.3 KiB`, `7,875 lines`) | `8,875 B` |
-| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 126,976 B` (`124 KiB`) | `117,550 B` (`114.8 KiB`) | `9,426 B` |
-| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 65,536 B` (`64 KiB`) | `59,771 B` (`58.4 KiB`) | `5,765 B` |
-| Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `230,000 B` (`224.6 KiB`) | — |
+| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 430,080 B` (`420 KiB`) | `429,989 B` (`419.9 KiB`, `9,373 lines`) | `91 B` |
+| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 149,504 B` (`146 KiB`) | `132,502 B` (`129.4 KiB`) | `17,002 B` |
+| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 73,728 B` (`72 KiB`) | `62,000 B` (`60.5 KiB`) | `11,728 B` |
+| Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `237,495 B` (`231.9 KiB`) | — |
 
 ### 2.2 Agent Context Caps & Test-Count Floors
 

@@ -5,6 +5,43 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.5] - 2026-12-29
+
+### Added / Hardened
+- **Immediate containment & contract alignment (Workstream 1 — `C03`, `A06`, `A10`, `A13`, `A16`):**
+  - Replaced blind `-C -` continuation in `copyCurlCommand()` with non-clobbering `mktemp` + no-clobber commit semantics (`ln`+`rm` or guarded `mv`) to eliminate cross-file prefix splicing and `416` exit-`0` false success.
+  - Froze queued save payloads as immutable snapshots in `preview-modal.js` so overlapping saves drain submitted bytes strictly without committing subsequent edits (`A06`), and kept the editor and draft mounted on failed conflict reload (`A10`).
+  - Added explicit recursive folder-delete scope disclosure in the Delete confirmation `<dialog>` (`A13`), rejected leading/trailing whitespace in `safe_child()` with `400 Bad Request`, emitted `409 etag_not_revision` when quoted download ETags are passed to write endpoints, enforced mandatory `expected_kind` (`428`), and clarified `can_load_full_edit` (`A16`).
+- **Volume capabilities, strict token separation & destination binding (Workstream 2 — `A01`, `A02`, `A04`, `C01`, `C05`, `C06`, `C07`, `A09`):**
+  - Added cached per-`st_dev` volume capability probing (`case_insensitive`, `unicode_normalizing`, `coarse_timestamps`, `supports_hardlink`, `supports_rename_noreplace`) separating case folding from Unicode normalization so case-sensitive normalizing volumes (HFSX) catch NFC/NFD collisions before mutating disk (`C06`).
+  - Added `dir_id` (`d1:<dev>:<ino>`) directory identity binding via `expected_dest_id` (`/move`, `/copy`) and `X-TFB-Dest-Id` (`/upload`, legacy `?action=upload`) with strict `428 precondition_required` / `409 dest_changed` enforcement (`C07`, `A09`).
+  - Enforced strict 7-colon content-bound `rev` tokens on `/_tfb/api/save` (`409 edit_baseline_required` on metadata/coarse tokens) paired with best-effort `fcntl.flock` and final pre-`os.replace()` full `stat`, SHA-256, and secondary-data re-verification (`A01`, `A02`).
+  - Bound destructive mutations on coarse-timestamp volumes (`<= 2 MiB`) to content-bound digests (`409 coarse_timestamp_unverifiable` above cutoff), emitted weak `W/` ETags for files `> 2 MiB` (`C01`), added locked per-item Pass-2 source/destination revalidation in `api_move` (`A04`), and enforced source `(kind, rev)` preconditions on `api_copy` (`C05`, `428` lock in Wave `1c`).
+- **Descriptor-anchored staging, atomic no-clobber, secondary streams & safe cross-device moves (Workstream 3 — `C04`, `A05`, `C08`, `C02`, `A03`):**
+  - Keyed `_FS_ACTIVE_STAGING` by `(st_dev, st_ino)` with `dir_fd` inode-verified cleanup and active-upload ancestor refcounts blocking TFB Rename/Move/Delete of active upload ancestors (`409 active_upload_in_parent`, `C04`).
+  - Unified cross-platform atomic no-clobber publication (`renameat2(RENAME_NOREPLACE)` -> `renameatx_np(RENAME_EXCL)` -> `os.link` + `os.unlink`), removing `os.replace()` and `os.rename()` fallbacks across uploads, renames, `copy_tree_staged()` (`strict_no_clobber=True`), and same-device `move_entry_no_clobber()` moves (`409 no_clobber_unsupported`, `A05`).
+  - Added pure-stdlib macOS `com.apple.ResourceFork` and safe user xattr preservation with independent read-back verification (`409 secondary_data_unsupported`) plus aligned `os.utime` timestamps across standalone files and directory trees (`C08`).
+  - Verified file Copy coherence (`fstat`, byte count, coarse-volume SHA-256, and secondary streams; max 1 tree retry; `409 file_changed`, `C02`) and routed all cross-device `EXDEV` moves unconditionally through `move_entry_exdev_verified()` using verified leaf `unlink()` + `os.rmdir()` only (zero `shutil.rmtree(src)`, `409 partial_source_retained` with `retained_sources`, `A03`).
+- **Coherent streams, honest upload accounting & exact patch export (Workstream 4 — `A07`, `A14`, `A08`, `A11`, `A12`, `A15`):**
+  - Refused POSIX special files in archives during preflight (`403 unsupported_archive_member`, `unsupported_entries`), preserved empty directory records after filtering (`A14`), and enforced per-member fail-loud `fstat`/`stat`/coarse-SHA-256 checks without emitting closing CD/EOF/trailer/`0\r\n\r\n` frames on drift (`A07`).
+  - Snapshotted pinned `<= 2 MiB` `If-Match`/`If-Range` downloads in RAM and held back the final byte on streamed responses for `fstat`/coarse-SHA-256 checks while preserving open-fd delivery on atomic pathname replacement (`A08`).
+  - Classified post-send ACK-loss and malformed `2xx` responses symmetrically as `outcome_unknown` (`data-state="warn"`) with directory refresh reconciliation in `uploads-queue.js` (`A11`).
+  - Replaced silent `NullWriter` drops in `http_upload.py` with complete multipart per-part `results`/`failed`/`submitted_count` accounting (`400 invalid_upload_target` with bounded `unattempted` drain, preserving symlinks and targets untouched, `A12`).
+  - Replaced `text.splitlines()` in `src/tfb/diff.py` with strict `\r\n`/`\n`/`\r` splitting preserving `U+2028`, `U+2029`, `NEL`, and `FF` for byte-exact `git apply` patches (`A15`).
+- **Reproducible builds & multi-storage CI (Workstream 5 — `A17`, `A18`):**
+  - Normalized RFC 1952 gzip OS header byte offset 9 to `0x03` in `scripts/build.py` for byte-identical Linux and macOS `file_browser.py` builds (`A17`), added capability-aware fixtures and bounded cleanup waits (`A18`), and added a GitHub Actions macOS `hdiutil` CI job exercising real APFS, case-sensitive HFS+, and FAT32 disk images.
+
+### Fixed
+- Resolved Wave 1–3 QA defects: `DEF-v2.2.5-01` (write secondary streams before `fchmod` on read-only files, `ba390e9`), `DEF-v2.2.5-02` (classify HTTP `2xx` `empty_dirs` responses missing a boolean `ok` field as `outcome_unknown` in `createEmptyDirs()`, `fcc10a0`), and `DEF-v2.2.5-03` (permit `st_ctime_ns` advance in `_stream_open_file()` strictly alongside `st_nlink` decrement on atomic pathname replacement and retry final coarse SHA verification once on mid-hash replacement, `fcc10a0`), plus Wave 1b fixes for padded upload segments, capability-probe staging cleanup (`9c81f25`), and pure NFC/NFD alias rejection in case-only renames (`7aa8be4`).
+
+### Governance & Budgets
+- Adopted canonical `Prep -> Wave -> Release` lifecycle naming and immutable `docs/audits/` records (`0cd0e22`, `436894b`), archived `docs/upgrade-v2.2.4.md` verbatim to `docs/archive/upgrade-v2.2.4.md`, and published `docs/upgrade-v2.2.5.md` (`Prep-A`, `7d0a8c0`).
+- Registered Human-approved `WAIVER-v2.2.5-01` (`420 / 146 / 72 KiB` = `430,080 / 149,504 / 73,728 B`) in `docs/waivers.json` and `docs/architecture/budgets.json`, upgraded `.agents/skills/independent-testing/` templates, added macOS `hdiutil` CI (`Prep-B`, `fa4cbff`), and registered `tests/test_cross_storage.py` in `tests/AGENTS.md` (`bc2ae77`).
+
+### Tests & Documentation
+- **Independent Test PRs (`test -> dev`, Merge Commit `--no-ff`):** PR `#22` (`Wave 1b`, `81023f9`), PR `#27` (`Wave 1d`, `a249f25`), PR `#28` (`Wave 2b`, `f569d68`), PR `#29` (`Wave 2d`, `5cc6525`), and PR `#30` (`Wave 3b`, `051ef96`), expanding the suite to **`271` tests (`56` E2E, `26` framework self-tests, `0 skipped`)** with Linux and macOS `hdiutil` CI passing (`4/4` green on `051ef96`).
+- **Release sync (`Release-A`):** Synchronized `VERSION`, `src/tfb/config.py`, and `src/tfb/http_handler.py` docstring to `2.2.5`; rebuilt `file_browser.py` (`429,989 B` / `419.9 KiB` disk, `9,373` lines, `132,502 B` / `129.4 KiB` `gzip -9` wire; cold shell `62,000 B` / `60.5 KiB` gzipped; plain shell `237,495 B` / `231.9 KiB`; SHA-256 `462f8311e9e99a19402657c165bc366f953b6d6712103c7e329dec3937358eed`); regenerated and visually verified all 4 `1280×800` screenshots in `docs/screenshots/`; updated `README.md`, `docs/design.md`, `docs/architecture/*.md`, and `docs/upgrade-v2.2.5.md`.
+
 ## [2.2.4] - 2026-12-27
 
 ### Added / Hardened

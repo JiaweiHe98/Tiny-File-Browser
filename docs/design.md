@@ -1,6 +1,6 @@
 # Tiny File Browser — Design Document
 
-> **Baseline Version:** `v2.2.4` (single source of truth: `VERSION`)  
+> **Baseline Version:** `v2.2.5` (single source of truth: `VERSION`)  
 > **Status:** Stable Entry Point — Detailed living specifications live under `docs/architecture/`.
 
 This document serves as the permanent top-level entry point to Tiny File Browser's architecture so external bookmarks remain stable while each subsystem evolves in its own living document.
@@ -22,7 +22,7 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 
 ## Active Plan & Historical Archive
 
-- **Active Upgrade Plan:** [upgrade-v2.2.5.md](upgrade-v2.2.5.md) — `v2.2.5` cross-storage data integrity, snapshot consistency, and reliability release (`Prep` -> `Wave 1–3` -> `Release`)
+- **Active Upgrade Plan:** [upgrade-v2.2.5.md](upgrade-v2.2.5.md) — `v2.2.5` cross-storage data integrity, snapshot consistency, and reliability release (implemented across `Prep` + `Waves 1–3`; `Release-A` synced)
 - **Independent Audits:** [docs/audits/](README.md#6-independent-audits-docsaudits) — verbatim independent audit reports (`v2.2.2`, `v2.2.4`)
 - **Historical Archive:** [docs/archive/](README.md#7-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.4`)
 - **Release History:** `CHANGELOG.md`
@@ -32,7 +32,7 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 ## Versioning & Branching Policy
 
 - Follows [Semantic Versioning](https://semver.org/). `VERSION` is the single source of truth; `scripts/build.py` enforces parity with `src/tfb/config.py:__version__` and the rebuilt `file_browser.py`.
-- Annotated SemVer tags are created on `main` at release time (`v1.0.0`, `v2.2.2`, `v2.2.3`; `v2.2.4` tagged on `main` after explicit Human confirmation).
+- Annotated SemVer tags are created on `main` at release time (`v1.0.0`, `v2.2.2`, `v2.2.3`, `v2.2.4`; `v2.2.5` tagged on `main` after explicit Human confirmation).
 - Uses a **permanent 3-branch workflow** (`main`, `dev`, `test` — never delete `dev` or `test`):
   - Development and isolated Governance changes happen on `dev` (synced from `main`).
   - Independent QA verification runs in a fresh conversation on `test` and merges into `dev` via Merge Commit (`--no-ff`) PR.
