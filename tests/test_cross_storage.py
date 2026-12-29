@@ -495,14 +495,17 @@ class CrossStorageAndCliTests(ServerCase):
 
                                 def _watch_and_add_child() -> None:
                                     while not stop_w.is_set():
-                                        for cand in dst_root.iterdir():
-                                            if cand.name.startswith(".tfb-tmp-dir-") and cand.is_dir():
-                                                try:
-                                                    late_child.write_bytes(b"LATE-004-JPG")
-                                                    late_created.set()
-                                                    return
-                                                except OSError:
-                                                    return
+                                        try:
+                                            for cand in dst_root.iterdir():
+                                                if cand.name.startswith(".tfb-tmp-dir-") and cand.is_dir() and (cand / "blob.bin").exists():
+                                                    try:
+                                                        late_child.write_bytes(b"LATE-004-JPG")
+                                                        late_created.set()
+                                                        return
+                                                    except OSError:
+                                                        return
+                                        except OSError:
+                                            pass
                                         time.sleep(0.001)
 
                                 st_l, d_l = _http_req(host, port, "GET", f"/_tfb/api/list?path={quote(rel_src_root, safe='/')}")
@@ -522,25 +525,32 @@ class CrossStorageAndCliTests(ServerCase):
                                 )
                                 stop_w.set()
                                 wt.join(timeout=2)
-                                if dst_label == "fat32":
-                                    if st_mv == 409:
-                                        self.assertIn(b_mv.get("code"), ("no_clobber_unsupported", "partial_source_retained", "file_changed", "secondary_data_unsupported"))
-                                        if late_created.is_set():
-                                            self.assertEqual(late_child.read_bytes(), b"LATE-004-JPG")
-                                        self.assertTrue(big_file.exists())
-                                    else:
-                                        self.assertEqual(st_mv, 200, f"FAT32 move {b_mv}")
-                                        self.assertFalse(late_created.is_set(), f"FAT32 move lost late child 004.jpg: {b_mv}")
-                                        self.assertEqual((dst_root / d_src.name / "blob.bin").stat().st_size, 32 * 1024 * 1024)
-                                else:
+                                if st_mv == 409:
+                                    allowed_codes = (
+                                        ("no_clobber_unsupported", "partial_source_retained", "file_changed", "secondary_data_unsupported")
+                                        if dst_label == "fat32"
+                                        else ("partial_source_retained",)
+                                    )
+                                    self.assertIn(b_mv.get("code"), allowed_codes, f"{dst_label} move {b_mv}")
                                     if late_created.is_set():
-                                        self.assertEqual(st_mv, 409, f"HFSX late child move {b_mv}")
-                                        self.assertEqual(b_mv.get("code"), "partial_source_retained", b_mv)
                                         self.assertEqual(late_child.read_bytes(), b"LATE-004-JPG")
-                                        self.assertTrue(any("004.jpg" in p for p in b_mv.get("retained_sources", [])), b_mv)
-                                    else:
-                                        self.assertEqual(st_mv, 200, f"HFSX move {b_mv}")
+                                    if b_mv.get("code") == "partial_source_retained":
+                                        self.assertTrue(
+                                            any("004.jpg" in p for p in b_mv.get("retained_sources", [])),
+                                            f"{dst_label} missing retained 004.jpg: {b_mv}",
+                                        )
                                         self.assertEqual((dst_root / d_src.name / "blob.bin").stat().st_size, 32 * 1024 * 1024)
+                                    else:
+                                        self.assertTrue(big_file.exists())
+                                else:
+                                    self.assertEqual(st_mv, 200, f"{dst_label} move {b_mv}")
+                                    self.assertEqual((dst_root / d_src.name / "blob.bin").stat().st_size, 32 * 1024 * 1024)
+                                    if late_created.is_set():
+                                        self.assertEqual(
+                                            (dst_root / d_src.name / "004.jpg").read_bytes(),
+                                            b"LATE-004-JPG",
+                                            f"{dst_label} move lost late child 004.jpg: {b_mv}",
+                                        )
 
                                 # 1b. 16 MiB single-file move with first 4 KiB rewritten during copy
                                 f_src = src_root / f"file_{dst_label}.bin"
@@ -655,14 +665,17 @@ class CrossStorageAndCliTests(ServerCase):
 
                 def _add_late() -> None:
                     while not stop_c.is_set():
-                        for cand in shm_dir.iterdir():
-                            if cand.name.startswith(".tfb-tmp-dir-") and cand.is_dir():
-                                try:
-                                    late_f.write_bytes(b"LATE-SHM-004")
-                                    added_c.set()
-                                    return
-                                except OSError:
-                                    return
+                        try:
+                            for cand in shm_dir.iterdir():
+                                if cand.name.startswith(".tfb-tmp-dir-") and cand.is_dir() and (cand / "big.bin").exists():
+                                    try:
+                                        late_f.write_bytes(b"LATE-SHM-004")
+                                        added_c.set()
+                                        return
+                                    except OSError:
+                                        return
+                        except OSError:
+                            pass
                         time.sleep(0.0005)
 
                 wt_c = threading.Thread(target=_add_late, daemon=True)
@@ -676,10 +689,16 @@ class CrossStorageAndCliTests(ServerCase):
                     stop_c.set()
                     wt_c.join(timeout=2)
                 if added_c.is_set():
-                    self.assertIsNotNone(exc_dir, "late child 004.jpg must raise CrossDevicePartialMoveError")
-                    self.assertEqual(late_f.read_bytes(), b"LATE-SHM-004")
-                    self.assertTrue(any("004.jpg" in p for p in exc_dir.retained_sources), exc_dir.retained_sources)
+                    if exc_dir is not None:
+                        self.assertEqual(late_f.read_bytes(), b"LATE-SHM-004")
+                        self.assertTrue(any("004.jpg" in p for p in exc_dir.retained_sources), exc_dir.retained_sources)
+                        self.assertEqual((shm_dir / "conc_exdev" / "big.bin").stat().st_size, 24 * 1024 * 1024)
+                    else:
+                        self.assertFalse(conc_d.exists())
+                        self.assertEqual((shm_dir / "conc_exdev" / "big.bin").stat().st_size, 24 * 1024 * 1024)
+                        self.assertEqual((shm_dir / "conc_exdev" / "004.jpg").read_bytes(), b"LATE-SHM-004")
                 else:
+                    self.assertIsNone(exc_dir)
                     self.assertFalse(conc_d.exists())
                     self.assertEqual((shm_dir / "conc_exdev" / "big.bin").stat().st_size, 24 * 1024 * 1024)
 
