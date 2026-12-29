@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import tempfile
 from unittest import mock
@@ -5375,6 +5378,572 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
             f"/_tfb/api/diff?a=/r6_a.txt&b=/r6_b.txt&slice_a=1:4&slice_b=1:4&rev_a={quote(d_d['a']['rev'])}&rev_b={quote(d_d['b']['rev'])}",
         )
         self.assertEqual(st_sl, 409, d_sl)
+
+    def test_v230_d01_checksum_continuity_and_precondition_error_precedence(self) -> None:
+        # Stationary continuity check returns 200 with 7-colon content rev sharing the 6-colon base prefix.
+        small = self.root / "d01_small.bin"
+        small.write_bytes(b"ALPHA-PAYLOAD-17!")
+        spec_small = self._entry_spec("/d01_small.bin")
+        base_prefix = ":".join(spec_small["rev"].split(":")[:7])
+        st_ok, _h, d_ok = self.json_request(
+            "GET",
+            f"/_tfb/api/checksum?path=/d01_small.bin&expected_rev={quote(spec_small['rev'], safe='')}&expected_kind=file",
+        )
+        self.assertEqual(st_ok, 200, d_ok)
+        self.assertTrue(str(d_ok["rev"]).startswith(base_prefix + ":"), d_ok)
+        self.assertEqual(str(d_ok["rev"]).count(":"), 7, d_ok)
+        self.assertEqual(d_ok["digest"], hashlib.sha256(b"ALPHA-PAYLOAD-17!").hexdigest())
+
+        # Swap A -> B (different size AND equal length) MUST fail with 409 conflict + current_kind/current_rev.
+        aside = self.root / "d01_aside.bin"
+        os.rename(small, aside)
+        small.write_bytes(b"BETA-DIFF-SIZE-99999")
+        st_diff, _h, d_diff = self.json_request(
+            "GET",
+            f"/_tfb/api/checksum?path=/d01_small.bin&expected_rev={quote(spec_small['rev'], safe='')}&expected_kind=file",
+        )
+        self.assertEqual((st_diff, d_diff.get("code")), (409, "conflict"), d_diff)
+        self.assertEqual(d_diff.get("current_kind"), "file")
+        self.assertTrue(d_diff.get("current_rev"))
+
+        small.write_bytes(b"BETA!-EQUAL-LEN!!")
+        st_eq, _h, d_eq = self.json_request(
+            "GET",
+            f"/_tfb/api/checksum?path=/d01_small.bin&expected_rev={quote(spec_small['rev'], safe='')}&expected_kind=file",
+        )
+        self.assertEqual((st_eq, d_eq.get("code")), (409, "conflict"), d_eq)
+
+        # Type change to directory and symlink MUST fail with 409 conflict.
+        small.unlink()
+        small.mkdir()
+        st_dir, _h, d_dir = self.json_request(
+            "GET",
+            f"/_tfb/api/checksum?path=/d01_small.bin&expected_rev={quote(spec_small['rev'], safe='')}&expected_kind=file",
+        )
+        self.assertEqual((st_dir, d_dir.get("code")), (409, "conflict"), d_dir)
+        self.assertEqual(d_dir.get("current_kind"), "dir")
+        small.rmdir()
+        os.symlink(str(aside), small)
+        st_sym, _h, d_sym = self.json_request(
+            "GET",
+            f"/_tfb/api/checksum?path=/d01_small.bin&expected_rev={quote(spec_small['rev'], safe='')}&expected_kind=file",
+        )
+        self.assertEqual((st_sym, d_sym.get("code")), (409, "conflict"), d_sym)
+        self.assertEqual(d_sym.get("current_kind"), "symlink")
+        small.unlink()
+        os.rename(aside, small)
+        spec_small = self._entry_spec("/d01_small.bin")
+
+        # Quoted download ETag rejected with 409 conflict.
+        st_etag, _h, d_etag = self.json_request(
+            "GET",
+            f"/_tfb/api/checksum?path=/d01_small.bin&expected_rev={quote('\"fake-etag\"', safe='')}&expected_kind=file",
+        )
+        self.assertEqual((st_etag, d_etag.get("code")), (409, "conflict"), d_etag)
+
+        # Mid-read Pass-1-to-Pass-2 drift returns 409 file_changed.
+        real_sha = BUNDLE.compute_open_file_sha256
+        calls = {"n": 0}
+
+        def _drift_p2(fobj, chunk_size=512 * 1024):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return ("0" * 64, os.fstat(fobj.fileno()), True)
+            return real_sha(fobj, chunk_size=chunk_size)
+
+        with mock.patch.object(BUNDLE, "compute_open_file_sha256", side_effect=_drift_p2):
+            st_mid, _h, d_mid = self.json_request(
+                "GET",
+                f"/_tfb/api/checksum?path=/d01_small.bin&expected_rev={quote(spec_small['rev'], safe='')}&expected_kind=file",
+            )
+        self.assertEqual(calls["n"], 2, f"expected two SHA-256 passes, got {calls['n']}")
+        self.assertEqual((st_mid, d_mid.get("code")), (409, "file_changed"), d_mid)
+
+        # Parent-symlink escape returns 403; normalized /../etc/passwd stays confined inside root (409, never leaks host file).
+        outside_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside_dir, ignore_errors=True))
+        (outside_dir / "secret.txt").write_text("SECRET", encoding="utf-8")
+        esc_link = self.root / "esc_dir"
+        os.symlink(str(outside_dir), esc_link)
+        st_esc, _h, _d_esc = self.json_request("GET", "/_tfb/api/checksum?path=/esc_dir/secret.txt&expected_rev=x&expected_kind=file")
+        self.assertEqual(st_esc, 403)
+        st_norm, _h, b_norm = self.json_request("GET", "/_tfb/api/checksum?path=/../etc/passwd&expected_rev=x&expected_kind=file")
+        self.assertEqual((st_norm, b_norm.get("code")), (409, "conflict"), b_norm)
+
+        # _http_verify_entry_precondition precedence on > 2 MiB coarse file:
+        # mismatched 6-colon metadata -> 409 conflict FIRST; matching 6-colon -> 409 coarse_timestamp_unverifiable.
+        big = self.root / "d01_big.bin"
+        big_data = b"X" * (2 * 1024 * 1024 + 1)
+        big.write_bytes(big_data)
+        big_spec = self._entry_spec("/d01_big.bin")
+        good_sibling = self.root / "d01_ok.txt"
+        good_sibling.write_bytes(b"KEEP-UNTOUCHED")
+        dst = self.root / "d01_dst"
+        dst.mkdir()
+        dst_id = self._dir_id("/d01_dst")
+
+        st_parts = big_spec["rev"].split(":")
+        st_parts[3] = f"{int(st_parts[3], 16) + 999:x}"
+        stale_big_rev = ":".join(st_parts)
+
+        with mock.patch.object(BUNDLE, "_fs_is_coarse_timestamp_dev", return_value=True):
+            good_spec = self._entry_spec("/d01_ok.txt")
+            # Rename
+            st_r1, _h, b_r1 = self.json_request(
+                "POST", "/_tfb/api/rename",
+                {"path": "/d01_big.bin", "new_name": "renamed.bin", "expected_kind": "file", "expected_rev": stale_big_rev},
+            )
+            self.assertEqual((st_r1, b_r1.get("code")), (409, "conflict"), b_r1)
+            st_r2, _h, b_r2 = self.json_request(
+                "POST", "/_tfb/api/rename",
+                {"path": "/d01_big.bin", "new_name": "renamed.bin", "expected_kind": "file", "expected_rev": big_spec["rev"]},
+            )
+            self.assertEqual((st_r2, b_r2.get("code")), (409, "coarse_timestamp_unverifiable"), b_r2)
+
+            # Move / Copy / Delete batch: item 2 conflict rejects in preflight BEFORE mutating item 1!
+            for ep, payload_mismatch, payload_match in (
+                (
+                    "/_tfb/api/move",
+                    {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": stale_big_rev}}, "expected_dest_id": dst_id},
+                    {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": big_spec["rev"]}}, "expected_dest_id": dst_id},
+                ),
+                (
+                    "/_tfb/api/copy",
+                    {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": stale_big_rev}}, "expected_dest_id": dst_id},
+                    {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": big_spec["rev"]}}, "expected_dest_id": dst_id},
+                ),
+                (
+                    "/_tfb/api/delete",
+                    {"paths": ["/d01_ok.txt", "/d01_big.bin"], "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": stale_big_rev}}},
+                    {"paths": ["/d01_ok.txt", "/d01_big.bin"], "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": big_spec["rev"]}}},
+                ),
+            ):
+                s_mm, _h, b_mm = self.json_request("POST", ep, payload_mismatch)
+                self.assertEqual((s_mm, b_mm.get("code")), (409, "conflict"), (ep, b_mm))
+                s_mt, _h, b_mt = self.json_request("POST", ep, payload_match)
+                self.assertEqual((s_mt, b_mt.get("code")), (409, "coarse_timestamp_unverifiable"), (ep, b_mt))
+                self.assertTrue(good_sibling.exists(), f"{ep} mutated item 1 despite preflight rejection")
+                self.assertEqual(list(dst.iterdir()), [], f"{ep} wrote to dest despite preflight rejection")
+                self.assertTrue(big.exists())
+
+    def test_v230_d04_text_diff_checksum_two_pass_coherence_and_a16_contract(self) -> None:
+        doc = self.root / "d04_doc.txt"
+        doc.write_text("line1\nline2\nline3\n", encoding="utf-8")
+        other = self.root / "d04_other.txt"
+        other.write_text("line1\nlineX\nline3\n", encoding="utf-8")
+
+        # 1. Deterministic pass-2 failure -> 409 file_changed across /checksum, /text?mode=edit, /text preview/snippet, and /diff.
+        with mock.patch.object(BUNDLE, "verify_open_file_sha256", side_effect=lambda f, chunk_size=512 * 1024: ("0" * 64, os.fstat(f.fileno()), False)):
+            st_c, _h, b_c = self.json_request("GET", "/_tfb/api/checksum?path=/d04_doc.txt")
+            self.assertEqual((st_c, b_c.get("code")), (409, "file_changed"), b_c)
+
+        with mock.patch.object(BUNDLE, "verify_open_range_sha256", return_value=False):
+            for ep in (
+                "/_tfb/api/text?path=/d04_doc.txt&mode=edit",
+                "/_tfb/api/text?path=/d04_doc.txt",
+                "/_tfb/api/text?path=/d04_doc.txt&snippet=1",
+                "/_tfb/api/diff?a=/d04_doc.txt&b=/d04_other.txt",
+            ):
+                st_e, _h, b_e = self.json_request("GET", ep)
+                self.assertEqual((st_e, b_e.get("code")), (409, "file_changed"), (ep, b_e))
+
+        big_doc = self.root / "d04_big_a.txt"
+        big_other = self.root / "d04_big_b.txt"
+        big_doc.write_text(("a" * 100 + "\n") * 11000, encoding="utf-8")
+        big_other.write_text(("b" * 100 + "\n") * 11000, encoding="utf-8")
+        with mock.patch.object(BUNDLE, "verify_open_file_sha256", side_effect=lambda f, chunk_size=512 * 1024: ("0" * 64, os.fstat(f.fileno()), False)):
+            st_ds, _h, b_ds = self.json_request("GET", "/_tfb/api/diff?a=/d04_big_a.txt&b=/d04_big_b.txt")
+            self.assertEqual((st_ds, b_ds.get("code")), (409, "file_changed"), b_ds)
+
+        # 2. A16 contract: Save with 6-colon listing rev and 8-colon coarse rev returns 409 conflict + reason edit_baseline_required.
+        st_l, _h, d_l = self.json_request("GET", "/_tfb/api/list?path=/")
+        self.assertEqual(st_l, 200)
+        entry_doc = next(e for e in d_l["entries"] if e["name"] == "d04_doc.txt")
+        listing_rev = str(entry_doc["rev"])
+        coarse_rev = BUNDLE.make_coarse_entry_rev(doc.lstat(), hashlib.sha256(doc.read_bytes()).hexdigest())
+        for bad_rev in (listing_rev, coarse_rev):
+            st_s, _h, b_s = self.json_request(
+                "POST",
+                "/_tfb/api/save",
+                {"path": "/d04_doc.txt", "content": "new content\n", "expected_rev": bad_rev},
+            )
+            self.assertEqual(st_s, 409, b_s)
+            self.assertEqual(b_s.get("code"), "conflict", b_s)
+            self.assertEqual(b_s.get("reason"), "edit_baseline_required", b_s)
+            self.assertTrue(b_s.get("current_rev"), b_s)
+            self.assertEqual(b_s.get("current_size"), len(doc.read_bytes()), b_s)
+        self.assertEqual(doc.read_text(encoding="utf-8"), "line1\nline2\nline3\n")
+
+    def test_v230_d03_uniform_dir_xattrs_move_copy_and_fail_closed(self) -> None:
+        src = self.root / "d03_src"
+        nested = src / "nested"
+        empty = src / "empty"
+        ro_dir = src / "ro555"
+        for d in (src, nested, empty, ro_dir):
+            d.mkdir(parents=True)
+        member = nested / "file.txt"
+        member.write_bytes(b"d03-member-bytes")
+        dst = self.root / "d03_dst"
+        dst.mkdir()
+        dst_id = self._dir_id("/d03_dst")
+
+        if hasattr(os, "setxattr"):
+            os.setxattr(src, "user.tfb.test", b"root-tag")
+            os.setxattr(nested, "user.tfb.test", b"nested-tag")
+            os.setxattr(empty, "user.tfb.test", b"empty-tag")
+            os.setxattr(ro_dir, "user.tfb.test", b"ro555-tag")
+            os.setxattr(member, "user.tfb.test", b"file-tag")
+        os.chmod(ro_dir, 0o555)
+        self.addCleanup(lambda: os.chmod(ro_dir, 0o755) if ro_dir.exists() else None)
+        src_spec = self._entry_spec("/d03_src")
+
+        # 1. Copy preserves directory xattrs uniformly across root, nested, empty, and 0555 dirs.
+        st_cp, _h, b_cp = self.json_request(
+            "POST",
+            "/_tfb/api/copy",
+            {"sources": ["/d03_src"], "destination": "/d03_dst", "expected": {"/d03_src": src_spec}, "expected_dest_id": dst_id},
+        )
+        self.assertEqual(st_cp, 200, b_cp)
+        cp_root = dst / "d03_src"
+        if hasattr(os, "setxattr"):
+            self.assertEqual(os.getxattr(cp_root, "user.tfb.test"), b"root-tag")
+            self.assertEqual(os.getxattr(cp_root / "nested", "user.tfb.test"), b"nested-tag")
+            self.assertEqual(os.getxattr(cp_root / "empty", "user.tfb.test"), b"empty-tag")
+            self.assertEqual(os.getxattr(cp_root / "ro555", "user.tfb.test"), b"ro555-tag")
+            self.assertEqual(os.getxattr(cp_root / "nested" / "file.txt", "user.tfb.test"), b"file-tag")
+        os.chmod(cp_root / "ro555", 0o755)
+        shutil.rmtree(cp_root)
+
+        # 2. Fail-closed Copy and simulated-EXDEV Move return 409 secondary_data_unsupported with failed_attrs & failed_paths.
+        real_write_sec = BUNDLE.write_and_verify_secondary_data
+        real_try_rn = BUNDLE._fs_try_rename_noreplace
+
+        def _fail_empty_dir_sec(dst_p: Path, secondary: dict[str, bytes], source_path: Path | None = None) -> None:
+            if source_path is not None and Path(source_path).resolve() == empty.resolve():
+                raise BUNDLE.SecondaryDataUnsupportedError(
+                    source_path,
+                    ["user.tfb.test"],
+                    failed_paths=[str(source_path)],
+                )
+            return real_write_sec(dst_p, secondary, source_path)
+
+        with mock.patch.object(BUNDLE, "write_and_verify_secondary_data", side_effect=_fail_empty_dir_sec):
+            st_cf, _h, b_cf = self.json_request(
+                "POST",
+                "/_tfb/api/copy",
+                {"sources": ["/d03_src"], "destination": "/d03_dst", "expected": {"/d03_src": src_spec}, "expected_dest_id": dst_id},
+            )
+        self.assertEqual((st_cf, b_cf.get("code")), (409, "secondary_data_unsupported"), b_cf)
+        self.assertIn("user.tfb.test", b_cf.get("failed_attrs", []), b_cf)
+        self.assertTrue(any("d03_src/empty" in p for p in b_cf.get("failed_paths", [])), b_cf)
+        self.assertFalse((dst / "d03_src").exists())
+        self.assertTrue(member.exists())
+
+        def _exdev_src(s: Path, d: Path) -> bool:
+            if Path(s).resolve() == src.resolve():
+                raise OSError(errno.EXDEV, "cross-device")
+            return real_try_rn(s, d)
+
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_src),
+            mock.patch.object(BUNDLE, "write_and_verify_secondary_data", side_effect=_fail_empty_dir_sec),
+        ):
+            st_mf, _h, b_mf = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/d03_src"], "destination": "/d03_dst", "expected": {"/d03_src": src_spec}, "expected_dest_id": dst_id},
+            )
+        self.assertEqual((st_mf, b_mf.get("code")), (409, "secondary_data_unsupported"), b_mf)
+        self.assertIn("user.tfb.test", b_mf.get("failed_attrs", []), b_mf)
+        self.assertTrue(any("d03_src/empty" in p for p in b_mf.get("failed_paths", [])), b_mf)
+        self.assertFalse((dst / "d03_src").exists())
+        self.assertTrue(src.exists() and member.exists())
+
+        # 3. Capable simulated-EXDEV Move preserves dir xattrs and removes source cleanly.
+        with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_src):
+            st_mok, _h, b_mok = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/d03_src"], "destination": "/d03_dst", "expected": {"/d03_src": src_spec}, "expected_dest_id": dst_id},
+            )
+        self.assertEqual(st_mok, 200, b_mok)
+        self.assertFalse(src.exists())
+        if hasattr(os, "setxattr"):
+            self.assertEqual(os.getxattr(dst / "d03_src", "user.tfb.test"), b"root-tag")
+            self.assertEqual(os.getxattr(dst / "d03_src" / "empty", "user.tfb.test"), b"empty-tag")
+            self.assertEqual(os.getxattr(dst / "d03_src" / "ro555", "user.tfb.test"), b"ro555-tag")
+        os.chmod(dst / "d03_src" / "ro555", 0o755)
+
+        # 4. Save secondary_data_unsupported includes failed_paths.
+        sf = self.root / "d03_save.txt"
+        sf.write_text("before\n", encoding="utf-8")
+        if hasattr(os, "setxattr"):
+            os.setxattr(sf, "user.tfb.test", b"keep-me")
+        sf_rev = self._edit_rev("/d03_save.txt")
+        with mock.patch.object(
+            BUNDLE,
+            "write_and_verify_secondary_data",
+            side_effect=BUNDLE.SecondaryDataUnsupportedError(sf, ["user.tfb.test"], failed_paths=[str(sf)]),
+        ):
+            st_sv, _h, b_sv = self.json_request(
+                "POST", "/_tfb/api/save", {"path": "/d03_save.txt", "content": "after\n", "expected_rev": sf_rev},
+            )
+        self.assertEqual((st_sv, b_sv.get("code")), (409, "secondary_data_unsupported"), b_sv)
+        self.assertTrue(any("d03_save.txt" in p for p in b_sv.get("failed_paths", [])), b_sv)
+        self.assertEqual(sf.read_text(encoding="utf-8"), "before\n")
+
+    def test_v230_d06_active_operation_in_parent_and_orphan_exclusion_api(self) -> None:
+        orig_orphans = set(BUNDLE._INT_ORPHAN_STAGING_INODES)
+
+        def _restore_orphans() -> None:
+            with BUNDLE._FS_STAGING_LOCK:
+                BUNDLE._INT_ORPHAN_STAGING_INODES.clear()
+                BUNDLE._INT_ORPHAN_STAGING_INODES.update(orig_orphans)
+
+        self.addCleanup(_restore_orphans)
+
+        anc = self.root / "d06_anc"
+        child = anc / "child"
+        child.mkdir(parents=True)
+        other_dst = self.root / "d06_other"
+        other_dst.mkdir()
+        other_dst_id = self._dir_id("/d06_other")
+
+        # 1. Active StagingScope(kind="operation") blocks Rename/Move/Delete on target & ancestor with active_operation_in_parent.
+        with BUNDLE.StagingScope(child, root=self.root, kind="operation", is_dir=True):
+            anc_spec = self._entry_spec("/d06_anc")
+            child_spec = self._entry_spec("/d06_anc/child")
+            for path_key, spec in (("/d06_anc/child", child_spec), ("/d06_anc", anc_spec)):
+                st_r, _h, b_r = self.json_request(
+                    "POST", "/_tfb/api/rename",
+                    {"path": path_key, "new_name": "renamed_x", "expected_kind": "dir", "expected_rev": spec["rev"]},
+                )
+                self.assertEqual((st_r, b_r.get("code")), (409, "active_operation_in_parent"), b_r)
+                st_m, _h, b_m = self.json_request(
+                    "POST", "/_tfb/api/move",
+                    {"sources": [path_key], "destination": "/d06_other", "expected": {path_key: spec}, "expected_dest_id": other_dst_id},
+                )
+                self.assertEqual((st_m, b_m.get("code")), (409, "active_operation_in_parent"), b_m)
+                st_d, _h, b_d = self.json_request(
+                    "POST", "/_tfb/api/delete",
+                    {"paths": [path_key], "expected": {path_key: spec}},
+                )
+                self.assertEqual((st_d, b_d.get("code")), (409, "active_operation_in_parent"), b_d)
+
+        # 2. External parent rename during recursive Copy & single-file Copy returns 409 dest_changed and leaves zero residue.
+        src_tree = self.root / "d06_src_tree"
+        src_tree.mkdir()
+        (src_tree / "m.bin").write_bytes(b"PAYLOAD-D06")
+        src_tree_spec = self._entry_spec("/d06_src_tree")
+        dest_p = self.root / "d06_cp_parent"
+        dest_p.mkdir()
+        dest_p_id = self._dir_id("/d06_cp_parent")
+        moved_p = self.root / "d06_cp_parent_moved"
+        real_cfv = BUNDLE.copy_file_verified
+
+        def _rename_parent_mid_copy(src_p, dst_p, *args, **kwargs):
+            res = real_cfv(src_p, dst_p, *args, **kwargs)
+            if dest_p.exists() and not moved_p.exists():
+                os.rename(dest_p, moved_p)
+            return res
+
+        with mock.patch.object(BUNDLE, "copy_file_verified", side_effect=_rename_parent_mid_copy):
+            st_cp, _h, b_cp = self.json_request(
+                "POST", "/_tfb/api/copy",
+                {"sources": ["/d06_src_tree"], "destination": "/d06_cp_parent", "expected": {"/d06_src_tree": src_tree_spec}, "expected_dest_id": dest_p_id},
+            )
+        self.assertEqual((st_cp, b_cp.get("code")), (409, "dest_changed"), b_cp)
+        self.assertEqual(list(moved_p.iterdir()), [])
+        self.assertTrue((src_tree / "m.bin").exists())
+
+        # Single-file Copy with parent rename mid-copy.
+        os.rename(moved_p, dest_p)
+        src_file_spec = self._entry_spec("/d06_src_tree/m.bin")
+        with mock.patch.object(BUNDLE, "copy_file_verified", side_effect=_rename_parent_mid_copy):
+            st_sf, _h, b_sf = self.json_request(
+                "POST", "/_tfb/api/copy",
+                {"sources": ["/d06_src_tree/m.bin"], "destination": "/d06_cp_parent", "expected": {"/d06_src_tree/m.bin": src_file_spec}, "expected_dest_id": dest_p_id},
+            )
+        self.assertEqual((st_sf, b_sf.get("code")), (409, "dest_changed"), b_sf)
+        self.assertEqual(list(moved_p.iterdir()), [])
+
+        # 3. Quarantined orphan in _INT_ORPHAN_STAGING_INODES is excluded from list, search, copy, GET/POST archive.
+        import io
+        import zipfile
+
+        orphan_dir = moved_p / ".tfb-tmp-dir-orphan-1"
+        orphan_dir.mkdir()
+        (orphan_dir / "secret_partial.bin").write_bytes(b"ORPHAN-DATA")
+        (moved_p / "legit.txt").write_bytes(b"LEGIT")
+        ost = orphan_dir.lstat()
+        with BUNDLE._FS_STAGING_LOCK:
+            BUNDLE._INT_ORPHAN_STAGING_INODES.add((ost.st_dev, ost.st_ino))
+
+        st_li, _h, b_li = self.json_request("GET", "/_tfb/api/list?path=/d06_cp_parent_moved")
+        self.assertEqual(st_li, 200)
+        self.assertEqual([e["name"] for e in b_li["entries"]], ["legit.txt"])
+        st_sr, _h, b_sr = self.json_request("GET", "/_tfb/api/search?path=/d06_cp_parent_moved&q=secret")
+        self.assertEqual(st_sr, 200)
+        self.assertEqual(b_sr["entries"], [])
+        st_cp2, _h, b_cp2 = self.json_request(
+            "POST", "/_tfb/api/copy",
+            {"sources": ["/d06_cp_parent_moved"], "destination": "/d06_other", "expected": {"/d06_cp_parent_moved": self._entry_spec("/d06_cp_parent_moved")}, "expected_dest_id": other_dst_id},
+        )
+        self.assertEqual(st_cp2, 200, b_cp2)
+        self.assertEqual([p.name for p in (other_dst / "d06_cp_parent_moved").iterdir()], ["legit.txt"])
+
+        for method, ep, body in (
+            ("GET", "/_tfb/archive/d06_cp_parent_moved?format=zip", None),
+            ("POST", "/_tfb/api/archive", json.dumps({"paths": ["/d06_cp_parent_moved"], "format": "zip"}).encode("utf-8")),
+        ):
+            hdrs = {"Content-Type": "application/json"} if method == "POST" else None
+            st_a, _h, raw_a = self.request(method, ep, body=body, headers=hdrs)
+            self.assertEqual(st_a, 200)
+            with zipfile.ZipFile(io.BytesIO(raw_a)) as zf:
+                names = zf.namelist()
+            self.assertFalse(any("tfb-tmp" in n or "secret_partial" in n for n in names), names)
+
+    def test_v230_d08_d10_and_4_1_hard_links_and_post_pub_dest_drift(self) -> None:
+        # 1. D10: Same-volume batch Move, Delete, Copy of hard links A, B + C with external sibling D.
+        for order_name, pair in (("AB", ("a.txt", "b.txt")), ("BA", ("b.txt", "a.txt"))):
+            sub = self.root / f"d10_mv_{order_name}"
+            dst = self.root / f"d10_mv_dst_{order_name}"
+            sub.mkdir()
+            dst.mkdir()
+            fa, fb, fc, fd = sub / "a.txt", sub / "b.txt", sub / "c.txt", sub / "d_ext.txt"
+            fa.write_bytes(b"SHARED-PAYLOAD-D10")
+            os.link(fa, fb)
+            os.link(fa, fd)
+            fc.write_bytes(b"INDEP-C")
+            dst_id = self._dir_id(f"/{dst.name}")
+            srcs = [f"/{sub.name}/{pair[0]}", f"/{sub.name}/{pair[1]}", f"/{sub.name}/c.txt"]
+            exp = {s: self._entry_spec(s) for s in srcs}
+            st_m, _h, b_m = self.json_request("POST", "/_tfb/api/move", {"sources": srcs, "destination": f"/{dst.name}", "expected": exp, "expected_dest_id": dst_id})
+            self.assertEqual(st_m, 200, (order_name, b_m))
+            self.assertEqual((dst / "a.txt").stat().st_ino, (dst / "b.txt").stat().st_ino)
+            self.assertEqual((dst / "a.txt").stat().st_ino, fd.stat().st_ino)
+            self.assertEqual((dst / "c.txt").read_bytes(), b"INDEP-C")
+
+            # Batch Delete both orders leaves external sibling D intact (nlink=1).
+            dsub = self.root / f"d10_del_{order_name}"
+            dsub.mkdir()
+            da, db, dc, dd = dsub / "a.txt", dsub / "b.txt", dsub / "c.txt", dsub / "d_ext.txt"
+            da.write_bytes(b"SHARED-DEL")
+            os.link(da, db)
+            os.link(da, dd)
+            dc.write_bytes(b"INDEP-DEL")
+            dsrcs = [f"/{dsub.name}/{pair[0]}", f"/{dsub.name}/{pair[1]}", f"/{dsub.name}/c.txt"]
+            d_exp = {s: self._entry_spec(s) for s in dsrcs}
+            st_dl, _h, b_dl = self.json_request("POST", "/_tfb/api/delete", {"paths": dsrcs, "expected": d_exp})
+            self.assertEqual(st_dl, 200, (order_name, b_dl))
+            self.assertEqual(dd.read_bytes(), b"SHARED-DEL")
+            self.assertEqual(dd.stat().st_nlink, 1)
+
+        # Intervening external unlink of D between item 1 (a.txt) and item 2 (b.txt) MUST trigger 409 conflict!
+        race_d = self.root / "d10_race"
+        race_d.mkdir()
+        ra, rb, rc, rd = race_d / "a.txt", race_d / "b.txt", race_d / "c.txt", race_d / "d_ext.txt"
+        ra.write_bytes(b"RACE-LINK")
+        os.link(ra, rb)
+        os.link(ra, rd)
+        rc.write_bytes(b"RACE-C")
+        r_srcs = [f"/d10_race/{n}" for n in ("a.txt", "b.txt", "c.txt")]
+        r_exp = {s: self._entry_spec(s) for s in r_srcs}
+        orig_record = BUNDLE.BatchInodeTracker.record_self_mutation
+        injected = {"done": False}
+
+        def _unlink_ext_mid_batch(self_tr, ino_key, probe_p, expected_nlink_delta=-1):
+            if not injected["done"]:
+                injected["done"] = True
+                rd.unlink()
+            return orig_record(self_tr, ino_key, probe_p, expected_nlink_delta)
+
+        with mock.patch.object(BUNDLE.BatchInodeTracker, "record_self_mutation", _unlink_ext_mid_batch):
+            st_rr, _h, b_rr = self.json_request("POST", "/_tfb/api/delete", {"paths": r_srcs, "expected": r_exp})
+        self.assertEqual((st_rr, b_rr.get("code")), (409, "conflict"), b_rr)
+        self.assertTrue(rb.exists() and rc.exists())
+
+        # 2. D08: EXDEV Move of folder with 2 and 3 hard links (flat & nested).
+        real_try_rn = BUNDLE._fs_try_rename_noreplace
+        real_caps = BUNDLE.get_volume_capabilities
+        for count in (2, 3):
+            hd_src = self.root / f"d08_src_{count}"
+            hd_sub = hd_src / "nested"
+            hd_sub.mkdir(parents=True)
+            hd_dst = self.root / f"d08_dst_{count}"
+            hd_dst.mkdir()
+            first = hd_src / "link0.bin"
+            first.write_bytes(f"D08-DATA-{count}".encode("utf-8"))
+            os.link(first, hd_src / "link1.bin")
+            if count == 3:
+                os.link(first, hd_sub / "link2.bin")
+            hd_spec = self._entry_spec(f"/{hd_src.name}")
+            hd_dst_id = self._dir_id(f"/{hd_dst.name}")
+
+            def _exdev_hd(s: Path, d: Path, _target=hd_src) -> bool:
+                if Path(s).resolve() == _target.resolve():
+                    raise OSError(errno.EXDEV, "cross-device")
+                return real_try_rn(s, d)
+
+            # Unsupported hard-link destination refuses BEFORE retiring any source.
+            no_hl_caps = dict(real_caps(hd_dst))
+            no_hl_caps["supports_hardlink"] = False
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_hd),
+                mock.patch.object(BUNDLE, "get_volume_capabilities", return_value=no_hl_caps),
+            ):
+                st_u, _h, b_u = self.json_request(
+                    "POST", "/_tfb/api/move",
+                    {"sources": [f"/{hd_src.name}"], "destination": f"/{hd_dst.name}", "expected": {f"/{hd_src.name}": hd_spec}, "expected_dest_id": hd_dst_id},
+                )
+            self.assertEqual((st_u, b_u.get("code")), (409, "hard_link_cross_volume_unsupported"), b_u)
+            self.assertTrue(b_u.get("groups") and b_u.get("hard_link_groups") and b_u.get("hint"), b_u)
+            self.assertTrue(first.exists() and (hd_src / "link1.bin").exists())
+            self.assertFalse((hd_dst / hd_src.name).exists())
+
+            # Supported hard-link destination preserves shared inode and retires source cleanly.
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_hd):
+                st_ok, _h, b_ok = self.json_request(
+                    "POST", "/_tfb/api/move",
+                    {"sources": [f"/{hd_src.name}"], "destination": f"/{hd_dst.name}", "expected": {f"/{hd_src.name}": hd_spec}, "expected_dest_id": hd_dst_id},
+                )
+            self.assertEqual(st_ok, 200, b_ok)
+            self.assertFalse(hd_src.exists())
+            pub_root = hd_dst / hd_src.name
+            self.assertEqual((pub_root / "link0.bin").stat().st_ino, (pub_root / "link1.bin").stat().st_ino)
+            if count == 3:
+                self.assertEqual((pub_root / "link0.bin").stat().st_ino, (pub_root / "nested" / "link2.bin").stat().st_ino)
+
+        # 3. Section 4.1: Post-publication destination truncation retains source with 409 partial_source_retained.
+        s41_src = self.root / "s41_file.bin"
+        s41_src.write_bytes(b"Z" * 65536)
+        s41_dst = self.root / "s41_dst"
+        s41_dst.mkdir()
+        s41_spec = self._entry_spec("/s41_file.bin")
+        s41_dst_id = self._dir_id("/s41_dst")
+        real_pub = BUNDLE._fs_publish_file_once_no_clobber
+
+        def _exdev_s41(s: Path, d: Path) -> bool:
+            if Path(s).resolve() == s41_src.resolve():
+                raise OSError(errno.EXDEV, "cross-device")
+            return real_try_rn(s, d)
+
+        def _truncate_after_pub(tmp_p: Path, dst_p: Path) -> None:
+            real_pub(tmp_p, dst_p)
+            dst_p.write_bytes(b"X" * 1024)
+
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_s41),
+            mock.patch.object(BUNDLE, "_fs_publish_file_once_no_clobber", side_effect=_truncate_after_pub),
+        ):
+            st_41, _h, b_41 = self.json_request(
+                "POST", "/_tfb/api/move",
+                {"sources": ["/s41_file.bin"], "destination": "/s41_dst", "expected": {"/s41_file.bin": s41_spec}, "expected_dest_id": s41_dst_id},
+            )
+        self.assertEqual((st_41, b_41.get("code")), (409, "partial_source_retained"), b_41)
+        self.assertTrue(b_41.get("retained_sources") and b_41.get("hint"), b_41)
+        self.assertEqual(s41_src.read_bytes(), b"Z" * 65536)
+        self.assertEqual((s41_dst / "s41_file.bin").stat().st_size, 1024)
 
 
 class V221AuthAndReadOnlyApiTests(ServerCase):
