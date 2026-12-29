@@ -2871,3 +2871,112 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 os.rename(pub_dir, root / "pub_dir_old")
                 pub_dir.mkdir()
                 self.assertFalse(BUNDLE.verify_published_dest_intact(pub_dir, pd_st, None, {}, is_dir=True))
+
+    def test_v230_dir_fd_compat_and_readonly_appledouble_probe(self) -> None:
+        # 1. Python <= 3.12.10 macOS compat: os.lstat absent from os.supports_dir_fd
+        # while os.stat/open/unlink/rmdir/mkdir remain supported.
+        orig_orphans = set(BUNDLE._INT_ORPHAN_STAGING_INODES)
+        orig_ad_cache = dict(BUNDLE._INT_APPLEDOUBLE_CACHE)
+
+        def _restore_globals() -> None:
+            with BUNDLE._FS_STAGING_LOCK:
+                BUNDLE._INT_ORPHAN_STAGING_INODES.clear()
+                BUNDLE._INT_ORPHAN_STAGING_INODES.update(orig_orphans)
+            with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                BUNDLE._INT_APPLEDOUBLE_CACHE.clear()
+                BUNDLE._INT_APPLEDOUBLE_CACHE.update(orig_ad_cache)
+
+        self.addCleanup(_restore_globals)
+
+        reduced_supports_dir_fd = frozenset(os.supports_dir_fd) - {os.lstat}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            parent = root / "parent"
+            moved_parent = root / "parent_moved"
+            parent.mkdir()
+
+            with mock.patch.object(os, "supports_dir_fd", reduced_supports_dir_fd):
+                with BUNDLE.StagingScope(parent, root=root, is_dir=True, kind="operation", prefix=".tfb-tmp-dir-") as scope:
+                    ro_sub = scope.path / "ro555"
+                    ro_sub.mkdir()
+                    (ro_sub / "inner.txt").write_bytes(b"cleanup-me")
+                    os.chmod(ro_sub, 0o555)
+                    # Rename parent externally before __exit__ to force strictly dir_fd cleanup.
+                    os.rename(parent, moved_parent)
+                self.assertFalse(scope.cleanup_failed)
+                self.assertEqual(list(moved_parent.iterdir()), [])
+                self.assertEqual(set(BUNDLE._INT_ORPHAN_STAGING_INODES), orig_orphans)
+
+            # Direct rmtree_staging_by_dir_fd call with reduced supports_dir_fd.
+            direct_stg = moved_parent / ".tfb-tmp-direct"
+            direct_ro = direct_stg / "ro555"
+            direct_ro.mkdir(parents=True)
+            (direct_ro / "f.bin").write_bytes(b"abc")
+            os.chmod(direct_ro, 0o555)
+            d_st = direct_stg.lstat()
+            pfd = BUNDLE.open_dir_fd(moved_parent)
+            self.assertGreaterEqual(pfd, 0)
+            try:
+                with mock.patch.object(os, "supports_dir_fd", reduced_supports_dir_fd):
+                    ok = BUNDLE.rmtree_staging_by_dir_fd(pfd, direct_stg.name, (d_st.st_dev, d_st.st_ino))
+            finally:
+                BUNDLE.close_fd_quiet(pfd)
+            self.assertTrue(ok)
+            self.assertFalse(direct_stg.exists())
+
+            # 2. Read-only uses_appledouble_xattrs(allow_probe=False) never writes to disk or mutates timestamps.
+            ad_magic = b"\x00\x05\x16\x07\x00\x02\x00\x00"
+            ro_ad = root / "ro_ad"
+            ro_ad.mkdir()
+            (ro_ad / "doc.txt").write_bytes(b"doc")
+            (ro_ad / "._doc.txt").write_bytes(ad_magic + b"\x00" * 16)
+            os.chmod(ro_ad, 0o555)
+            self.addCleanup(lambda: os.chmod(ro_ad, 0o755) if ro_ad.exists() else None)
+
+            orphan_only = root / "orphan_only"
+            orphan_only.mkdir()
+            (orphan_only / "._orphan").write_bytes(ad_magic + b"\x00" * 16)
+
+            literal_only = root / "literal_only"
+            literal_only.mkdir()
+            (literal_only / "notes").write_bytes(b"plain")
+            (literal_only / "._notes").write_bytes(b"user literal file")
+
+            st_before = ro_ad.lstat()
+            real_open = os.open
+
+            def _no_write_open(p, flags, *args, **kwargs):
+                if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                    raise AssertionError(f"unexpected write open during read-only check: {p}")
+                return real_open(p, flags, *args, **kwargs)
+
+            with mock.patch("os.open", side_effect=_no_write_open):
+                self.assertFalse(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+            st_after = ro_ad.lstat()
+            self.assertEqual((st_after.st_mtime_ns, st_after.st_ctime_ns), (st_before.st_mtime_ns, st_before.st_ctime_ns))
+
+            # Simulate Darwin native getattrlist capability True / False / None fallback.
+            dev = ro_ad.stat().st_dev
+            with mock.patch.object(sys, "platform", "darwin"):
+                with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                    BUNDLE._INT_APPLEDOUBLE_CACHE.pop(dev, None)
+                with mock.patch.object(BUNDLE, "_int_darwin_native_xattrs_capable", return_value=True):
+                    self.assertFalse(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+                self.assertIs(BUNDLE._INT_APPLEDOUBLE_CACHE.get(dev), False)
+
+                with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                    BUNDLE._INT_APPLEDOUBLE_CACHE.pop(dev, None)
+                with mock.patch.object(BUNDLE, "_int_darwin_native_xattrs_capable", return_value=False):
+                    self.assertTrue(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+                self.assertIs(BUNDLE._INT_APPLEDOUBLE_CACHE.get(dev), True)
+
+                with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                    BUNDLE._INT_APPLEDOUBLE_CACHE.pop(dev, None)
+                with (
+                    mock.patch.object(BUNDLE, "_int_darwin_native_xattrs_capable", return_value=None),
+                    mock.patch("os.open", side_effect=_no_write_open),
+                ):
+                    self.assertTrue(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+                    self.assertFalse(BUNDLE.uses_appledouble_xattrs(orphan_only, allow_probe=False))
+                    self.assertFalse(BUNDLE.uses_appledouble_xattrs(literal_only, allow_probe=False))
+

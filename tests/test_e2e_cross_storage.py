@@ -52,105 +52,119 @@ class E2ECrossStorageTests(E2EBaseCase):
         sha_a = hashlib.sha256(big_a).hexdigest()
 
         for label, vol_root in vols:
-            with tempfile.TemporaryDirectory(dir=str(vol_root)) as td, tempfile.TemporaryDirectory(dir=str(vol_root)) as atd:
-                work = Path(td).resolve()
-                aside = Path(atd).resolve()
-                (work / "g1_small.txt").write_bytes(b"G1-SMALL-17-BYTE!")
-                (work / "g1_big.bin").write_bytes(big_a)
-                srv = self._start_bundle_server(work)
-                proxy = self._start_delaying_proxy(srv.port)
-                page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
+            td_obj = tempfile.TemporaryDirectory(dir=str(vol_root))
+            atd_obj = tempfile.TemporaryDirectory(dir=str(vol_root))
+            self.addCleanup(td_obj.cleanup)
+            self.addCleanup(atd_obj.cleanup)
+            work = Path(td_obj.name).resolve()
+            aside = Path(atd_obj.name).resolve()
+            (work / "g1_small.txt").write_bytes(b"G1-SMALL-17-BYTE!")
+            (work / "g1_big.bin").write_bytes(big_a)
+            srv = self._start_bundle_server(work)
+            proxy = self._start_delaying_proxy(srv.port)
+            page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
 
-                def _maybe_coarse(route) -> None:
+            def _make_maybe_coarse(lbl: str):
+                def _handler(route) -> None:
                     resp = route.fetch()
                     data = json.loads(resp.text())
-                    if label == "local":
+                    if lbl == "local":
                         for ent in data.get("entries", []):
                             if ent.get("name") == "g1_big.bin":
                                 ent["coarse_timestamp"] = True
                     hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-encoding", "content-length")}
                     route.fulfill(status=resp.status, headers=hdrs, content_type="application/json; charset=utf-8", body=json.dumps(data))
+                return _handler
 
-                page.route("**/_tfb/api/list*", _maybe_coarse)
-                try:
-                    page.goto(f"{proxy.base_url}/", wait_until="networkidle")
-                    self._wait_ready(page)
+            maybe_coarse_handler = _make_maybe_coarse(label)
+            page.route("**/_tfb/api/list*", maybe_coarse_handler)
+            try:
+                page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+                self._wait_ready(page)
 
-                    # D09: swap small file then manual refresh -> auto-deselected.
-                    page.locator('tr[data-path="/g1_small.txt"] input[type="checkbox"]').check()
-                    (work / "g1_small.txt").rename(aside / "g1_small_orig.txt")
-                    (work / "g1_small.txt").write_bytes(b"G1-SWAP!-17-BYTE!")
-                    with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
-                        page.keyboard.press("r")
-                    page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
-                    self.assertFalse(page.locator('tr[data-path="/g1_small.txt"] input[type="checkbox"]').is_checked(), label)
+                # D09: swap small file then manual refresh -> auto-deselected.
+                page.locator('tr[data-path="/g1_small.txt"] input[type="checkbox"]').check()
+                (work / "g1_small.txt").rename(aside / "g1_small_orig.txt")
+                (work / "g1_small.txt").write_bytes(b"G1-SWAP!-17-BYTE!")
+                with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
+                    page.keyboard.press("r")
+                page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
+                self.assertFalse(page.locator('tr[data-path="/g1_small.txt"] input[type="checkbox"]').is_checked(), label)
 
-                    # D01 + D04: stationary coarse > 2 MiB verifies SHA-256 via /checksum?expected_rev=...; swap rejects 409 without opening confirm.
-                    caps = BUNDLE.get_volume_capabilities(work)
-                    if label == "local" or caps["coarse_timestamps"]:
-                        page.locator('tr[data-path="/g1_big.bin"] .row-btn[aria-haspopup="menu"]').click()
-                        page.wait_for_selector("#row-menu:not([hidden])")
-                        with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url and r.status == 200) as chk:
-                            page.locator('#row-menu button:has-text("Delete")').click()
-                        self.assertIn("expected_rev=", chk.value.url, label)
-                        page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
-                        self.assertIn(sha_a, page.locator("#confirm-hint").text_content() or "", label)
-                        page.click("#confirm-cancel-btn")
-                        page.wait_for_selector("#confirm-dialog", state="hidden")
+                # D01 + D04: stationary coarse > 2 MiB verifies SHA-256 via /checksum?expected_rev=...; swap rejects 409 without opening confirm.
+                caps = BUNDLE.get_volume_capabilities(work)
+                if label == "local" or caps["coarse_timestamps"]:
+                    page.locator('tr[data-path="/g1_big.bin"] .row-btn[aria-haspopup="menu"]').click()
+                    page.wait_for_selector("#row-menu:not([hidden])")
+                    with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url and r.status == 200) as chk:
+                        page.locator('#row-menu button:has-text("Delete")').click()
+                    self.assertIn("expected_rev=", chk.value.url, label)
+                    page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
+                    self.assertIn(sha_a, page.locator("#confirm-hint").text_content() or "", label)
+                    page.click("#confirm-cancel-btn")
+                    page.wait_for_selector("#confirm-dialog", state="hidden")
 
-                        page.locator('tr[data-path="/g1_big.bin"] input[type="checkbox"]').check()
-                        (work / "g1_big.bin").rename(aside / "g1_big_orig.bin")
-                        (work / "g1_big.bin").write_bytes(big_b)
-                        with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url) as chk_sw:
-                            page.click("#bulk-delete-btn")
-                        self.assertEqual(chk_sw.value.status, 409, label)
-                        self.assertEqual((work / "g1_big.bin").read_bytes(), big_b, label)
-                finally:
-                    page.unroute("**/_tfb/api/list*", _maybe_coarse)
+                    page.locator('tr[data-path="/g1_big.bin"] input[type="checkbox"]').check()
+                    (work / "g1_big.bin").rename(aside / "g1_big_orig.bin")
+                    (work / "g1_big.bin").write_bytes(big_b)
+                    with (
+                        page.expect_response(lambda r: "/_tfb/api/checksum" in r.url) as chk_sw,
+                        page.expect_response(lambda r: "/_tfb/api/list" in r.url),
+                    ):
+                        page.click("#bulk-delete-btn")
+                    self.assertEqual(chk_sw.value.status, 409, label)
+                    self.assertEqual((work / "g1_big.bin").read_bytes(), big_b, label)
+            finally:
+                page.unroute("**/_tfb/api/list*", maybe_coarse_handler)
 
     def test_v230_e2e_cross_storage_d03_d07_d08_picker_move_and_copy(self) -> None:
         vols = dict(_e2e_mounted_volumes())
         if sys.platform == "darwin" and "apfs" in vols:
             src_vol = vols["apfs"]
+            pairs: list[tuple[str, Path, Path, Path]] = []
+            for dlabel, dvol in vols.items():
+                s_td = tempfile.TemporaryDirectory(dir=str(src_vol))
+                d_td = tempfile.TemporaryDirectory(dir=str(dvol))
+                self.addCleanup(s_td.cleanup)
+                self.addCleanup(d_td.cleanup)
+                pairs.append((dlabel, dvol, Path(s_td.name).resolve(), Path(d_td.name).resolve()))
             srv = self._start_bundle_server(src_vol.parent)
             page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
-            for dlabel, dvol in vols.items():
+            for dlabel, dvol, sw, dw in pairs:
                 dst_caps = BUNDLE.get_volume_capabilities(dvol)
-                with tempfile.TemporaryDirectory(dir=str(src_vol)) as s_td, tempfile.TemporaryDirectory(dir=str(dvol)) as d_td:
-                    sw, dw = Path(s_td).resolve(), Path(d_td).resolve()
-                    hl_dir = sw / "pick_hl"
-                    hl_dir.mkdir()
-                    (hl_dir / "l1.bin").write_bytes(b"PICK-HL-SHARED")
-                    os.link(hl_dir / "l1.bin", hl_dir / "l2.bin")
-                    target_dest = f"/{dvol.name}/{dw.name}"
-                    page.goto(f"{srv.base_url}/{src_vol.name}/{sw.name}", wait_until="networkidle")
-                    self._wait_ready(page)
-                    page.locator(f'tr[data-path="/{src_vol.name}/{sw.name}/pick_hl"] .row-btn[aria-haspopup="menu"]').click()
-                    page.wait_for_selector("#row-menu:not([hidden])")
-                    page.locator('#row-menu button:has-text("Move...")').click()
-                    page.wait_for_selector("#picker-dialog[open]")
-                    page.click("#picker-path-edit-btn")
-                    page.wait_for_selector("#picker-path-input", state="visible")
-                    page.fill("#picker-path-input", target_dest)
-                    page.keyboard.press("Enter")
-                    page.wait_for_selector("#picker-path-form", state="hidden", timeout=5000)
-                    page.wait_for_function(
-                        """(dest) => {
-                            const d = document.querySelector('#picker-dest')?.textContent || '';
-                            const btn = document.querySelector('#picker-submit-btn');
-                            return d.includes(dest) && Boolean(btn && !btn.disabled);
-                        }""",
-                        arg=target_dest,
-                        timeout=5000,
-                    )
-                    with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as mv_r:
-                        page.click("#picker-submit-btn")
-                    if dst_caps["supports_hardlink"]:
-                        self.assertEqual(mv_r.value.status, 200, dlabel)
-                    else:
-                        self.assertEqual(mv_r.value.status, 409, dlabel)
-                        self.assertEqual(mv_r.value.json().get("code"), "hard_link_cross_volume_unsupported", dlabel)
-                        self.assertTrue((hl_dir / "l1.bin").exists() and (hl_dir / "l2.bin").exists(), dlabel)
+                hl_dir = sw / "pick_hl"
+                hl_dir.mkdir()
+                (hl_dir / "l1.bin").write_bytes(b"PICK-HL-SHARED")
+                os.link(hl_dir / "l1.bin", hl_dir / "l2.bin")
+                target_dest = f"/{dvol.name}/{dw.name}"
+                page.goto(f"{srv.base_url}/{src_vol.name}/{sw.name}", wait_until="networkidle")
+                self._wait_ready(page)
+                page.locator(f'tr[data-path="/{src_vol.name}/{sw.name}/pick_hl"] .row-btn[aria-haspopup="menu"]').click()
+                page.wait_for_selector("#row-menu:not([hidden])")
+                page.locator('#row-menu button:has-text("Move...")').click()
+                page.wait_for_selector("#picker-dialog[open]")
+                page.click("#picker-path-edit-btn")
+                page.wait_for_selector("#picker-path-input", state="visible")
+                page.fill("#picker-path-input", target_dest)
+                page.keyboard.press("Enter")
+                page.wait_for_selector("#picker-path-form", state="hidden", timeout=5000)
+                page.wait_for_function(
+                    """(dest) => {
+                        const d = document.querySelector('#picker-dest')?.textContent || '';
+                        const btn = document.querySelector('#picker-submit-btn');
+                        return d.includes(dest) && Boolean(btn && !btn.disabled);
+                    }""",
+                    arg=target_dest,
+                    timeout=5000,
+                )
+                with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as mv_r:
+                    page.click("#picker-submit-btn")
+                if dst_caps["supports_hardlink"]:
+                    self.assertEqual(mv_r.value.status, 200, dlabel)
+                else:
+                    self.assertEqual(mv_r.value.status, 409, dlabel)
+                    self.assertEqual(mv_r.value.json().get("code"), "hard_link_cross_volume_unsupported", dlabel)
+                    self.assertTrue((hl_dir / "l1.bin").exists() and (hl_dir / "l2.bin").exists(), dlabel)
         else:
             root = self._make_temp_dir()
             src_d = root / "p_src"
@@ -183,52 +197,53 @@ class E2ECrossStorageTests(E2EBaseCase):
     def test_v230_e2e_cross_storage_d10_and_d05_proxy_on_real_storage(self) -> None:
         vols = _e2e_mounted_volumes()
         target_root = dict(vols).get("apfs") or self._make_temp_dir()
-        with tempfile.TemporaryDirectory(dir=str(target_root)) as td:
-            work = Path(td).resolve()
-            a = work / "d10_a.txt"
-            b = work / "d10_b.txt"
-            c = work / "d10_c.txt"
-            a.write_bytes(b"D10-REAL-SHARED")
-            os.link(a, b)
-            c.write_bytes(b"D10-REAL-INDEP")
-            doc = work / "d05_real.txt"
-            doc.write_text("orig-real\n", encoding="utf-8")
+        td_obj = tempfile.TemporaryDirectory(dir=str(target_root))
+        self.addCleanup(td_obj.cleanup)
+        work = Path(td_obj.name).resolve()
+        a = work / "d10_a.txt"
+        b = work / "d10_b.txt"
+        c = work / "d10_c.txt"
+        a.write_bytes(b"D10-REAL-SHARED")
+        os.link(a, b)
+        c.write_bytes(b"D10-REAL-INDEP")
+        doc = work / "d05_real.txt"
+        doc.write_text("orig-real\n", encoding="utf-8")
 
-            srv = self._start_bundle_server(work)
-            proxy = self._start_delaying_proxy(srv.port)
-            page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
-            page.goto(f"{proxy.base_url}/", wait_until="networkidle")
-            self._wait_ready(page)
+        srv = self._start_bundle_server(work)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
 
-            # D10 reverse order (B, A, C) Delete completes 200 OK.
-            page.locator('tr[data-path="/d10_b.txt"] input[type="checkbox"]').check()
-            page.locator('tr[data-path="/d10_a.txt"] input[type="checkbox"]').check()
-            page.locator('tr[data-path="/d10_c.txt"] input[type="checkbox"]').check()
-            page.click("#bulk-delete-btn")
-            page.wait_for_selector("#confirm-dialog[open]")
-            with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as dl_r:
-                page.click("#confirm-submit-btn")
-            self.assertEqual(dl_r.value.status, 200)
-            self.assertFalse(a.exists() or b.exists() or c.exists())
+        # D10 reverse order (B, A, C) Delete completes 200 OK.
+        page.locator('tr[data-path="/d10_b.txt"] input[type="checkbox"]').check()
+        page.locator('tr[data-path="/d10_a.txt"] input[type="checkbox"]').check()
+        page.locator('tr[data-path="/d10_c.txt"] input[type="checkbox"]').check()
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as dl_r:
+            page.click("#confirm-submit-btn")
+        self.assertEqual(dl_r.value.status, 200)
+        self.assertFalse(a.exists() or b.exists() or c.exists())
 
-            # D05 300ms delayed Reload latest locks textarea readOnly.
-            page.locator('tr[data-path="/d05_real.txt"] .name-link').dblclick()
-            page.wait_for_selector("#preview-dialog[open]")
-            page.wait_for_selector("#preview-edit-btn:not([hidden])")
-            page.click("#preview-edit-btn")
-            ta = page.locator("#preview-editor-textarea")
-            ta.wait_for(state="visible")
-            ta.fill("local-draft\n")
-            doc.write_text("ext-real\n", encoding="utf-8")
-            with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
-                page.click("#preview-save-btn")
-            page.wait_for_selector("#confirm-dialog[open]")
-            proxy.add_rule("GET", "/_tfb/api/text", delay=0.3)
-            with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 200):
-                page.click("#confirm-alt-btn")
-                page.wait_for_selector('#preview-editor-textarea[readonly][aria-busy="true"].is-reloading', timeout=2000)
-            page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
-            self.assertIn("ext-real", page.locator("#preview-body").text_content() or "")
+        # D05 300ms delayed Reload latest locks textarea readOnly.
+        page.locator('tr[data-path="/d05_real.txt"] .name-link').dblclick()
+        page.wait_for_selector("#preview-dialog[open]")
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        ta = page.locator("#preview-editor-textarea")
+        ta.wait_for(state="visible")
+        ta.fill("local-draft\n")
+        doc.write_text("ext-real\n", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        proxy.add_rule("GET", "/_tfb/api/text", delay=0.3)
+        with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 200):
+            page.click("#confirm-alt-btn")
+            page.wait_for_selector('#preview-editor-textarea[readonly][aria-busy="true"].is-reloading', timeout=2000)
+        page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
+        self.assertIn("ext-real", page.locator("#preview-body").text_content() or "")
 
     def test_v230_e2e_cross_storage_retained_controls_hex_4gib_percent_crlf_diff(self) -> None:
         root = self._make_temp_dir()

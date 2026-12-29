@@ -2001,40 +2001,40 @@ class CrossStorageAndCliTests(ServerCase):
 
                         # 2. Competing O_CREAT|O_EXCL creator race with linkless fallback (PATH shadows ln with failing stub).
                         race_dir = cbase / "race_linkless"
-                        bin_dir = cbase / "fake_bin"
                         race_dir.mkdir()
-                        bin_dir.mkdir()
-                        ln_stub = bin_dir / "ln"
-                        ln_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-                        os.chmod(ln_stub, 0o755)
-                        env = os.environ.copy()
-                        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-                        winner = b"COMPETING-WINNER-BYTES"
-                        tgt_r = race_dir / "item.bin"
-                        ext_won = {"ok": False}
+                        with tempfile.TemporaryDirectory() as bin_td:
+                            bin_dir = Path(bin_td).resolve()
+                            ln_stub = bin_dir / "ln"
+                            ln_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                            os.chmod(ln_stub, 0o755)
+                            env = os.environ.copy()
+                            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                            winner = b"COMPETING-WINNER-BYTES"
+                            tgt_r = race_dir / "item.bin"
+                            ext_won = {"ok": False}
 
-                        def _compete() -> None:
-                            try:
-                                fd = os.open(str(tgt_r), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            def _compete() -> None:
                                 try:
-                                    os.write(fd, winner)
-                                finally:
-                                    os.close(fd)
-                                ext_won["ok"] = True
-                            except FileExistsError:
-                                ext_won["ok"] = False
+                                    fd = os.open(str(tgt_r), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                                    try:
+                                        os.write(fd, winner)
+                                    finally:
+                                        os.close(fd)
+                                    ext_won["ok"] = True
+                                except FileExistsError:
+                                    ext_won["ok"] = False
 
-                        t_comp = threading.Thread(target=_compete, daemon=True)
-                        t_comp.start()
-                        r_res = subprocess.run([sh_bin, "-c", cmd], cwd=str(race_dir), env=env, capture_output=True, timeout=15, check=False)
-                        t_comp.join(timeout=2)
-                        if ext_won["ok"]:
-                            self.assertEqual(tgt_r.read_bytes(), winner, f"{label}: mv -n fallback clobbered competing winner!")
-                            self.assertNotEqual(r_res.returncode, 0, f"{label}: losing curl must exit non-zero")
-                        else:
-                            self.assertEqual(r_res.returncode, 0, (label, r_res.stderr))
-                            self.assertEqual(tgt_r.read_bytes(), payload, label)
-                        self.assertFalse(any(p.name.startswith(".tfb-curl-") for p in race_dir.iterdir()), label)
+                            t_comp = threading.Thread(target=_compete, daemon=True)
+                            t_comp.start()
+                            r_res = subprocess.run([sh_bin, "-c", cmd], cwd=str(race_dir), env=env, capture_output=True, timeout=15, check=False)
+                            t_comp.join(timeout=2)
+                            if ext_won["ok"]:
+                                self.assertEqual(tgt_r.read_bytes(), winner, f"{label}: mv -n fallback clobbered competing winner!")
+                                self.assertNotEqual(r_res.returncode, 0, f"{label}: losing curl must exit non-zero")
+                            else:
+                                self.assertEqual(r_res.returncode, 0, (label, r_res.stderr))
+                                self.assertEqual(tgt_r.read_bytes(), payload, label)
+                            self.assertFalse(any(p.name.startswith(".tfb-curl-") for p in race_dir.iterdir()), label)
                 finally:
                     srv.shutdown()
                     srv.server_close()

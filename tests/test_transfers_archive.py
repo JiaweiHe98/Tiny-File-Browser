@@ -3404,10 +3404,13 @@ class TransferAndArchiveTests(ServerCase):
             src_dir = root / "src_dir"
             src_dir.mkdir()
             (src_dir / "f0.bin").write_bytes(b"P" * 4096)
+            (src_dir / "note.txt").write_text("readonly-note\n", encoding="utf-8")
             dst1 = root / "dst1"
             dst2 = root / "dst2"
+            dst3 = root / "dst3"
             dst1.mkdir()
             dst2.mkdir()
+            dst3.mkdir()
             ro_src = root / "ro_src"
             ro_src.mkdir()
             ro_doc = ro_src / "doc.txt"
@@ -3461,7 +3464,42 @@ class TransferAndArchiveTests(ServerCase):
                 ro_spec = {"kind": by_name["ro_src"]["kind"], "rev": by_name["ro_src"]["rev"]}
                 dst1_id = str(by_name["dst1"]["dir_id"])
                 dst2_id = str(by_name["dst2"]["dir_id"])
+                dst3_id = str(by_name["dst3"]["dir_id"])
                 ro_dst_id = str(by_name["ro_dst"]["dir_id"])
+
+                # Read endpoints on /src_dir must never probe or mutate src_dir timestamps.
+                st_ls, d_ls = _api("GET", "/_tfb/api/list?path=/src_dir")
+                self.assertEqual(st_ls, 200)
+                note_ent = next(e for e in d_ls["entries"] if e["name"] == "note.txt")
+                st_sr, _d_sr = _api("GET", "/_tfb/api/search?path=/src_dir&q=f0")
+                self.assertEqual(st_sr, 200)
+                st_tx, _d_tx = _api("GET", "/_tfb/api/text?path=/src_dir/note.txt")
+                self.assertEqual(st_tx, 200)
+                st_read = src_dir.lstat()
+                self.assertEqual(
+                    (st_read.st_mtime_ns, st_read.st_ctime_ns),
+                    (st0.st_mtime_ns, st0.st_ctime_ns),
+                    f"read endpoints mutated source dir timestamps: before=({st0.st_mtime_ns}, {st0.st_ctime_ns}) after=({st_read.st_mtime_ns}, {st_read.st_ctime_ns})",
+                )
+
+                # Single-file Copy from /src_dir/note.txt must never mutate /src_dir timestamps.
+                st_sf, b_sf = _api(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {
+                        "sources": ["/src_dir/note.txt"],
+                        "destination": "/dst3",
+                        "expected": {"/src_dir/note.txt": {"kind": note_ent["kind"], "rev": note_ent["rev"]}},
+                        "expected_dest_id": dst3_id,
+                    },
+                )
+                self.assertEqual(st_sf, 200, b_sf)
+                st_after_sf = src_dir.lstat()
+                self.assertEqual(
+                    (st_after_sf.st_mtime_ns, st_after_sf.st_ctime_ns),
+                    (st0.st_mtime_ns, st0.st_ctime_ns),
+                    f"single-file copy mutated source dir timestamps: before=({st0.st_mtime_ns}, {st0.st_ctime_ns}) after=({st_after_sf.st_mtime_ns}, {st_after_sf.st_ctime_ns})",
+                )
 
                 st_c1, b_c1 = _api(
                     "POST",
