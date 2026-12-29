@@ -1738,14 +1738,9 @@ def move_entry_no_clobber(src: Path, dest: Path) -> None:
             return
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
-        try:
-            os.rename(src, dest)
-            return
-        except OSError as exc:
-            if exc.errno == errno.EXDEV:
-                _fs_move_exdev_no_clobber(src, dest)
-                return
-            raise
+        raise NoClobberUnsupportedError(
+            f"destination filesystem does not support atomic no-clobber move for '{dest.name}'"
+        )
 
 
 def inspect_entry(

@@ -28,7 +28,7 @@
 | `src/tfb/static/js/breadcrumbs.js` | Breadcrumb rendering, `ResizeObserver` `···` overflow folding, and inline `Ctrl+L` path jump |
 | `src/tfb/static/js/marquee-scroll.js` | Mouse-only blank-space Marquee selection, scroll-overflow cues, and `O(log N)` footer range tracker |
 | `src/tfb/static/js/uploads-core.js` | Mutations (`mkdir`, `rename`, `delete`), smart `Content-Disposition` bulk archive download, and `copyCurlCommand()` |
-| `src/tfb/static/js/uploads-queue.js` | Serialized FIFO upload queue, empty-dir creation, abort support, and folder drop traversal |
+| `src/tfb/static/js/uploads-queue.js` | Serialized FIFO upload queue, empty-dir creation, abort support, post-send ACK-loss `outcome_unknown` reconciliation, and folder drop traversal |
 | `src/tfb/static/js/picker.js` | Fixed-height Google Drive-style `#picker-dialog` (`mode: "folder" \| "file"`) with live conflict/self-nesting validation and inline `+ New folder` |
 | `src/tfb/static/js/preview-image.js` | Image Viewer Pro (exponential zoom/pan/grid, circular Gallery, lazy EXIF drawer with `Pin`) |
 | `src/tfb/static/js/preview-hex.js` | Smart binary summary card and opt-in `16 KB` Range-paginated `xxd` Hex viewer |
@@ -86,7 +86,7 @@ All JS modules are concatenated in the topological order declared in `src/tfb/st
 - Binary and image diffs share an aligned 3-column `.diff-meta-table` (row 1 `Preview` for `0px` centerline alignment, soft rose `.is-diff-mismatch`, neutral `Modified` row, per-side SHA-256 copy, `View EXIF` for images, and opt-in Hex links).
 
 ### 2.7 Upload Dock, Themed Modals & Cross-Environment Invariants
-- `#floating-dock` stacks `#toast-container` (`:empty { display: none; }`) above the collapsible `#upload-status` tray (`border-radius: 12px` in both states, full-width bottom `4px` `<progress>` bar, FIFO queue serialization, minimize-on-close while active, empty-dir creation with captured `targetDir` and abort support).
+- `#floating-dock` stacks `#toast-container` (`:empty { display: none; }`) above the collapsible `#upload-status` tray (`border-radius: 12px` in both states, full-width bottom `4px` `<progress>` bar, FIFO queue serialization, minimize-on-close while active, empty-dir creation with captured `targetDir` and abort support). Post-send XHR errors, empty-dir network failures, and malformed `2xx` responses are classified as `outcome_unknown` (`data-outcome="outcome_unknown"`, `data-state="warn"`, `outcome uncertain` summary) rather than safely retryable `failed`, triggering directory refresh and best-effort server reconciliation (including server-renamed `stem (N).ext` matches).
 - Zero native `window.alert()`, `window.confirm()`, or `window.prompt()` calls; zero `<select>` elements. All prompts/confirmations use themed `<dialog>` modals registered in `MODAL_DIALOGS`, `openModalStack`, `syncToastHost()`, and `hasOpenModal()`.
 - Theme defaults to OS `prefers-color-scheme`, persists in `localStorage` (`tfb_theme_v2`), applies pre-paint to avoid FOUC, and follows live `matchMedia` changes when unset.
 - Every UI change must preserve Light/Dark parity, `360px` mobile zero horizontal overflow, `prefers-reduced-motion: reduce`, and `--read-only` compatibility.
