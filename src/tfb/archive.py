@@ -205,7 +205,7 @@ def _iter_archive_items(
 
         try:
             with os.scandir(directory) as scanner:
-                children = sorted(scanner, key=lambda e: e.name.lower())
+                children = [e for e in sorted(scanner, key=lambda e: e.name.lower()) if not is_active_staging_path(Path(e.path))]
         except OSError:
             return
 
@@ -318,7 +318,7 @@ def preflight_archive_items(
             return
         visited_dirs.add(key)
         with os.scandir(directory) as scanner:
-            children = sorted(scanner, key=lambda e: e.name.lower())
+            children = [e for e in sorted(scanner, key=lambda e: e.name.lower()) if not is_active_staging_path(Path(e.path))]
         if not children:
             collected.append((directory, arc_prefix.rstrip("/") + "/", True))
             return

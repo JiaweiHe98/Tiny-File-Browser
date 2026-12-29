@@ -58,6 +58,24 @@ _FS_TEXT_CTRL_ALLOWED = frozenset({0x09, 0x0A, 0x0C, 0x0D, 0x1B})
 _FS_ETAG_HASH_MAX_BYTES = 2 * 1024 * 1024
 _FS_AT_FDCWD = -100
 _FS_RENAME_NOREPLACE = 1
+_FS_DARWIN_AT_FDCWD = -2
+_FS_DARWIN_RENAME_EXCL = 4
+_FS_DARWIN_XATTR_NOFOLLOW = 1
+_FS_DARWIN_ENOATTR = 93
+_FS_DARWIN_EXCLUDED_XATTRS = frozenset({
+    "com.apple.quarantine",
+    "com.apple.provenance",
+    "com.apple.macl",
+    "com.apple.decmpfs",
+    "com.apple.rootless",
+    "com.apple.lastuseddate#PS",
+})
+_FS_DARWIN_EXCLUDED_XATTR_PREFIXES = (
+    "com.apple.security.",
+    "com.apple.system.",
+    "com.apple.acl.",
+    "com.apple.genstore.",
+)
 _FS_COARSE_TS_PROBE_NS = 1_700_000_000_123_456_789
 _FS_NO_LINK_ERRNOS = frozenset(
     e for e in (
@@ -68,18 +86,59 @@ _FS_NO_LINK_ERRNOS = frozenset(
         getattr(errno, "EMLINK", None),
     ) if e is not None
 )
+_FS_XATTR_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "ENODATA", None),
+        getattr(errno, "EPERM", None),
+        _FS_DARWIN_ENOATTR,
+    ) if e is not None
+)
 
 _FS_STAGING_LOCK = threading.Lock()
 _FS_ACTIVE_STAGING: set[str] = set()
+_FS_ACTIVE_STAGING_INODES: set[tuple[int, int]] = set()
+_FS_STAGING_PATH_INODES: dict[str, tuple[int, int]] = {}
+_FS_ACTIVE_UPLOAD_DIRS: dict[tuple[int, int], int] = {}
 _FS_DIR_LOCKS_GUARD = threading.Lock()
 _FS_DIR_LOCKS: dict[str, threading.RLock] = {}
 _FS_VOL_CAPS_GUARD = threading.Lock()
 _FS_VOL_CAPS_CACHE: dict[int, dict[str, bool]] = {}
 _FS_COARSE_TS_GUARD = threading.Lock()
 _FS_COARSE_TS_CACHE: dict[int, bool] = {}
+_FS_DARWIN_LIBC_CACHE: object | None = None
 
 IMAGE_MIME_PREFIXES = ("image/",)
 MEDIA_MIME_PREFIXES = ("video/", "audio/")
+
+
+class NoClobberUnsupportedError(OSError):
+    """Raised when a destination filesystem lacks atomic no-clobber publication primitives."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(errno.ENOTSUP, message)
+
+
+class SecondaryDataUnsupportedError(OSError):
+    """Raised when resource fork or safe user xattrs cannot be preserved or verified."""
+
+    def __init__(self, source: Path, failed_attrs: list[str], message: str = "") -> None:
+        self.source = source
+        self.failed_attrs = list(failed_attrs)
+        detail = message or (
+            f"cannot preserve or verify secondary data ({', '.join(self.failed_attrs)}) for '{source.name}'"
+        )
+        super().__init__(errno.ENOTSUP, detail)
+
+
+class CopyCoherenceError(OSError):
+    """Raised when a source file changed during copy and output was discarded."""
+
+    def __init__(self, source: Path, message: str = "") -> None:
+        self.source = source
+        super().__init__(errno.EAGAIN, message or f"'{source.name}' changed during copy; output discarded")
 
 
 @contextlib.contextmanager
@@ -102,6 +161,10 @@ def advisory_lock_fd(fd: int):
                 pass
 
 
+def _fs_stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _fs_staging_key(path: Path) -> str:
     try:
         resolved = path.parent.resolve() / path.name
@@ -111,21 +174,153 @@ def _fs_staging_key(path: Path) -> str:
 
 
 def register_staging_path(path: Path) -> None:
-    """Register an in-flight temporary staging path owned by this process."""
+    """Register an in-flight temporary staging path (and inode when present) owned by this process."""
+    key = _fs_staging_key(path)
+    ino_key: tuple[int, int] | None = None
+    try:
+        st = path.lstat()
+        ino_key = (st.st_dev, st.st_ino)
+    except OSError:
+        pass
     with _FS_STAGING_LOCK:
-        _FS_ACTIVE_STAGING.add(_fs_staging_key(path))
+        _FS_ACTIVE_STAGING.add(key)
+        if ino_key is not None:
+            _FS_ACTIVE_STAGING_INODES.add(ino_key)
+            _FS_STAGING_PATH_INODES[key] = ino_key
 
 
-def unregister_staging_path(path: Path) -> None:
-    """Remove an owned staging path once committed or cleaned up."""
+def register_staging_inode(path: Path, st: os.stat_result) -> tuple[int, int]:
+    """Bind an active staging path and its (st_dev, st_ino) identity."""
+    key = _fs_staging_key(path)
+    ino_key = (st.st_dev, st.st_ino)
     with _FS_STAGING_LOCK:
-        _FS_ACTIVE_STAGING.discard(_fs_staging_key(path))
+        _FS_ACTIVE_STAGING.add(key)
+        _FS_ACTIVE_STAGING_INODES.add(ino_key)
+        _FS_STAGING_PATH_INODES[key] = ino_key
+    return ino_key
+
+
+def unregister_staging_path(path: Path, ino_key: tuple[int, int] | None = None) -> None:
+    """Remove an owned staging path and inode (including stale renamed keys) once finished."""
+    key = _fs_staging_key(path)
+    with _FS_STAGING_LOCK:
+        _FS_ACTIVE_STAGING.discard(key)
+        mapped = _FS_STAGING_PATH_INODES.pop(key, None)
+        if mapped is not None:
+            _FS_ACTIVE_STAGING_INODES.discard(mapped)
+        if ino_key is not None:
+            _FS_ACTIVE_STAGING_INODES.discard(ino_key)
+            stale_keys = [k for k, v in _FS_STAGING_PATH_INODES.items() if v == ino_key]
+            for sk in stale_keys:
+                _FS_STAGING_PATH_INODES.pop(sk, None)
+                _FS_ACTIVE_STAGING.discard(sk)
 
 
 def is_active_staging_path(path: Path) -> bool:
-    """Return True if path is currently owned by an active in-process operation."""
+    """Return True if path or its inode is currently owned by an active in-process operation."""
+    key = _fs_staging_key(path)
     with _FS_STAGING_LOCK:
-        return _fs_staging_key(path) in _FS_ACTIVE_STAGING
+        if key in _FS_ACTIVE_STAGING:
+            return True
+        if not _FS_ACTIVE_STAGING_INODES:
+            return False
+        inodes_snapshot = set(_FS_ACTIVE_STAGING_INODES)
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) in inodes_snapshot
+
+
+def open_dir_fd(directory: Path) -> int:
+    """Open a POSIX directory descriptor for rename-safe staging cleanup, or -1 if unavailable."""
+    if os.name != "posix":
+        return -1
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        return os.open(str(directory), flags)
+    except OSError:
+        return -1
+
+
+def close_fd_quiet(fd: int) -> None:
+    """Close an open POSIX fd ignoring OSError."""
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def unlink_staging_by_dir_fd(
+    parent_fd: int,
+    name: str,
+    expected_ino: tuple[int, int] | None,
+    fallback_path: Path | None = None,
+) -> bool:
+    """Unlink an owned staging file via dir_fd only if its inode matches expected_ino."""
+    use_fd = parent_fd >= 0 and bool(name)
+    if not use_fd and fallback_path is None:
+        return False
+    try:
+        st = os.lstat(name, dir_fd=parent_fd) if use_fd else fallback_path.lstat()  # type: ignore[union-attr]
+        if expected_ino is not None and (st.st_dev, st.st_ino) != expected_ino:
+            return False
+        if use_fd:
+            os.unlink(name, dir_fd=parent_fd)
+        else:
+            fallback_path.unlink(missing_ok=True)  # type: ignore[union-attr]
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def track_active_upload_ancestors(root: Path, directory: Path) -> list[tuple[int, int]]:
+    """Increment active-upload refcounts for directory and ancestors strictly below root."""
+    try:
+        root_resolved = root.resolve()
+        cur = directory.resolve()
+    except OSError:
+        return []
+    keys: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    while cur != root_resolved and cur != cur.parent:
+        try:
+            cur.relative_to(root_resolved)
+            st = cur.stat()
+        except (OSError, ValueError):
+            break
+        key = (st.st_dev, st.st_ino)
+        if key not in seen:
+            seen.add(key)
+            keys.append(key)
+        cur = cur.parent
+    if keys:
+        with _FS_STAGING_LOCK:
+            for key in keys:
+                _FS_ACTIVE_UPLOAD_DIRS[key] = _FS_ACTIVE_UPLOAD_DIRS.get(key, 0) + 1
+    return keys
+
+
+def release_active_upload_ancestors(keys: list[tuple[int, int]]) -> None:
+    """Decrement active-upload refcounts previously returned by track_active_upload_ancestors."""
+    if not keys:
+        return
+    with _FS_STAGING_LOCK:
+        for key in keys:
+            rem = _FS_ACTIVE_UPLOAD_DIRS.get(key, 0) - 1
+            if rem <= 0:
+                _FS_ACTIVE_UPLOAD_DIRS.pop(key, None)
+            else:
+                _FS_ACTIVE_UPLOAD_DIRS[key] = rem
+
+
+def has_active_upload_in_dir(st: os.stat_result) -> bool:
+    """Return True if an active upload is running inside (or beneath) the directory stat."""
+    with _FS_STAGING_LOCK:
+        return _FS_ACTIVE_UPLOAD_DIRS.get((st.st_dev, st.st_ino), 0) > 0
 
 
 def make_staging_path(parent: Path, prefix: str = ".tfb-tmp-") -> Path:
@@ -157,11 +352,7 @@ def fsync_file_and_parent(fd: int, parent: Path) -> None:
         except OSError:
             pass
         finally:
-            if dir_fd >= 0:
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    pass
+            close_fd_quiet(dir_fd)
 
 
 def human_size(size: int) -> str:
@@ -519,11 +710,7 @@ def make_entry_rev(entry: Path, lstat_res: os.stat_result | None = None, *, allo
             if stable and st_after.st_dev == st.st_dev and st_after.st_ino == st.st_ino:
                 return make_coarse_entry_rev(st_after, sha)
         except OSError:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            close_fd_quiet(fd)
     return _make_base_entry_rev(entry, st)
 
 
@@ -659,11 +846,7 @@ def _fs_is_coarse_timestamp_dev(directory: Path, *, allow_probe: bool = True) ->
     except OSError:
         return True
     finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        close_fd_quiet(fd)
         if created:
             try:
                 probe.unlink(missing_ok=True)
@@ -738,19 +921,13 @@ def get_volume_capabilities(directory: Path) -> dict[str, bool]:
         defaults["coarse_timestamps"] = coarse_ts
         return defaults
     finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        close_fd_quiet(fd)
         for p in (lower_probe, hl_probe, rn_probe):
             try:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
-        unregister_staging_path(lower_probe)
-        unregister_staging_path(hl_probe)
-        unregister_staging_path(rn_probe)
+            unregister_staging_path(p)
 
     nfc_probe = make_staging_path(directory, ".tfb-tmp-uni-" + unicodedata.normalize("NFC", "caf\u00e9") + "-")
     nfd_probe = nfc_probe.with_name(nfc_probe.name.replace(unicodedata.normalize("NFC", "caf\u00e9"), unicodedata.normalize("NFD", "caf\u00e9")))
@@ -766,11 +943,7 @@ def get_volume_capabilities(directory: Path) -> dict[str, bool]:
     except OSError:
         uni_norm = False
     finally:
-        if u_fd >= 0:
-            try:
-                os.close(u_fd)
-            except OSError:
-                pass
+        close_fd_quiet(u_fd)
         try:
             nfc_probe.unlink(missing_ok=True)
         except OSError:
@@ -806,17 +979,22 @@ def _fs_alias_key(name: str, case_insensitive: bool, unicode_normalizing: bool =
 
 
 def _fs_try_rename_noreplace(src: Path, dest: Path) -> bool:
-    """Attempt atomic Linux renameat2(RENAME_NOREPLACE); return False if unsupported."""
-    if not sys.platform.startswith("linux"):
+    """Attempt atomic rename-without-replace (Linux renameat2 / macOS renameatx_np); False if unsupported."""
+    if sys.platform.startswith("linux"):
+        fn_name, at_fd, flag = "renameat2", _FS_AT_FDCWD, _FS_RENAME_NOREPLACE
+    elif sys.platform == "darwin":
+        fn_name, at_fd, flag = "renameatx_np", _FS_DARWIN_AT_FDCWD, _FS_DARWIN_RENAME_EXCL
+    else:
         return False
+    unsupported = (errno.ENOSYS, errno.EINVAL, errno.EXDEV, getattr(errno, "ENOTSUP", errno.EINVAL), getattr(errno, "EOPNOTSUPP", errno.EINVAL))
     try:
         libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = getattr(libc, "renameat2", None)
-        if renameat2 is None:
+        fn = getattr(libc, fn_name, None)
+        if fn is None:
             return False
-        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        renameat2.restype = ctypes.c_int
-        res = int(renameat2(_FS_AT_FDCWD, os.fsencode(str(src)), _FS_AT_FDCWD, os.fsencode(str(dest)), _FS_RENAME_NOREPLACE))
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        res = int(fn(at_fd, os.fsencode(str(src)), at_fd, os.fsencode(str(dest)), flag))
     except (OSError, AttributeError):
         return False
     if res == 0:
@@ -824,64 +1002,355 @@ def _fs_try_rename_noreplace(src: Path, dest: Path) -> bool:
     err = ctypes.get_errno()
     if err == errno.EEXIST:
         raise FileExistsError(err, os.strerror(err), str(dest))
-    if err in (errno.ENOSYS, errno.EINVAL, errno.EXDEV):
+    if err in unsupported:
         return False
     raise OSError(err, os.strerror(err), str(src), None, str(dest))
 
 
+def _fs_publish_file_once_no_clobber(tmp_path: Path, target: Path) -> None:
+    """Publish tmp_path to target via atomic no-clobber primitives; refuse if unsupported."""
+    if _fs_try_rename_noreplace(tmp_path, target):
+        return
+    try:
+        os.link(tmp_path, target)
+        os.unlink(tmp_path)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in _FS_NO_LINK_ERRNOS:
+            raise
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
+        raise NoClobberUnsupportedError(
+            f"destination filesystem does not support atomic no-clobber publication for '{target.name}'"
+        ) from exc
+
+
 def publish_file_no_clobber(tmp_path: Path, destination: Path, conflict: str = "rename") -> Path | None:
     """Atomically publish staging file without clobbering existing targets for skip/rename policies."""
-    stem = destination.stem
-    suffix = destination.suffix
+    stem, suffix = destination.stem, destination.suffix
+    tmp_ino: tuple[int, int] | None = None
+    try:
+        st = tmp_path.lstat()
+        tmp_ino = (st.st_dev, st.st_ino)
+    except OSError:
+        pass
     try:
         with get_dir_lock(destination.parent):
             if conflict == "skip":
                 try:
-                    os.link(tmp_path, destination)
-                    os.unlink(tmp_path)
+                    _fs_publish_file_once_no_clobber(tmp_path, destination)
                     return destination
                 except FileExistsError:
-                    tmp_path.unlink(missing_ok=True)
+                    unlink_staging_by_dir_fd(-1, "", tmp_ino, tmp_path)
                     return None
-                except OSError as exc:
-                    if exc.errno not in _FS_NO_LINK_ERRNOS:
-                        raise
-                    if destination.exists() or destination.is_symlink():
-                        tmp_path.unlink(missing_ok=True)
-                        return None
-                    os.replace(tmp_path, destination)
-                    return destination
-
+                except NoClobberUnsupportedError:
+                    unlink_staging_by_dir_fd(-1, "", tmp_ino, tmp_path)
+                    raise
             for index in range(0, 10000):
                 candidate = destination if index == 0 else destination.with_name(f"{stem} ({index}){suffix}")
                 try:
-                    os.link(tmp_path, candidate)
-                    os.unlink(tmp_path)
+                    _fs_publish_file_once_no_clobber(tmp_path, candidate)
                     return candidate
                 except FileExistsError:
                     continue
-                except OSError as exc:
-                    if exc.errno not in _FS_NO_LINK_ERRNOS:
-                        raise
-                    if candidate.exists() or candidate.is_symlink():
-                        continue
-                    os.replace(tmp_path, candidate)
-                    return candidate
+                except NoClobberUnsupportedError:
+                    unlink_staging_by_dir_fd(-1, "", tmp_ino, tmp_path)
+                    raise
             raise OSError(f"cannot choose a unique name for {destination.name}")
     finally:
-        unregister_staging_path(tmp_path)
+        unregister_staging_path(tmp_path, tmp_ino)
 
 
 class CrossDevicePartialMoveError(OSError):
-    """Raised when a cross-device move published destination completely but failed removing source."""
+    """Raised when a cross-device move published destination completely but retained source items."""
 
-    def __init__(self, source: Path, destination: Path, cause: OSError) -> None:
-        super().__init__(
-            cause.errno or errno.EIO,
-            f"copied '{source.name}' to destination, but failed to remove source: {cause}",
-        )
+    def __init__(
+        self,
+        source: Path,
+        destination: Path,
+        cause: OSError | str,
+        retained_sources: list[str] | None = None,
+    ) -> None:
+        code = (cause.errno or errno.EIO) if isinstance(cause, OSError) else errno.EIO
+        super().__init__(code, f"copied '{source.name}' to destination, but retained source items: {cause}")
         self.source = source
         self.destination = destination
+        self.retained_sources = list(retained_sources or [])
+
+
+def _fs_should_preserve_xattr(name: str) -> bool:
+    if sys.platform == "darwin":
+        return name == "com.apple.ResourceFork" or (
+            name not in _FS_DARWIN_EXCLUDED_XATTRS and not name.startswith(_FS_DARWIN_EXCLUDED_XATTR_PREFIXES)
+        )
+    return sys.platform.startswith("linux") and name.startswith("user.")
+
+
+def _fs_darwin_libc():
+    global _FS_DARWIN_LIBC_CACHE
+    if _FS_DARWIN_LIBC_CACHE is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+        libc.listxattr.restype = ctypes.c_ssize_t
+        libc.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+        libc.getxattr.restype = ctypes.c_ssize_t
+        libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+        libc.setxattr.restype = ctypes.c_int
+        _FS_DARWIN_LIBC_CACHE = libc
+    return _FS_DARWIN_LIBC_CACHE
+
+
+def _fs_darwin_xattr_buf(path_b: bytes, fetch) -> bytes | None:
+    for _ in range(4):
+        sz = int(fetch(None, 0))
+        if sz < 0:
+            err = ctypes.get_errno()
+            if err in _FS_XATTR_UNSUPPORTED_ERRNOS:
+                return None
+            raise OSError(err, os.strerror(err), os.fsdecode(path_b))
+        if sz == 0:
+            return b""
+        buf = ctypes.create_string_buffer(sz)
+        got = int(fetch(buf, sz))
+        if got >= 0:
+            return buf.raw[:got]
+        err = ctypes.get_errno()
+        if err == errno.ERANGE:
+            continue
+        if err in _FS_XATTR_UNSUPPORTED_ERRNOS:
+            return None
+        raise OSError(err, os.strerror(err), os.fsdecode(path_b))
+    raise OSError(errno.ERANGE, "extended attribute kept changing size", os.fsdecode(path_b))
+
+
+def _fs_darwin_getxattr(libc, path_b: bytes, name_b: bytes) -> bytes | None:
+    return _fs_darwin_xattr_buf(path_b, lambda b, n: libc.getxattr(path_b, name_b, b, n, 0, _FS_DARWIN_XATTR_NOFOLLOW))
+
+
+def _fs_read_rsrc_fork(path: Path) -> bytes | None:
+    if path.is_symlink():
+        return None
+    rsrc = Path(str(path) + "/..namedfork/rsrc")
+    try:
+        return rsrc.read_bytes() if rsrc.stat().st_size > 0 else None
+    except OSError:
+        return None
+
+
+def _fs_read_single_xattr(path: Path, name: str) -> bytes | None:
+    try:
+        if sys.platform.startswith("linux") and hasattr(os, "getxattr"):
+            return os.getxattr(path, name, follow_symlinks=False)
+        if sys.platform == "darwin":
+            return _fs_darwin_getxattr(_fs_darwin_libc(), os.fsencode(str(path)), os.fsencode(name))
+    except OSError as exc:
+        if exc.errno not in _FS_XATTR_UNSUPPORTED_ERRNOS:
+            raise
+    return None
+
+
+def read_secondary_data(path: Path) -> dict[str, bytes]:
+    """Read safe user xattrs and (on macOS) non-empty resource fork without following symlinks."""
+    out: dict[str, bytes] = {}
+    if sys.platform.startswith("linux") and hasattr(os, "listxattr"):
+        try:
+            names = os.listxattr(path, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno in _FS_XATTR_UNSUPPORTED_ERRNOS:
+                return out
+            raise
+        for name in names:
+            if _fs_should_preserve_xattr(name):
+                val = _fs_read_single_xattr(path, name)
+                if val is not None:
+                    out[name] = val
+    elif sys.platform == "darwin":
+        try:
+            libc = _fs_darwin_libc()
+            path_b = os.fsencode(str(path))
+            names_raw = _fs_darwin_xattr_buf(path_b, lambda b, n: libc.listxattr(path_b, b, n, _FS_DARWIN_XATTR_NOFOLLOW)) or b""
+            for raw_name in names_raw.split(b"\x00"):
+                if not raw_name:
+                    continue
+                name = os.fsdecode(raw_name)
+                if not _fs_should_preserve_xattr(name):
+                    continue
+                val = _fs_darwin_getxattr(libc, path_b, raw_name)
+                if val is not None and not (name == "com.apple.ResourceFork" and not val):
+                    out[name] = val
+        except OSError as exc:
+            if exc.errno not in _FS_XATTR_UNSUPPORTED_ERRNOS:
+                raise
+        if "com.apple.ResourceFork" not in out:
+            rsrc = _fs_read_rsrc_fork(path)
+            if rsrc:
+                out["com.apple.ResourceFork"] = rsrc
+    return out
+
+
+def write_and_verify_secondary_data(
+    dst: Path,
+    secondary: dict[str, bytes],
+    source_path: Path | None = None,
+) -> None:
+    """Write preserved xattrs/resource fork onto dst and independently read back for byte parity."""
+    if not secondary:
+        return
+    src_ref = source_path or dst
+    failed: list[str] = []
+    if sys.platform.startswith("linux") and hasattr(os, "setxattr"):
+        for name, payload in secondary.items():
+            try:
+                os.setxattr(dst, name, payload, follow_symlinks=False)
+                if _fs_read_single_xattr(dst, name) != payload:
+                    failed.append(name)
+            except OSError:
+                failed.append(name)
+    elif sys.platform == "darwin":
+        try:
+            libc = _fs_darwin_libc()
+        except OSError:
+            raise SecondaryDataUnsupportedError(src_ref, sorted(secondary))
+        path_b = os.fsencode(str(dst))
+        for name, payload in secondary.items():
+            try:
+                name_b = os.fsencode(name)
+                if int(libc.setxattr(path_b, name_b, payload, len(payload), 0, _FS_DARWIN_XATTR_NOFOLLOW)) != 0:
+                    if name != "com.apple.ResourceFork":
+                        failed.append(name)
+                        continue
+                    Path(str(dst) + "/..namedfork/rsrc").write_bytes(payload)
+                if _fs_darwin_getxattr(libc, path_b, name_b) != payload or (
+                    name == "com.apple.ResourceFork" and payload and _fs_read_rsrc_fork(dst) != payload
+                ):
+                    failed.append(name)
+            except OSError:
+                failed.append(name)
+    else:
+        failed.extend(sorted(secondary))
+    if failed:
+        raise SecondaryDataUnsupportedError(src_ref, failed)
+
+
+class _FsHashingReader:
+    """Wrap a binary stream while tracking SHA-256 and exact byte count read."""
+
+    def __init__(self, src: object) -> None:
+        self._src = src
+        self._digest = hashlib.sha256()
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        block = self._src.read(size)  # type: ignore[attr-defined]
+        if block:
+            self._digest.update(block)
+            self.bytes_read += len(block)
+        return block
+
+    def hexdigest(self) -> str:
+        return self._digest.hexdigest()
+
+
+def copy_file_verified(
+    src: Path,
+    dst: Path,
+    *,
+    chunk_size: int = 512 * 1024,
+    expected_st: os.stat_result | None = None,
+    max_retries: int = 0,
+    register_staging: bool = False,
+) -> tuple[os.stat_result, str, dict[str, bytes], tuple[int, int] | None]:
+    """Copy a regular file verifying fstat/size/coarse-digest/secondary-stream stability."""
+    for attempt in range(max_retries + 1):
+        src_fd = out_fd = -1
+        dst_ino: tuple[int, int] | None = None
+        dst_created = False
+        try:
+            src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(src_fd, "rb") as inp:
+                src_fd = -1
+                st_before = os.fstat(inp.fileno())
+                if not _stat.S_ISREG(st_before.st_mode):
+                    raise CopyCoherenceError(src, f"'{src.name}' is no longer a regular file")
+                if expected_st is not None and _fs_stat_sig(st_before) != _fs_stat_sig(expected_st):
+                    raise CopyCoherenceError(src, f"'{src.name}' changed before copy started")
+                sec_before = read_secondary_data(src)
+                out_fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                dst_created = True
+                if register_staging:
+                    dst_ino = register_staging_inode(dst, os.fstat(out_fd))
+                reader = _FsHashingReader(inp)
+                with os.fdopen(out_fd, "wb") as out:
+                    out_fd = -1
+                    shutil.copyfileobj(reader, out, length=chunk_size)
+                    out.flush()
+                    if os.name == "posix":
+                        os.fchmod(out.fileno(), st_before.st_mode & 0o777)
+                    os.fsync(out.fileno())
+                st_after = os.fstat(inp.fileno())
+                stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
+                src_sha = reader.hexdigest()
+                if stable and _fs_is_coarse_timestamp_dev(src.parent):
+                    sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
+                    stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
+                if stable and read_secondary_data(src) != sec_before:
+                    stable = False
+            if not stable:
+                unlink_staging_by_dir_fd(-1, "", dst_ino, dst)
+                if register_staging and dst_ino is not None:
+                    unregister_staging_path(dst, dst_ino)
+                    dst_ino = None
+                if attempt < max_retries and expected_st is None:
+                    continue
+                raise CopyCoherenceError(src)
+            write_and_verify_secondary_data(dst, sec_before, src)
+            try:
+                os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            except OSError:
+                pass
+            return st_before, src_sha, sec_before, dst_ino
+        except BaseException:
+            close_fd_quiet(src_fd)
+            close_fd_quiet(out_fd)
+            if dst_created:
+                unlink_staging_by_dir_fd(-1, "", dst_ino, dst)
+                if register_staging and dst_ino is not None:
+                    unregister_staging_path(dst, dst_ino)
+            raise
+    raise CopyCoherenceError(src)
+
+
+def _fs_verify_source_file_unchanged(
+    src: Path,
+    expected_st: os.stat_result,
+    expected_sha: str,
+    expected_sec: dict[str, bytes],
+    chunk_size: int = 512 * 1024,
+) -> bool:
+    """Confirm src matches expected stat, content SHA-256, and secondary streams before unlink."""
+    fd = -1
+    try:
+        cur_lstat = src.lstat()
+        if not _stat.S_ISREG(cur_lstat.st_mode) or _fs_stat_sig(cur_lstat) != _fs_stat_sig(expected_st):
+            return False
+        fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            with advisory_lock_fd(f.fileno()):
+                st_open = os.fstat(f.fileno())
+                if not _stat.S_ISREG(st_open.st_mode) or _fs_stat_sig(st_open) != _fs_stat_sig(expected_st):
+                    return False
+                sha_now, st_after, stable = compute_open_file_sha256(f, chunk_size=chunk_size)
+                if not stable or sha_now != expected_sha or _fs_stat_sig(st_after) != _fs_stat_sig(expected_st):
+                    return False
+                if read_secondary_data(src) != expected_sec:
+                    return False
+                final_lstat = src.lstat()
+                return _stat.S_ISREG(final_lstat.st_mode) and _fs_stat_sig(final_lstat) == _fs_stat_sig(expected_st)
+    except OSError:
+        close_fd_quiet(fd)
+        return False
 
 
 def _fs_check_batch_overlaps(entries: list[Path], op_name: str) -> tuple[int, str] | None:
@@ -942,8 +1411,15 @@ def _fs_scan_tree_for_copy(src_dir: Path) -> None:
                 raise ValueError(f"unsupported special file in folder: {dirent.name}")
 
 
-def _fs_copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
-    """Recursively copy regular files, symlinks, and subdirectories while skipping active staging paths."""
+def _fs_copy_tree_contents(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    chunk_size: int = 512 * 1024,
+    manifest: list[tuple[Path, str, os.stat_result, str, dict[str, bytes]]] | None = None,
+    dir_postorder: list[Path] | None = None,
+) -> None:
+    """Recursively copy regular files, symlinks, and subdirectories while verifying coherence and xattrs."""
     with os.scandir(src_dir) as scanner:
         for dirent in scanner:
             src_child = Path(dirent.path)
@@ -951,61 +1427,93 @@ def _fs_copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
                 continue
             dst_child = dst_dir / dirent.name
             if dirent.is_symlink():
-                os.symlink(os.readlink(src_child), dst_child)
+                st_lnk = dirent.stat(follow_symlinks=False)
+                link_target = os.readlink(src_child)
+                os.symlink(link_target, dst_child)
+                if manifest is not None:
+                    manifest.append((src_child, "symlink", st_lnk, link_target, {}))
                 continue
             st = dirent.stat(follow_symlinks=False)
             if _stat.S_ISDIR(st.st_mode):
                 dst_child.mkdir(mode=(st.st_mode & 0o777) or 0o755, exist_ok=False)
-                _fs_copy_tree_contents(src_child, dst_child)
+                _fs_copy_tree_contents(
+                    src_child,
+                    dst_child,
+                    chunk_size=chunk_size,
+                    manifest=manifest,
+                    dir_postorder=dir_postorder,
+                )
                 try:
                     os.utime(dst_child, ns=(st.st_atime_ns, st.st_mtime_ns))
                 except OSError:
                     pass
+                if dir_postorder is not None:
+                    dir_postorder.append(src_child)
             elif _stat.S_ISREG(st.st_mode):
-                fd = os.open(str(dst_child), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as out, src_child.open("rb") as inp:
-                    shutil.copyfileobj(inp, out, length=512 * 1024)
-                    out.flush()
-                    if os.name == "posix":
-                        os.fchmod(out.fileno(), st.st_mode & 0o777)
-                try:
-                    os.utime(dst_child, ns=(st.st_atime_ns, st.st_mtime_ns))
-                except OSError:
-                    pass
+                st_copied, sha_copied, sec_copied, _ = copy_file_verified(
+                    src_child,
+                    dst_child,
+                    chunk_size=chunk_size,
+                    max_retries=1,
+                    register_staging=False,
+                )
+                if manifest is not None:
+                    manifest.append((src_child, "file", st_copied, sha_copied, sec_copied))
             else:
                 raise ValueError(f"unsupported special file in folder: {dirent.name}")
 
 
-def copy_tree_staged(
+def _fs_copy_tree_staged_with_manifest(
     src_dir: Path,
     dest_parent: Path,
     base_name: str,
     *,
     allow_rename: bool = True,
-) -> Path:
-    """Copy a directory tree into an owned sibling staging directory and publish via no-clobber rename."""
+    strict_no_clobber: bool = False,
+    chunk_size: int = 512 * 1024,
+) -> tuple[Path, list[tuple[Path, str, os.stat_result, str, dict[str, bytes]]], list[Path]]:
+    """Copy a directory tree into sibling staging and publish no-clobber, returning source manifest."""
     _fs_scan_tree_for_copy(src_dir)
     staging = make_staging_path(dest_parent, ".tfb-tmp-dir-")
+    staging_ino: tuple[int, int] | None = None
     base = dest_parent / base_name
     stem, suffix = base.stem, base.suffix
+    manifest: list[tuple[Path, str, os.stat_result, str, dict[str, bytes]]] = []
+    dir_postorder: list[Path] = []
     try:
         src_st = src_dir.lstat()
         staging.mkdir(mode=(src_st.st_mode & 0o777) or 0o755, exist_ok=False)
-        _fs_copy_tree_contents(src_dir, staging)
+        staging_ino = register_staging_inode(staging, staging.lstat())
+        _fs_copy_tree_contents(
+            src_dir,
+            staging,
+            chunk_size=chunk_size,
+            manifest=manifest,
+            dir_postorder=dir_postorder,
+        )
+        try:
+            os.utime(staging, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+        except OSError:
+            pass
+        dir_postorder.append(src_dir)
         with get_dir_lock(dest_parent):
             if allow_rename:
                 for idx in range(0, 10000):
                     cand = base if idx == 0 else base.with_name(f"{stem} ({idx}){suffix}")
                     try:
                         if _fs_try_rename_noreplace(staging, cand):
-                            return cand
+                            return cand, manifest, dir_postorder
                     except FileExistsError:
                         continue
                     if cand.exists() or cand.is_symlink():
                         continue
+                    if strict_no_clobber:
+                        raise NoClobberUnsupportedError(
+                            f"destination filesystem does not support atomic no-clobber directory publication for '{cand.name}'"
+                        )
                     try:
                         os.rename(staging, cand)
-                        return cand
+                        return cand, manifest, dir_postorder
                     except FileExistsError:
                         continue
                     except OSError as exc:
@@ -1014,20 +1522,144 @@ def copy_tree_staged(
                         raise
                 raise OSError(f"cannot choose a unique name for {base_name}")
             if _fs_try_rename_noreplace(staging, base):
-                return base
+                return base, manifest, dir_postorder
             if base.exists() or base.is_symlink():
                 raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(base))
+            if strict_no_clobber:
+                raise NoClobberUnsupportedError(
+                    f"destination filesystem does not support atomic no-clobber directory publication for '{base.name}'"
+                )
             os.rename(staging, base)
-            return base
+            return base, manifest, dir_postorder
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     finally:
-        unregister_staging_path(staging)
+        unregister_staging_path(staging, staging_ino)
 
 
-def _fs_move_exdev_no_clobber(src: Path, dest: Path) -> None:
-    """Safely move src to dest across filesystems: stage and publish destination before removing source."""
+def copy_tree_staged(
+    src_dir: Path,
+    dest_parent: Path,
+    base_name: str,
+    *,
+    allow_rename: bool = True,
+    strict_no_clobber: bool = False,
+    chunk_size: int = 512 * 1024,
+) -> Path:
+    """Copy a directory tree into an owned sibling staging directory and publish via no-clobber rename."""
+    published, _manifest, _dirs = _fs_copy_tree_staged_with_manifest(
+        src_dir,
+        dest_parent,
+        base_name,
+        allow_rename=allow_rename,
+        strict_no_clobber=strict_no_clobber,
+        chunk_size=chunk_size,
+    )
+    return published
+
+
+def _fs_move_file_exdev_verified(src: Path, dest: Path, chunk_size: int = 512 * 1024) -> None:
+    tmp_path = make_staging_path(dest.parent)
+    dest_parent_fd = open_dir_fd(dest.parent)
+    tmp_ino: tuple[int, int] | None = None
+    published = False
+    try:
+        src_st, src_sha, src_sec, tmp_ino = copy_file_verified(
+            src,
+            tmp_path,
+            chunk_size=chunk_size,
+            max_retries=0,
+            register_staging=True,
+        )
+        if dest_parent_fd >= 0:
+            try:
+                os.fsync(dest_parent_fd)
+            except OSError:
+                pass
+        with get_dir_lock(dest.parent):
+            _fs_publish_file_once_no_clobber(tmp_path, dest)
+            published = True
+    except BaseException:
+        if not published:
+            unlink_staging_by_dir_fd(dest_parent_fd, tmp_path.name, tmp_ino, tmp_path)
+        raise
+    finally:
+        unregister_staging_path(tmp_path, tmp_ino)
+        close_fd_quiet(dest_parent_fd)
+    if not _fs_verify_source_file_unchanged(src, src_st, src_sha, src_sec, chunk_size):
+        raise CrossDevicePartialMoveError(
+            src,
+            dest,
+            "source file changed during cross-device move; destination published and modified source retained",
+            retained_sources=[str(src)],
+        )
+    try:
+        src.unlink()
+    except OSError as exc:
+        raise CrossDevicePartialMoveError(src, dest, exc, retained_sources=[str(src)]) from exc
+
+
+def _fs_move_dir_exdev_verified(src: Path, dest: Path, chunk_size: int = 512 * 1024) -> None:
+    published_dest, manifest, dir_postorder = _fs_copy_tree_staged_with_manifest(
+        src,
+        dest.parent,
+        dest.name,
+        allow_rename=False,
+        strict_no_clobber=True,
+        chunk_size=chunk_size,
+    )
+    retained: list[str] = []
+    first_err: OSError | None = None
+    for leaf_path, kind, st_copied, sha_or_target, sec_copied in manifest:
+        if kind == "symlink":
+            try:
+                cur_st = leaf_path.lstat()
+                if (
+                    not _stat.S_ISLNK(cur_st.st_mode)
+                    or (cur_st.st_dev, cur_st.st_ino) != (st_copied.st_dev, st_copied.st_ino)
+                    or os.readlink(leaf_path) != sha_or_target
+                ):
+                    retained.append(str(leaf_path))
+                    continue
+                leaf_path.unlink()
+            except OSError as exc:
+                first_err = first_err or exc
+                retained.append(str(leaf_path))
+        else:
+            if not _fs_verify_source_file_unchanged(leaf_path, st_copied, sha_or_target, sec_copied, chunk_size):
+                retained.append(str(leaf_path))
+                continue
+            try:
+                leaf_path.unlink()
+            except OSError as exc:
+                first_err = first_err or exc
+                retained.append(str(leaf_path))
+    for d in dir_postorder:
+        try:
+            os.rmdir(d)
+        except OSError as exc:
+            first_err = first_err or exc
+            try:
+                with os.scandir(d) as scanner:
+                    entries = [e.path for e in scanner]
+                if entries:
+                    retained.extend(entries)
+                else:
+                    retained.append(str(d))
+            except OSError:
+                retained.append(str(d))
+    if retained or src.exists() or first_err is not None:
+        dedup_retained = list(dict.fromkeys(retained))
+        cause: OSError | str = (
+            first_err
+            or "source directory changed during cross-device move; destination published and unaccounted source entries retained"
+        )
+        raise CrossDevicePartialMoveError(src, published_dest, cause, retained_sources=dedup_retained)
+
+
+def move_entry_exdev_verified(src: Path, dest: Path, *, chunk_size: int = 512 * 1024) -> None:
+    """Safely move src across filesystems: verify copy + xattrs and remove source leaves + rmdir only."""
     lstat_res = src.lstat()
     if _stat.S_ISLNK(lstat_res.st_mode):
         link_target = os.readlink(src)
@@ -1036,70 +1668,61 @@ def _fs_move_exdev_no_clobber(src: Path, dest: Path) -> None:
                 raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
             os.symlink(link_target, dest)
         try:
+            cur_st = src.lstat()
+            if (
+                not _stat.S_ISLNK(cur_st.st_mode)
+                or (cur_st.st_dev, cur_st.st_ino) != (lstat_res.st_dev, lstat_res.st_ino)
+                or os.readlink(src) != link_target
+            ):
+                raise CrossDevicePartialMoveError(
+                    src,
+                    dest,
+                    "source symlink changed during cross-device move; retained source",
+                    retained_sources=[str(src)],
+                )
             src.unlink()
-        except OSError as exc:
-            raise CrossDevicePartialMoveError(src, dest, exc) from exc
-        return
-
-    if _stat.S_ISDIR(lstat_res.st_mode):
-        copy_tree_staged(src, dest.parent, dest.name, allow_rename=False)
-        try:
-            shutil.rmtree(src)
-        except OSError as exc:
-            raise CrossDevicePartialMoveError(src, dest, exc) from exc
-        return
-
-    if _stat.S_ISREG(lstat_res.st_mode):
-        tmp_path = make_staging_path(dest.parent)
-        fd = -1
-        published = False
-        try:
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
-                fd = -1
-                shutil.copyfileobj(inp, out, length=512 * 1024)
-                out.flush()
-                if os.name == "posix":
-                    os.fchmod(out.fileno(), lstat_res.st_mode & 0o777)
-                fsync_file_and_parent(out.fileno(), dest.parent)
-            with get_dir_lock(dest.parent):
-                if _fs_try_rename_noreplace(tmp_path, dest):
-                    published = True
-                else:
-                    try:
-                        os.link(tmp_path, dest)
-                        os.unlink(tmp_path)
-                        published = True
-                    except FileExistsError:
-                        raise
-                    except OSError as link_exc:
-                        if link_exc.errno not in _FS_NO_LINK_ERRNOS:
-                            raise
-                        if dest.exists() or dest.is_symlink():
-                            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
-                        os.replace(tmp_path, dest)
-                        published = True
-        except BaseException:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if not published:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        except CrossDevicePartialMoveError:
             raise
-        finally:
-            unregister_staging_path(tmp_path)
-        try:
-            src.unlink()
         except OSError as exc:
-            raise CrossDevicePartialMoveError(src, dest, exc) from exc
+            raise CrossDevicePartialMoveError(src, dest, exc, retained_sources=[str(src)]) from exc
         return
-
+    if _stat.S_ISDIR(lstat_res.st_mode):
+        _fs_move_dir_exdev_verified(src, dest, chunk_size=chunk_size)
+        return
+    if _stat.S_ISREG(lstat_res.st_mode):
+        _fs_move_file_exdev_verified(src, dest, chunk_size=chunk_size)
+        return
     raise ValueError(f"unsupported entry type: {src.name}")
+
+
+def _fs_move_exdev_no_clobber(src: Path, dest: Path) -> None:
+    """Compatibility wrapper for cross-device moves (Plan A bridge on same-st_dev mocked-EXDEV dirs)."""
+    lstat_res = src.lstat()
+    if _stat.S_ISDIR(lstat_res.st_mode):
+        try:
+            same_dev = lstat_res.st_dev == dest.parent.stat().st_dev
+        except OSError:
+            same_dev = False
+        if same_dev:
+            copy_tree_staged(src, dest.parent, dest.name, allow_rename=False, strict_no_clobber=False)
+            try:
+                shutil.rmtree(src)
+            except OSError as exc:
+                raise CrossDevicePartialMoveError(src, dest, exc, retained_sources=[str(src)]) from exc
+            return
+    move_entry_exdev_verified(src, dest)
+
+
+def rename_dir_no_clobber(src: Path, dest: Path) -> None:
+    """Atomically rename directory src to dest without clobbering; refuse if unsupported."""
+    with get_dir_lock(dest.parent):
+        if _fs_try_rename_noreplace(src, dest):
+            return
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+        raise NoClobberUnsupportedError(
+            f"destination filesystem does not support atomic no-clobber directory rename for '{dest.name}'"
+        )
 
 
 def move_entry_no_clobber(src: Path, dest: Path) -> None:
@@ -1120,6 +1743,11 @@ def move_entry_no_clobber(src: Path, dest: Path) -> None:
                     return
                 if exc.errno not in _FS_NO_LINK_ERRNOS:
                     raise
+                if dest.exists() or dest.is_symlink():
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
+                raise NoClobberUnsupportedError(
+                    f"destination filesystem does not support atomic no-clobber move for '{dest.name}'"
+                ) from exc
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
         try:
