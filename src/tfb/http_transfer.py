@@ -187,14 +187,23 @@ class _HttpTransferMixin:
         expected_sha: str | None = None,
     ) -> None:
         self.wfile.flush()
-        esig = _archive_stat_sig(expected_st) if expected_st is not None else None
+        esig = (expected_st.st_dev, expected_st.st_ino, expected_st.st_size, expected_st.st_mtime_ns) if expected_st is not None else None
+        ct, nl = (expected_st.st_ctime_ns, expected_st.st_nlink) if expected_st is not None else (0, 0)
         tail = esig is not None and length >= 1
         rem, off = length - (1 if tail else 0), start
         cap = 512 * 1024 if esig is not None else 4 * 1024 * 1024
 
-        def vfd(fd: int) -> None:
-            if esig is not None and _archive_stat_sig(os.fstat(fd)) != esig:
+        def vstat(cur: os.stat_result) -> None:
+            nonlocal ct, nl
+            if esig is None:
+                return
+            if (cur.st_dev, cur.st_ino, cur.st_size, cur.st_mtime_ns) != esig or (cur.st_ctime_ns != ct and cur.st_nlink >= nl):
                 raise _HttpTransferModifiedError("file modified during download")
+            ct, nl = cur.st_ctime_ns, cur.st_nlink
+
+        def vfd(fd: int) -> None:
+            if esig is not None:
+                vstat(os.fstat(fd))
 
         if rem > 0 and hasattr(os, "sendfile") and hasattr(self.connection, "fileno"):
             try:
@@ -229,9 +238,14 @@ class _HttpTransferMixin:
                 raise EOFError("premature EOF while streaming file")
             vfd(file_obj.fileno())  # type: ignore[attr-defined]
             if expected_sha is not None:
-                file_obj.seek(0)  # type: ignore[attr-defined]
-                s2, st2, ok2 = compute_open_file_sha256(file_obj, chunk_size=self.cfg.chunk_size)
-                if not ok2 or s2 != expected_sha or _archive_stat_sig(st2) != esig:
+                for _ in range(2):
+                    file_obj.seek(0)  # type: ignore[attr-defined]
+                    s2, st2, ok2 = compute_open_file_sha256(file_obj, chunk_size=self.cfg.chunk_size)
+                    retry = (not ok2) and s2 == expected_sha and st2.st_nlink < nl
+                    vstat(st2)
+                    if not retry:
+                        break
+                if not ok2 or s2 != expected_sha:
                     raise _HttpTransferModifiedError("file modified during download")
             self.wfile.write(last)
             self.wfile.flush()
