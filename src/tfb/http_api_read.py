@@ -97,7 +97,7 @@ class _HttpReadApiMixin:
                 self.root,
                 target,
                 follow_symlinks=self.cfg.follow_symlinks,
-                allow_probe=not self.cfg.read_only,
+                allow_probe=False,
             )
         except OSError as exc:
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
@@ -167,7 +167,7 @@ class _HttpReadApiMixin:
             needle,
             follow_symlinks=self.cfg.follow_symlinks,
             include_hidden=include_hidden,
-            allow_probe=not self.cfg.read_only,
+            allow_probe=False,
         )
         self.send_json(
             {
@@ -536,7 +536,7 @@ class _HttpReadApiMixin:
         editable = False
         can_load_full_edit = False
         edit_blocked_reason: str | None = None
-        allow_probe = not self.cfg.read_only
+        allow_probe = False
         rev = (
             make_entry_rev(leaf_entry, leaf_lstat, allow_probe=allow_probe)
             if (leaf_entry is not None and leaf_lstat is not None)

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import secrets
 import stat as _stat
+import struct
 import sys
 import threading
 import time
@@ -23,6 +24,10 @@ _FS_DARWIN_AT_FDCWD = -2
 _FS_DARWIN_RENAME_EXCL = 4
 _FS_DARWIN_XATTR_NOFOLLOW = 1
 _FS_DARWIN_ENOATTR = 93
+_INT_DARWIN_ATTR_BIT_MAP_COUNT = 5
+_INT_DARWIN_ATTR_VOL_INFO = 0x80000000
+_INT_DARWIN_ATTR_VOL_CAPABILITIES = 0x00020000
+_INT_DARWIN_VOL_CAP_INT_EXTENDED_ATTR = 0x00004000
 _FS_DARWIN_EXCLUDED_XATTRS = frozenset({
     "com.apple.quarantine",
     "com.apple.provenance",
@@ -279,7 +284,13 @@ def rmtree_staging_by_dir_fd(
     """Recursively remove an owned staging directory strictly via dir_fd after verifying identity."""
     if parent_fd < 0 or not name or "/" in name or name in (".", ".."):
         return False
-    if os.lstat not in os.supports_dir_fd or os.rmdir not in os.supports_dir_fd:
+    if (
+        os.stat not in os.supports_dir_fd
+        or os.open not in os.supports_dir_fd
+        or os.unlink not in os.supports_dir_fd
+        or os.rmdir not in os.supports_dir_fd
+        or os.listdir not in os.supports_fd
+    ):
         return False
     try:
         st = os.lstat(name, dir_fd=parent_fd)
@@ -493,7 +504,7 @@ class StagingScope:
             self._registered = True
             if self.is_dir and not self.defer_create:
                 dir_mode = (self.mode & 0o777) | 0o700
-                if self.parent_fd >= 0 and os.mkdir in os.supports_dir_fd and os.lstat in os.supports_dir_fd:
+                if self.parent_fd >= 0 and os.mkdir in os.supports_dir_fd and os.stat in os.supports_dir_fd:
                     os.mkdir(self.name, dir_mode, dir_fd=self.parent_fd)
                     st = os.lstat(self.name, dir_fd=self.parent_fd)
                 else:
@@ -591,7 +602,7 @@ class StagingScope:
             if not self.published and self._registered:
                 if self.ino_key is None and self.name:
                     try:
-                        if self.parent_fd >= 0 and os.lstat in os.supports_dir_fd:
+                        if self.parent_fd >= 0 and os.stat in os.supports_dir_fd:
                             st = os.lstat(self.name, dir_fd=self.parent_fd)
                         else:
                             st = self.path.lstat()
@@ -818,8 +829,55 @@ def get_volume_capabilities(directory: Path) -> dict[str, bool]:
     return caps
 
 
-def uses_appledouble_xattrs(directory: Path) -> bool:
-    """Return True on Darwin if setting an xattr on directory's volume materializes a ._ sidecar."""
+def _int_darwin_native_xattrs_capable(directory: Path) -> bool | None:
+    """Query Darwin getattrlist(ATTR_VOL_CAPABILITIES) without writing to disk; return True if native xattrs supported."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, "getattrlist", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        alist = struct.pack(
+            "=HHIIIII",
+            _INT_DARWIN_ATTR_BIT_MAP_COUNT,
+            0,
+            0,
+            _INT_DARWIN_ATTR_VOL_INFO | _INT_DARWIN_ATTR_VOL_CAPABILITIES,
+            0,
+            0,
+            0,
+        )
+        out = ctypes.create_string_buffer(64)
+        rc = int(fn(os.fsencode(str(directory)), alist, out, len(out), 0))
+        if rc != 0:
+            return None
+        length, _c0, cap_int, _c2, _c3, _v0, val_int, _v2, _v3 = struct.unpack("=I4I4I", out.raw[:36])
+        if length < 36 or not (val_int & _INT_DARWIN_VOL_CAP_INT_EXTENDED_ATTR):
+            return None
+        return bool(cap_int & _INT_DARWIN_VOL_CAP_INT_EXTENDED_ATTR)
+    except (OSError, AttributeError, struct.error):
+        return None
+
+
+def _int_dir_has_appledouble_sidecar(directory: Path) -> bool:
+    """Read-only fallback: return True if directory already contains a verified AppleDouble companion for a sibling."""
+    try:
+        with os.scandir(directory) as scanner:
+            dirents = list(scanner)
+    except OSError:
+        return False
+    sibling_names = {d.name for d in dirents if not d.is_symlink()}
+    for d in dirents:
+        if d.name.startswith("._") and is_darwin_appledouble_sidecar(Path(d.path), directory, sibling_names, True):
+            return True
+    return False
+
+
+def uses_appledouble_xattrs(directory: Path, *, allow_probe: bool = False) -> bool:
+    """Return True on Darwin if xattrs on directory's volume are stored via AppleDouble ._ sidecars."""
     if sys.platform != "darwin":
         return False
     try:
@@ -830,6 +888,16 @@ def uses_appledouble_xattrs(directory: Path) -> bool:
         cached = _INT_APPLEDOUBLE_CACHE.get(dev)
         if cached is not None:
             return cached
+
+    native_xattrs = _int_darwin_native_xattrs_capable(directory)
+    if native_xattrs is not None:
+        uses_ad = not native_xattrs
+        with _INT_APPLEDOUBLE_GUARD:
+            _INT_APPLEDOUBLE_CACHE[dev] = uses_ad
+        return uses_ad
+
+    if not allow_probe:
+        return _int_dir_has_appledouble_sidecar(directory)
 
     probe = make_staging_path(directory, ".tfb-tmp-ad-")
     sidecar = directory / f"._{probe.name}"
@@ -860,7 +928,7 @@ def uses_appledouble_xattrs(directory: Path) -> bool:
             uses_ad = sidecar.exists() or sidecar.is_symlink()
             probed_ok = True
     except OSError:
-        return False
+        return _int_dir_has_appledouble_sidecar(directory)
     finally:
         close_fd_quiet(fd)
         if created:
@@ -890,7 +958,7 @@ def get_volume_capabilities_record(directory: Path) -> VolumeCapabilities:
         coarse_timestamps=caps["coarse_timestamps"],
         supports_hardlink=caps["supports_hardlink"],
         supports_rename_noreplace=caps["supports_rename_noreplace"],
-        uses_appledouble_xattrs=uses_appledouble_xattrs(directory),
+        uses_appledouble_xattrs=uses_appledouble_xattrs(directory, allow_probe=True),
     )
 
 
