@@ -59,7 +59,11 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
     const resolvedTargetId = targetDirId
         || (resolvedTarget === state.currentPath
             ? (state.currentDirId || "")
-            : ((resolveEntry(resolvedTarget) && resolveEntry(resolvedTarget).dir_id) || ""));
+            : (resolvedTarget === state.parentPath && state.parentDirId
+                ? state.parentDirId
+                : ((state.breadcrumbDirIds && state.breadcrumbDirIds[resolvedTarget])
+                    || (resolveEntry(resolvedTarget) && resolveEntry(resolvedTarget).dir_id)
+                    || "")));
     const batch = {
         files: batchFiles,
         emptyDirs: batchDirs,

@@ -48,6 +48,10 @@ class _HttpDestChangedError(OSError):
         self.current_dest_id = current_dest_id
 
 
+class _HttpPreconditionRequiredError(OSError):
+    """Raised when mandatory X-TFB-Dest-Id header is omitted on upload."""
+
+
 def _http_verify_dest_id(target: Path, pinned_dest_id: str) -> None:
     """Raise _HttpDestChangedError if target no longer exists as the pinned directory identity."""
     if not pinned_dest_id:
@@ -66,6 +70,31 @@ def _http_verify_dest_id(target: Path, pinned_dest_id: str) -> None:
 def _http_has_padded_segment(raw_name: str) -> bool:
     """Return True if any non-empty POSIX path segment has leading or trailing whitespace."""
     return any(part != part.strip() for part in raw_name.strip("/").split("/") if part)
+
+
+def _http_check_upload_parent_conflict(parent: Path, stop_at: Path) -> None:
+    """Read-only check for non-directory blockers along upload parent path without creating dirs."""
+    try:
+        stop_resolved = stop_at.resolve()
+    except OSError:
+        stop_resolved = stop_at
+    chain: list[Path] = []
+    cur = parent
+    while True:
+        chain.append(cur)
+        if cur == stop_resolved or cur == cur.parent:
+            break
+        cur = cur.parent
+    for node in reversed(chain):
+        try:
+            st = node.lstat()
+        except FileNotFoundError:
+            break
+        if _stat.S_ISLNK(st.st_mode):
+            if not node.is_dir():
+                raise _HttpPathConflictError(f"path '{node.name}' is a non-directory symlink")
+        elif not _stat.S_ISDIR(st.st_mode):
+            raise _HttpPathConflictError(f"path '{node.name}' is not a directory")
 
 
 def _http_ensure_upload_parent(
@@ -197,6 +226,7 @@ class _HttpUploadMixin:
                 conflict,
                 break_hard_links=break_hard_links,
                 pinned_dest_id=pinned_dest_id,
+                expected_dest_id=expected_dest_id,
             )
             return
 
@@ -265,6 +295,8 @@ class _HttpUploadMixin:
                                         self.root, target, rel_dir_str, follow_symlinks=self.cfg.follow_symlinks
                                     )
                                     validated_dirs.append((rel_dir_str, dir_target))
+                                if not expected_dest_id:
+                                    raise _HttpPreconditionRequiredError("X-TFB-Dest-Id precondition header is required")
                                 for idx, (rel_dir_str, dir_target) in enumerate(validated_dirs):
                                     if dir_target is None:
                                         dir_results.append({"path": rel_dir_str, "status": "failed", "error": "invalid folder path"})
@@ -306,6 +338,8 @@ class _HttpUploadMixin:
                         raise ValueError("backslashes are not allowed in upload paths")
                     if _http_has_padded_segment(filename):
                         raise ValueError("upload paths must not contain segments with leading or trailing whitespace")
+                    if not expected_dest_id:
+                        raise _HttpPreconditionRequiredError("X-TFB-Dest-Id precondition header is required")
                     destination = safe_upload_target(self.root, target, filename, follow_symlinks=self.cfg.follow_symlinks)
                     if destination is None:
                         done = reader.stream_part_to(NullWriter())
@@ -352,6 +386,24 @@ class _HttpUploadMixin:
                             pass
                         unregister_staging_path(tmp_path)
                         raise
+                if not expected_dest_id:
+                    raise _HttpPreconditionRequiredError("X-TFB-Dest-Id precondition header is required")
+            except _HttpPreconditionRequiredError as exc:
+                self.close_connection = True
+                self.send_json(
+                    {
+                        "ok": False,
+                        "code": "precondition_required",
+                        "error": str(exc),
+                        "saved": saved,
+                        "skipped": skipped,
+                        "created_dirs": created_dirs,
+                        "dir_results": dir_results,
+                        "count": len(saved),
+                    },
+                    HTTPStatus.PRECONDITION_REQUIRED,
+                )
+                return
             except _HttpDestChangedError as exc:
                 self.close_connection = True
                 self.send_json(
@@ -454,6 +506,7 @@ class _HttpUploadMixin:
         conflict: str,
         break_hard_links: bool = False,
         pinned_dest_id: str = "",
+        expected_dest_id: str = "",
     ) -> None:
         """Fast atomic raw-body single-file upload (no multipart framing overhead)."""
         length = self._parse_content_length()
@@ -474,6 +527,19 @@ class _HttpUploadMixin:
         if destination is None:
             self.close_connection = True
             self.send_json({"ok": False, "error": "invalid upload filename"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            _http_check_upload_parent_conflict(destination.parent, target)
+        except _HttpPathConflictError as exc:
+            self.close_connection = True
+            self.send_json({"ok": False, "code": "path_conflict", "error": str(exc)}, HTTPStatus.CONFLICT)
+            return
+        if not expected_dest_id:
+            self.close_connection = True
+            self.send_json(
+                {"ok": False, "code": "precondition_required", "error": "X-TFB-Dest-Id precondition header is required"},
+                HTTPStatus.PRECONDITION_REQUIRED,
+            )
             return
 
         if conflict == "skip" and (destination.exists() or destination.is_symlink()):

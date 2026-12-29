@@ -55,6 +55,14 @@ def _http_extract_expected_spec(expected_map: object, key: str) -> tuple[str, st
     return "", ""
 
 
+def _http_is_typed_rev_str(expected_map: object, key: str, exp_rev: str) -> bool:
+    return (
+        isinstance(expected_map, dict)
+        and isinstance(expected_map.get(key), str)
+        and exp_rev.startswith(("v1:file:", "v1:dir:", "v1:symlink:", "v1:other:"))
+    )
+
+
 def _http_is_quoted_etag(token: str) -> bool:
     """Return True if token looks like a strong or weak HTTP ETag rather than a TFB revision."""
     t = token.strip()
@@ -294,13 +302,7 @@ class _HttpWriteApiMixin:
                         )
                         return
                     is_content_rev = expected_rev.startswith("v1:file:") and expected_rev.count(":") == 7
-                    is_coarse_entry_rev = expected_rev.startswith("v1:file:") and expected_rev.count(":") == 8 and ":h:" in expected_rev
-                    require_content_now = (
-                        st_cur.st_size > self.cfg.max_preview_bytes
-                        or _fs_is_coarse_timestamp_dev(entry.parent)
-                        or is_coarse_entry_rev
-                    )
-                    if require_content_now and not is_content_rev:
+                    if not is_content_rev:
                         self.send_json(
                             {
                                 "ok": False,
@@ -313,7 +315,7 @@ class _HttpWriteApiMixin:
                             HTTPStatus.CONFLICT,
                         )
                         return
-                    if not rev_matches_entry(expected_rev, entry, st_cur, cur_sha):
+                    if not rev_matches_entry(expected_rev, entry, st_cur, cur_sha, require_content=True):
                         self.send_json(
                             {
                                 "ok": False,
@@ -525,9 +527,10 @@ class _HttpWriteApiMixin:
                         HTTPStatus.CONFLICT,
                     )
                     return
-                if not expected_rev:
+                if not expected_rev or not expected_kind:
+                    missing = "expected_rev or If-Match" if not expected_rev else "expected_kind"
                     self.send_json(
-                        {"ok": False, "code": "precondition_required", "error": "expected_rev or If-Match precondition is required"},
+                        {"ok": False, "code": "precondition_required", "error": f"{missing} precondition is required"},
                         HTTPStatus.PRECONDITION_REQUIRED,
                     )
                     return
@@ -693,13 +696,19 @@ class _HttpWriteApiMixin:
                     HTTPStatus.CONFLICT,
                 )
                 return
-            if not exp_rev:
+            if not exp_rev or not exp_kind:
                 self.send_json(
-                    {"ok": False, "code": "precondition_required", "error": f"expected rev precondition is required for '{entry.name}'"},
+                    {"ok": False, "code": "precondition_required", "error": f"expected kind and rev preconditions are required for '{entry.name}'"},
                     HTTPStatus.PRECONDITION_REQUIRED,
                 )
                 return
             op_specs.append((entry, target, exp_kind, exp_rev))
+        if not expected_dest_id:
+            self.send_json(
+                {"ok": False, "code": "precondition_required", "error": "expected_dest_id precondition is required"},
+                HTTPStatus.PRECONDITION_REQUIRED,
+            )
+            return
 
         moved: list[str] = []
         results: list[dict[str, object]] = []
@@ -902,29 +911,24 @@ class _HttpWriteApiMixin:
                 except FileNotFoundError:
                     self.send_json({"ok": False, "code": "conflict", "error": f"'{ent.name}' no longer exists"}, HTTPStatus.CONFLICT)
                     return
-                # Verify source kind/rev BEFORE plan_copy_operations so replacement trees are never scanned (C05).
-                pre_err = _http_verify_entry_precondition(
-                    ent, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
-                )
-                if pre_err is not None:
-                    err_code, err_msg, cur_kind, cur_rev = pre_err
-                    self.send_json(
-                        {
-                            "ok": False,
-                            "code": err_code,
-                            "error": err_msg,
-                            "current_kind": cur_kind,
-                            "current_rev": cur_rev,
-                        },
-                        HTTPStatus.CONFLICT,
+                # Verify supplied source kind/rev BEFORE plan_copy_operations so replacement trees are never scanned (C05).
+                if exp_kind or exp_rev:
+                    pre_err = _http_verify_entry_precondition(
+                        ent, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
                     )
-                    return
-                if not exp_rev:
-                    self.send_json(
-                        {"ok": False, "code": "precondition_required", "error": f"expected rev precondition is required for '{ent.name}'"},
-                        HTTPStatus.PRECONDITION_REQUIRED,
-                    )
-                    return
+                    if pre_err is not None:
+                        err_code, err_msg, cur_kind, cur_rev = pre_err
+                        self.send_json(
+                            {
+                                "ok": False,
+                                "code": err_code,
+                                "error": err_msg,
+                                "current_kind": cur_kind,
+                                "current_rev": cur_rev,
+                            },
+                            HTTPStatus.CONFLICT,
+                        )
+                        return
 
         entries, err = plan_copy_operations(
             self.root,
@@ -951,9 +955,36 @@ class _HttpWriteApiMixin:
                 exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_key_by_display[rel_key])
             if not exp_kind and not exp_rev:
                 exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
-            pin_kind = exp_kind or entry_kind_from_mode(cur_lstat.st_mode)
-            pin_rev = exp_rev or make_entry_rev(entry, cur_lstat)
-            copy_specs.append((entry, pin_kind, pin_rev))
+            if exp_kind or exp_rev:
+                pre_err = _http_verify_entry_precondition(
+                    entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size
+                )
+                if pre_err is not None:
+                    err_code, err_msg, cur_kind, cur_rev = pre_err
+                    self.send_json(
+                        {
+                            "ok": False,
+                            "code": err_code,
+                            "error": err_msg,
+                            "current_kind": cur_kind,
+                            "current_rev": cur_rev,
+                        },
+                        HTTPStatus.CONFLICT,
+                    )
+                    return
+            if not exp_rev or not exp_kind:
+                self.send_json(
+                    {"ok": False, "code": "precondition_required", "error": f"expected kind and rev preconditions are required for '{entry.name}'"},
+                    HTTPStatus.PRECONDITION_REQUIRED,
+                )
+                return
+            copy_specs.append((entry, exp_kind, exp_rev))
+        if not expected_dest_id:
+            self.send_json(
+                {"ok": False, "code": "precondition_required", "error": "expected_dest_id precondition is required"},
+                HTTPStatus.PRECONDITION_REQUIRED,
+            )
+            return
 
         copied: list[str] = []
         results: list[dict[str, object]] = []
@@ -1123,6 +1154,7 @@ class _HttpWriteApiMixin:
             return
         entries: list[Path] = []
         expected_specs: list[tuple[str, str]] = []
+        typed_str_flags: list[bool] = []
         for raw in paths_raw:
             raw_str = str(raw)
             entry = resolve_entry_path(self.root, raw_str, follow_symlinks=self.cfg.follow_symlinks, encoded=False)
@@ -1134,20 +1166,26 @@ class _HttpWriteApiMixin:
                 return
             entries.append(entry)
             rel_key = display_path_for(self.root, entry)
+            matched_key = rel_key
             exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key)
             if not exp_kind and not exp_rev:
+                matched_key = raw_str
                 exp_kind, exp_rev = _http_extract_expected_spec(expected_map, raw_str)
             if not exp_kind and not exp_rev:
-                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, rel_key.lstrip("/"))
+                matched_key = rel_key.lstrip("/")
+                exp_kind, exp_rev = _http_extract_expected_spec(expected_map, matched_key)
             expected_specs.append((exp_kind, exp_rev))
-        self._perform_delete(entries, expected_specs=expected_specs)
+            typed_str_flags.append(_http_is_typed_rev_str(expected_map, matched_key, exp_rev))
+        self._perform_delete(entries, expected_specs=expected_specs, typed_string_kinds=typed_str_flags)
 
     def _perform_delete(
         self,
         entries: list[Path],
         expected_specs: list[tuple[str, str]] | None = None,
+        typed_string_kinds: list[bool] | None = None,
     ) -> None:
         specs = expected_specs if (expected_specs is not None and len(expected_specs) == len(entries)) else [("", "")] * len(entries)
+        typed_flags = typed_string_kinds if (typed_string_kinds is not None and len(typed_string_kinds) == len(entries)) else [False] * len(entries)
         # Pass-1: validate root protection, overlaps/duplicates/types, and mandatory preconditions.
         for entry in entries:
             if entry == self.root:
@@ -1158,7 +1196,7 @@ class _HttpWriteApiMixin:
             code, message = overlap_err
             self.send_json({"ok": False, "error": message}, HTTPStatus(code))
             return
-        for entry, (exp_kind, exp_rev) in zip(entries, specs):
+        for entry, (exp_kind, exp_rev), has_typed_str_kind in zip(entries, specs, typed_flags):
             try:
                 cur_lstat = entry.lstat()
             except FileNotFoundError:
@@ -1180,9 +1218,9 @@ class _HttpWriteApiMixin:
                     HTTPStatus.CONFLICT,
                 )
                 return
-            if not exp_rev:
+            if not exp_rev or (not exp_kind and not has_typed_str_kind):
                 self.send_json(
-                    {"ok": False, "code": "precondition_required", "error": f"expected rev precondition is required for '{entry.name}'"},
+                    {"ok": False, "code": "precondition_required", "error": f"expected kind and rev preconditions are required for '{entry.name}'"},
                     HTTPStatus.PRECONDITION_REQUIRED,
                 )
                 return

@@ -334,8 +334,24 @@ async function _saveDraftAsCopy(entry, text, eol, bom) {
         "X-TFB-Action": "1",
         "X-TFB-Client": CLIENT_ID,
     };
+    let destId = "";
     if (targetParent === state.currentPath && state.currentDirId) {
-        reqHeaders["X-TFB-Dest-Id"] = state.currentDirId;
+        destId = state.currentDirId;
+    } else if (targetParent === state.parentPath && state.parentDirId) {
+        destId = state.parentDirId;
+    } else if (state.breadcrumbDirIds && state.breadcrumbDirIds[targetParent]) {
+        destId = state.breadcrumbDirIds[targetParent];
+    } else {
+        const parentEntry = resolveEntry(targetParent);
+        if (parentEntry && parentEntry.dir_id) {
+            destId = parentEntry.dir_id;
+        } else {
+            const listData = await apiGet("/_tfb/api/list?path=" + encodeURIComponent(targetParent));
+            destId = (listData && listData.dir_id) || "";
+        }
+    }
+    if (destId) {
+        reqHeaders["X-TFB-Dest-Id"] = destId;
     }
     const resp = await fetch(url, {
         method: "POST",
