@@ -134,6 +134,7 @@ def _http_verify_entry_precondition(
     *,
     tracker: BatchInodeTracker | None = None,
     orig_st: os.stat_result | None = None,
+    allow_probe: bool = True,
 ) -> tuple[str, str, str, str] | None:
     """Verify (exp_kind, exp_rev) against cur_lstat and two-pass content on coarse-timestamp volumes.
 
@@ -145,21 +146,21 @@ def _http_verify_entry_precondition(
             "etag_not_revision",
             "download ETag cannot be used as a write revision token; supply a TFB revision token",
             cur_kind,
-            make_entry_rev(entry, cur_lstat),
+            make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
         )
     if exp_kind and exp_kind != cur_kind:
         return (
             "conflict",
             f"'{entry.name}' changed on disk; please refresh",
             cur_kind,
-            make_entry_rev(entry, cur_lstat),
+            make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
         )
     if cur_kind == "dir" and exp_rev.startswith(("v1:file:", "v1:symlink:")):
         return (
             "conflict",
             f"'{entry.name}' changed on disk; please refresh",
             cur_kind,
-            make_entry_rev(entry, cur_lstat),
+            make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
         )
 
     eff_exp_rev = exp_rev
@@ -169,7 +170,7 @@ def _http_verify_entry_precondition(
                 "conflict",
                 f"'{entry.name}' changed on disk; please refresh",
                 cur_kind,
-                make_entry_rev(entry, cur_lstat),
+                make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
             )
         if tracker.current_expected_stat((cur_lstat.st_dev, cur_lstat.st_ino)) is not None:
             adjusted = tracker.adjusted_expected_rev(exp_rev, orig_st, cur_lstat)
@@ -178,12 +179,12 @@ def _http_verify_entry_precondition(
                     "conflict",
                     f"'{entry.name}' changed on disk; please refresh",
                     cur_kind,
-                    make_entry_rev(entry, cur_lstat),
+                    make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                 )
             eff_exp_rev = adjusted
 
     if cur_kind == "file" and eff_exp_rev:
-        coarse = _fs_is_coarse_timestamp_dev(entry.parent)
+        coarse = _fs_is_coarse_timestamp_dev(entry.parent, allow_probe=allow_probe)
         exp_is_content = eff_exp_rev.startswith("v1:file:") and eff_exp_rev.count(":") == 7
         exp_is_coarse = eff_exp_rev.startswith("v1:file:") and eff_exp_rev.count(":") == 8 and ":h:" in eff_exp_rev
         if coarse or exp_is_content or exp_is_coarse:
@@ -195,7 +196,7 @@ def _http_verify_entry_precondition(
                             "conflict",
                             f"'{entry.name}' changed on disk; please refresh",
                             cur_kind,
-                            make_entry_rev(entry, cur_lstat),
+                            make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                         )
                     fd = -1
                     try:
@@ -205,13 +206,13 @@ def _http_verify_entry_precondition(
                             sha, st_after, stable = verify_open_file_sha256(f, chunk_size=chunk_size)
                     except OSError as exc:
                         close_fd_quiet(fd)
-                        return ("conflict", f"cannot verify '{entry.name}': {exc}", cur_kind, make_entry_rev(entry, cur_lstat))
+                        return ("conflict", f"cannot verify '{entry.name}': {exc}", cur_kind, make_entry_rev(entry, cur_lstat, allow_probe=allow_probe))
                     if not stable or _http_stat_sig(st_after) != _http_stat_sig(cur_lstat) or eff_exp_rev != make_content_rev(st_after, sha):
                         return (
                             "conflict",
                             f"'{entry.name}' changed on disk; please refresh",
                             cur_kind,
-                            make_content_rev(st_after, sha) if stable else make_entry_rev(entry, st_after),
+                            make_content_rev(st_after, sha) if stable else make_entry_rev(entry, st_after, allow_probe=allow_probe),
                         )
                     return None
                 if coarse:
@@ -221,13 +222,13 @@ def _http_verify_entry_precondition(
                             "conflict",
                             f"'{entry.name}' changed on disk; please refresh",
                             cur_kind,
-                            make_entry_rev(entry, cur_lstat),
+                            make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                         )
                     return (
                         "coarse_timestamp_unverifiable",
                         f"cannot verify unchanged content for '{entry.name}' (> 2 MiB) on coarse-timestamp storage using metadata alone; supply a content revision from /_tfb/api/checksum",
                         cur_kind,
-                        make_entry_rev(entry, cur_lstat),
+                        make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                     )
             else:
                 fd = -1
@@ -238,8 +239,8 @@ def _http_verify_entry_precondition(
                         sha, st_after, stable = verify_open_file_sha256(f, chunk_size=chunk_size)
                 except OSError as exc:
                     close_fd_quiet(fd)
-                    return ("conflict", f"cannot verify '{entry.name}': {exc}", cur_kind, make_entry_rev(entry, cur_lstat))
-                cur_rev = make_coarse_entry_rev(st_after, sha) if (coarse and stable) else make_entry_rev(entry, st_after)
+                    return ("conflict", f"cannot verify '{entry.name}': {exc}", cur_kind, make_entry_rev(entry, cur_lstat, allow_probe=allow_probe))
+                cur_rev = make_coarse_entry_rev(st_after, sha) if (coarse and stable) else make_entry_rev(entry, st_after, allow_probe=allow_probe)
                 if not stable or _http_stat_sig(st_after) != _http_stat_sig(cur_lstat):
                     return ("conflict", f"'{entry.name}' changed during validation; please refresh", cur_kind, cur_rev)
                 if exp_is_content:
@@ -254,7 +255,7 @@ def _http_verify_entry_precondition(
                     return ("conflict", f"'{entry.name}' changed on disk; please refresh", cur_kind, cur_rev)
                 return None
 
-    cur_rev = make_entry_rev(entry, cur_lstat)
+    cur_rev = make_entry_rev(entry, cur_lstat, allow_probe=allow_probe)
     if eff_exp_rev and eff_exp_rev != cur_rev:
         return ("conflict", f"'{entry.name}' changed on disk; please refresh", cur_kind, cur_rev)
     return None
@@ -1105,7 +1106,9 @@ class _HttpWriteApiMixin:
             rel_key = display_path_for(self.root, entry)
             exp_kind, exp_rev, _ = _http_lookup_expected(expected_map, rel_key, raw_key_by_display.get(rel_key, ""))
             if exp_kind or exp_rev:
-                pre_err = _http_verify_entry_precondition(entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size)
+                pre_err = _http_verify_entry_precondition(
+                    entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size, allow_probe=False
+                )
                 if pre_err is not None:
                     self._send_precondition_conflict(pre_err)
                     return
@@ -1158,7 +1161,9 @@ class _HttpWriteApiMixin:
                 except FileNotFoundError:
                     _fail_copy(HTTPStatus.CONFLICT, "conflict", f"'{entry.name}' no longer exists")
                     break
-                pre_err = _http_verify_entry_precondition(entry, cur_lstat, pin_kind, pin_rev, self.cfg.chunk_size)
+                pre_err = _http_verify_entry_precondition(
+                    entry, cur_lstat, pin_kind, pin_rev, self.cfg.chunk_size, allow_probe=False
+                )
                 if pre_err is not None:
                     ec, em, ck, cr = pre_err
                     _fail_copy(HTTPStatus.CONFLICT, ec, em, item_extra={"current_kind": ck, "current_rev": cr})

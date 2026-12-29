@@ -837,7 +837,7 @@ def copy_file_verified(
                     st_after = os.fstat(inp.fileno())
                     stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
                     src_sha = reader.hexdigest()
-                    if stable and should_double_pass_verify(st_before, src.parent, allow_probe=True):
+                    if stable and should_double_pass_verify(st_before, src.parent, allow_probe=False):
                         sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
                         stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
                     if stable and read_secondary_data(src) != sec_before:
