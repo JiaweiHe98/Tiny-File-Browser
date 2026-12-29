@@ -979,14 +979,14 @@ def _fs_alias_key(name: str, case_insensitive: bool, unicode_normalizing: bool =
 
 
 def _fs_try_rename_noreplace(src: Path, dest: Path) -> bool:
-    """Attempt atomic rename-without-replace (Linux renameat2 / macOS renameatx_np); False if unsupported."""
+    """Attempt atomic rename-without-replace; raise EEXIST/EXDEV directly, False only if unsupported."""
     if sys.platform.startswith("linux"):
         fn_name, at_fd, flag = "renameat2", _FS_AT_FDCWD, _FS_RENAME_NOREPLACE
     elif sys.platform == "darwin":
         fn_name, at_fd, flag = "renameatx_np", _FS_DARWIN_AT_FDCWD, _FS_DARWIN_RENAME_EXCL
     else:
         return False
-    unsupported = (errno.ENOSYS, errno.EINVAL, errno.EXDEV, getattr(errno, "ENOTSUP", errno.EINVAL), getattr(errno, "EOPNOTSUPP", errno.EINVAL))
+    unsupported = (errno.ENOSYS, errno.EINVAL, getattr(errno, "ENOTSUP", errno.EINVAL), getattr(errno, "EOPNOTSUPP", errno.EINVAL))
     try:
         libc = ctypes.CDLL(None, use_errno=True)
         fn = getattr(libc, fn_name, None)
@@ -1470,7 +1470,7 @@ def _fs_copy_tree_staged_with_manifest(
     base_name: str,
     *,
     allow_rename: bool = True,
-    strict_no_clobber: bool = False,
+    strict_no_clobber: bool = True,
     chunk_size: int = 512 * 1024,
 ) -> tuple[Path, list[tuple[Path, str, os.stat_result, str, dict[str, bytes]]], list[Path]]:
     """Copy a directory tree into sibling staging and publish no-clobber, returning source manifest."""
@@ -1508,30 +1508,17 @@ def _fs_copy_tree_staged_with_manifest(
                         continue
                     if cand.exists() or cand.is_symlink():
                         continue
-                    if strict_no_clobber:
-                        raise NoClobberUnsupportedError(
-                            f"destination filesystem does not support atomic no-clobber directory publication for '{cand.name}'"
-                        )
-                    try:
-                        os.rename(staging, cand)
-                        return cand, manifest, dir_postorder
-                    except FileExistsError:
-                        continue
-                    except OSError as exc:
-                        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                            continue
-                        raise
+                    raise NoClobberUnsupportedError(
+                        f"destination filesystem does not support atomic no-clobber directory publication for '{cand.name}'"
+                    )
                 raise OSError(f"cannot choose a unique name for {base_name}")
             if _fs_try_rename_noreplace(staging, base):
                 return base, manifest, dir_postorder
             if base.exists() or base.is_symlink():
                 raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(base))
-            if strict_no_clobber:
-                raise NoClobberUnsupportedError(
-                    f"destination filesystem does not support atomic no-clobber directory publication for '{base.name}'"
-                )
-            os.rename(staging, base)
-            return base, manifest, dir_postorder
+            raise NoClobberUnsupportedError(
+                f"destination filesystem does not support atomic no-clobber directory publication for '{base.name}'"
+            )
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -1545,7 +1532,7 @@ def copy_tree_staged(
     base_name: str,
     *,
     allow_rename: bool = True,
-    strict_no_clobber: bool = False,
+    strict_no_clobber: bool = True,
     chunk_size: int = 512 * 1024,
 ) -> Path:
     """Copy a directory tree into an owned sibling staging directory and publish via no-clobber rename."""
@@ -1697,20 +1684,7 @@ def move_entry_exdev_verified(src: Path, dest: Path, *, chunk_size: int = 512 * 
 
 
 def _fs_move_exdev_no_clobber(src: Path, dest: Path) -> None:
-    """Compatibility wrapper for cross-device moves (Plan A bridge on same-st_dev mocked-EXDEV dirs)."""
-    lstat_res = src.lstat()
-    if _stat.S_ISDIR(lstat_res.st_mode):
-        try:
-            same_dev = lstat_res.st_dev == dest.parent.stat().st_dev
-        except OSError:
-            same_dev = False
-        if same_dev:
-            copy_tree_staged(src, dest.parent, dest.name, allow_rename=False, strict_no_clobber=False)
-            try:
-                shutil.rmtree(src)
-            except OSError as exc:
-                raise CrossDevicePartialMoveError(src, dest, exc, retained_sources=[str(src)]) from exc
-            return
+    """Execute verified rmdir-only cross-device move without blind rmtree."""
     move_entry_exdev_verified(src, dest)
 
 
@@ -1729,8 +1703,14 @@ def rename_dir_no_clobber(src: Path, dest: Path) -> None:
 def move_entry_no_clobber(src: Path, dest: Path) -> None:
     """Move src to dest without overwriting an existing destination entry."""
     with get_dir_lock(dest.parent):
-        if _fs_try_rename_noreplace(src, dest):
-            return
+        try:
+            if _fs_try_rename_noreplace(src, dest):
+                return
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                _fs_move_exdev_no_clobber(src, dest)
+                return
+            raise
         if not src.is_symlink() and src.is_file():
             try:
                 os.link(src, dest)
@@ -1749,6 +1729,13 @@ def move_entry_no_clobber(src: Path, dest: Path) -> None:
                 raise NoClobberUnsupportedError(
                     f"destination filesystem does not support atomic no-clobber move for '{dest.name}'"
                 ) from exc
+        try:
+            is_cross_dev = src.lstat().st_dev != dest.parent.stat().st_dev
+        except OSError:
+            is_cross_dev = False
+        if is_cross_dev:
+            _fs_move_exdev_no_clobber(src, dest)
+            return
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
         try:
