@@ -1427,3 +1427,149 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             finally:
                 BUNDLE.unregister_staging_path(staged, up_ino)
                 BUNDLE.release_active_upload_ancestors(up_ancestors)
+
+    def test_v225_wave3_security_precedence_a14_archive_a12_multipart_and_bundle_parity(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            os.mkfifo(root / "sec.fifo")
+            target_f = root / "tgt.txt"
+            target_f.write_bytes(b"SECRET-LINK-TARGET")
+            (root / "sec_link.txt").symlink_to(target_f)
+            (root / "ua.txt").write_bytes("abc\u2028def\n".encode("utf-8"))
+            (root / "ub.txt").write_bytes("abc\u2028xyz\n".encode("utf-8"))
+            big_f = root / "big_parity.bin"
+            big_f.write_bytes(b"Z" * (2 * 1024 * 1024 + 1))
+
+            # 1. Token + Read-Only server: auth (401), CSRF (403), read-only (403) precedence
+            ro_host, ro_port = self._start_matrix_server(root, token="w3-tok", read_only=True)
+            root_id = BUNDLE.make_dir_id(root)
+            same = {"Host": f"{ro_host}:{ro_port}", "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+            auth_h = {"Authorization": "Bearer w3-tok"}
+            bad_csrf = {"Host": f"{ro_host}:{ro_port}", "Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"}
+
+            # POST /_tfb/api/archive on FIFO: 401 before 403 unsupported; 403 CSRF before unsupported; 403 unsupported UNDER read-only
+            arc_body = json.dumps({"paths": ["/sec.fifo"], "format": "zip"}).encode("utf-8")
+            st_401, _h, b_401 = self._req(ro_host, ro_port, "POST", "/_tfb/api/archive", body=arc_body, headers={"Content-Type": "application/json", **same})
+            self.assertEqual(st_401, 401, b_401)
+            st_csrf, _h, b_csrf = self._req(ro_host, ro_port, "POST", "/_tfb/api/archive", body=arc_body, headers={"Content-Type": "application/json", **auth_h, **bad_csrf})
+            self.assertEqual(st_csrf, 403, b_csrf)
+            self.assertNotIn(b"unsupported_archive_member", b_csrf)
+            st_ro_arc, _h, b_ro_arc = self._req(ro_host, ro_port, "POST", "/_tfb/api/archive", body=arc_body, headers={"Content-Type": "application/json", **auth_h, **same})
+            self.assertEqual(st_ro_arc, 403, b_ro_arc)
+            d_ro_arc = json.loads(b_ro_arc.decode("utf-8"))
+            self.assertEqual(d_ro_arc.get("code"), "unsupported_archive_member", d_ro_arc)
+
+            # GET /_tfb/archive/sec.fifo: 401 unauth; 403 HTML under read-only with auth
+            st_ga, _h, _bg = self._req(ro_host, ro_port, "GET", "/_tfb/archive/sec.fifo?format=zip", headers=same)
+            self.assertEqual(st_ga, 401)
+            st_gr, _h, b_gr = self._req(ro_host, ro_port, "GET", "/_tfb/archive/sec.fifo?format=zip", headers={**auth_h, **same})
+            self.assertEqual(st_gr, 403)
+            self.assertIn(b"Unsupported archive member", b_gr)
+
+            # Multipart symlink upload: 401 -> 403 CSRF -> 403 read-only BEFORE 400 invalid_upload_target
+            boundary = "W3BOUNDARY123"
+            mp_body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="files"; filename="sec_link.txt"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+                "evil\r\n"
+                f"--{boundary}--\r\n"
+            ).encode("utf-8")
+            mp_ct = {"Content-Type": f"multipart/form-data; boundary={boundary}", "X-TFB-Dest-Id": root_id}
+            st_m1, _h, _b = self._req(ro_host, ro_port, "POST", "/_tfb/api/upload?path=/", body=mp_body, headers={**mp_ct, **same})
+            self.assertEqual(st_m1, 401)
+            st_m2, _h, _b = self._req(ro_host, ro_port, "POST", "/_tfb/api/upload?path=/", body=mp_body, headers={**mp_ct, **auth_h, **bad_csrf})
+            self.assertEqual(st_m2, 403)
+            st_m3, _h, b_m3 = self._req(ro_host, ro_port, "POST", "/_tfb/api/upload?path=/", body=mp_body, headers={**mp_ct, **auth_h, **same})
+            self.assertEqual(st_m3, 403, b_m3)
+            self.assertNotIn(b"invalid_upload_target", b_m3)
+            self.assertEqual(target_f.read_bytes(), b"SECRET-LINK-TARGET")
+
+            # 2. Bundle CLI subprocess parity check (file_browser.py)
+            bundle_path = Path(__file__).resolve().parent.parent / "file_browser.py"
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(bundle_path), "--root", str(root), "--bind", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                assert proc.stdout is not None
+                port = 0
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if "Listening:" in line:
+                        port = int(line.strip().rsplit(":", 1)[1])
+                        break
+                self.assertGreater(port, 0, "file_browser.py subprocess failed to start")
+                host = "127.0.0.1"
+                same_b = {"Host": f"{host}:{port}", "Origin": f"http://{host}:{port}", "Sec-Fetch-Site": "same-origin"}
+
+                # A14 FIFO 403 JSON
+                st_pa, _h, b_pa = self._req(
+                    host, port, "POST", "/_tfb/api/archive",
+                    body=json.dumps({"paths": ["/sec.fifo"], "format": "zip"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **same_b},
+                )
+                self.assertEqual(st_pa, 403, b_pa)
+                self.assertEqual(json.loads(b_pa.decode("utf-8")).get("code"), "unsupported_archive_member")
+
+                # A12 multipart results/submitted_count
+                root_id = BUNDLE.make_dir_id(root)
+                boundary = "W3PARITYB"
+                mp_b = (
+                    f"--{boundary}\r\n"
+                    'Content-Disposition: form-data; name="files"; filename="parity_ok.txt"\r\n'
+                    "Content-Type: application/octet-stream\r\n\r\n"
+                    "ok\r\n"
+                    f"--{boundary}\r\n"
+                    'Content-Disposition: form-data; name="files"; filename="sec_link.txt"\r\n'
+                    "Content-Type: application/octet-stream\r\n\r\n"
+                    "bad\r\n"
+                    f"--{boundary}--\r\n"
+                ).encode("utf-8")
+                st_pm, _h, b_pm = self._req(
+                    host, port, "POST", "/_tfb/api/upload?path=/",
+                    body=mp_b,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "X-TFB-Dest-Id": root_id, **same_b},
+                )
+                self.assertEqual(st_pm, 400, b_pm)
+                d_pm = json.loads(b_pm.decode("utf-8"))
+                self.assertEqual(d_pm.get("submitted_count"), 2, d_pm)
+                self.assertEqual([r["status"] for r in d_pm.get("results", [])], ["saved", "failed"], d_pm)
+
+                # A15 diff U+2028 lines == 1
+                st_pd, _h, b_pd = self._req(host, port, "GET", "/_tfb/api/diff?a=/ua.txt&b=/ub.txt", headers=same_b)
+                self.assertEqual(st_pd, 200, b_pd)
+                d_pd = json.loads(b_pd.decode("utf-8"))
+                self.assertEqual(d_pd["a"]["lines"], 1, d_pd)
+                self.assertEqual(d_pd["b"]["lines"], 1, d_pd)
+
+                # A08 weak W/ ETag > 2 MiB
+                st_pw, h_pw, _b_pw = self._req(host, port, "HEAD", "/_tfb/download/big_parity.bin", headers=same_b)
+                self.assertEqual(st_pw, 200)
+                etag_pw = h_pw.get("etag", "") if isinstance(h_pw, dict) else ""
+                if not etag_pw and hasattr(h_pw, "get"):
+                    etag_pw = h_pw.get("ETag", "")
+                self.assertTrue(str(etag_pw).startswith('W/"'), repr(h_pw))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+

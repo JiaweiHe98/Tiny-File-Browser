@@ -1477,3 +1477,362 @@ class E2ECrudUploadTests(E2EBaseCase):
             self.assertEqual(arc_resp.status, 200)
             arc_bytes = arc_resp.read()
         self.assertTrue(arc_bytes.startswith(b"PK"))
+
+    def test_v225_wave3_a11_upload_dropped_ack_malformed_2xx_and_reconciliation_e2e(self) -> None:
+        root = self._make_temp_dir()
+        (root / "dup.txt").write_bytes(b"ORIGINAL-DUP")
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+
+        page = self._open_page(
+            viewport=(1280, 800),
+            color_scheme="light",
+            expected_net_errors=("net::ERR_EMPTY_RESPONSE", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED"),
+        )
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _get_rows():
+            return page.evaluate(
+                """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                    name: li.children[0]?.textContent || '',
+                    title: li.children[0]?.title || '',
+                    status: li.children[1]?.textContent || '',
+                    cls: li.children[1]?.className || '',
+                    outcome: li.children[1]?.dataset.outcome || '',
+                }))"""
+            )
+
+        # 1. Dropped post-commit TCP ACK on file upload -> outcome_unknown + auto-refresh + reconcile
+        def _drop_after_commit(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "ack_drop.txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_after_commit)
+        page.set_input_files(
+            "#file-input",
+            [{"name": "ack_drop.txt", "mimeType": "text/plain", "buffer": b"COMMITTED-BYTES"}],
+        )
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "ack_drop.txt").read_bytes(), b"COMMITTED-BYTES")
+        self.assertEqual(proxy.hook_errors, [])
+        lbl1 = page.locator("#upload-label").text_content() or ""
+        self.assertIn("1 outcome uncertain", lbl1)
+        self.assertNotIn("1 failed", lbl1)
+        page.wait_for_selector('.name-link[title="ack_drop.txt"]', timeout=5000)
+        rows1 = _get_rows()
+        self.assertEqual(len(rows1), 1, rows1)
+        self.assertEqual(rows1[0]["outcome"], "outcome_unknown", rows1)
+        self.assertEqual(rows1[0]["cls"], "status-skip", rows1)
+        self.assertIn("on server: ack_drop.txt", rows1[0]["status"], rows1)
+
+        # 2. Server-renamed stem (1).ext reconciliation on dropped ACK with pre-existing dup.txt
+        proxy.clear_rules()
+
+        def _drop_dup(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "dup (1).txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_dup)
+        page.set_input_files(
+            "#file-input",
+            [{"name": "dup.txt", "mimeType": "text/plain", "buffer": b"NEW-DUP-PAYLOAD"}],
+        )
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "dup.txt").read_bytes(), b"ORIGINAL-DUP")
+        self.assertEqual((root / "dup (1).txt").read_bytes(), b"NEW-DUP-PAYLOAD")
+        rows2 = _get_rows()
+        self.assertEqual(len(rows2), 1, rows2)
+        self.assertEqual(rows2[0]["outcome"], "outcome_unknown", rows2)
+        self.assertEqual(rows2[0]["cls"], "status-skip", rows2)
+        self.assertIn("on server as dup (1).txt", rows2[0]["status"], rows2)
+        self.assertTrue(rows2[0]["title"].endswith("dup (1).txt"), rows2)
+
+        # 3. Malformed 2xx non-JSON response on file upload after commit -> outcome_unknown + reconcile
+        proxy.clear_rules()
+
+        def _bad_html_200(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "bad_json.txt").exists():
+                return {"action": "replace", "status": 200, "body": b"<html>bad</html>", "content_type": "text/html"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_bad_html_200)
+        page.set_input_files(
+            "#file-input",
+            [{"name": "bad_json.txt", "mimeType": "text/plain", "buffer": b"BAD-JSON-COMMIT"}],
+        )
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "bad_json.txt").read_bytes(), b"BAD-JSON-COMMIT")
+        rows3 = _get_rows()
+        self.assertEqual(rows3[0]["outcome"], "outcome_unknown", rows3)
+        self.assertIn("on server: bad_json.txt", rows3[0]["status"], rows3)
+
+        # 4. Empty-dir dropped TCP connection & malformed non-JSON 200 -> outcome_unknown + folder reconciled
+        _drop_empty_dir_js = """(dirName) => {
+            const ev = new Event('drop', { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, 'dataTransfer', {
+                value: {
+                    types: ['Files'],
+                    files: [],
+                    items: [{
+                        webkitGetAsEntry: () => ({
+                            isFile: false,
+                            isDirectory: true,
+                            name: dirName,
+                            createReader: () => ({ readEntries: (cb) => cb([]) }),
+                        }),
+                    }],
+                },
+            });
+            document.dispatchEvent(ev);
+        }"""
+        proxy.clear_rules()
+
+        def _drop_empty_dir(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "ghost_dir").is_dir():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_empty_dir)
+        page.evaluate(_drop_empty_dir_js, "ghost_dir")
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertTrue((root / "ghost_dir").is_dir())
+        lbl4 = page.locator("#upload-label").text_content() or ""
+        self.assertIn("1 outcome uncertain", lbl4)
+        self.assertNotIn("1 failed", lbl4)
+        rows4 = _get_rows()
+        self.assertEqual(rows4[0]["outcome"], "outcome_unknown", rows4)
+        self.assertEqual(rows4[0]["cls"], "status-skip", rows4)
+        self.assertIn("folder on server", rows4[0]["status"], rows4)
+
+        proxy.clear_rules()
+
+        def _bad_html_dir(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "html_dir").is_dir():
+                return {"action": "replace", "status": 200, "body": b"<html>oops</html>", "content_type": "text/html"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_bad_html_dir)
+        page.evaluate(_drop_empty_dir_js, "html_dir")
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertTrue((root / "html_dir").is_dir())
+        rows4b = _get_rows()
+        self.assertEqual(rows4b[0]["outcome"], "outcome_unknown", rows4b)
+        self.assertIn("folder on server", rows4b[0]["status"], rows4b)
+
+        # 5. 360px mobile + Dark theme + prefers-reduced-motion: reduce zero horizontal overflow
+        proxy.clear_rules()
+
+        def _drop_mob(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "mob_drop.txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_mob)
+        mob = self._open_page(
+            viewport=(360, 740),
+            color_scheme="dark",
+            reduced_motion="reduce",
+            expected_net_errors=("net::ERR_EMPTY_RESPONSE", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED"),
+        )
+        mob.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.set_input_files(
+            "#file-input",
+            [{"name": "mob_drop.txt", "mimeType": "text/plain", "buffer": b"MOBILE-DROP"}],
+        )
+        mob.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        mob.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        tray_box = mob.locator("#upload-status").bounding_box()
+        self.assertIsNotNone(tray_box)
+        self.assertLessEqual(tray_box["x"] + tray_box["width"], 361.0)
+        self.assertGreaterEqual(tray_box["x"], -1.0)
+        self.assertEqual(proxy.hook_errors, [])
+
+    def test_v225_wave3_defect_empty_dirs_2xx_non_boolean_ok_must_be_outcome_unknown(self) -> None:
+        # DEF-v2.2.5-02: createEmptyDirs() in src/tfb/static/js/uploads-queue.js:43 sets
+        # err.uncertain = (resp.ok && !parsedOk) || resp.status === 0 without treating valid JSON
+        # missing a boolean `ok` field (e.g. HTTP 200 `{}`) as uncertain, misreporting committed
+        # empty directories as "1 failed" instead of "outcome_unknown".
+        root = self._make_temp_dir()
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+
+        def _replace_empty_json(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "empty_200_obj").is_dir():
+                return {"action": "replace", "status": 200, "body": b"{}", "content_type": "application/json"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_replace_empty_json)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.evaluate(
+            """(dirName) => {
+                const ev = new Event('drop', { bubbles: true, cancelable: true });
+                Object.defineProperty(ev, 'dataTransfer', {
+                    value: {
+                        types: ['Files'],
+                        files: [],
+                        items: [{
+                            webkitGetAsEntry: () => ({
+                                isFile: false,
+                                isDirectory: true,
+                                name: dirName,
+                                createReader: () => ({ readEntries: (cb) => cb([]) }),
+                            }),
+                        }],
+                    },
+                });
+                document.dispatchEvent(ev);
+            }""",
+            "empty_200_obj",
+        )
+        page.wait_for_selector('#upload-status:not([data-state="uploading"])', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+
+        self.assertTrue((root / "empty_200_obj").is_dir())
+        self.assertEqual(proxy.hook_errors, [])
+        outcome = page.locator("#upload-status").get_attribute("data-outcome") or ""
+        state_attr = page.locator("#upload-status").get_attribute("data-state") or ""
+        label = page.locator("#upload-label").text_content() or ""
+        self.assertEqual(outcome, "outcome_unknown", f"expected outcome_unknown, got outcome={outcome!r} state={state_attr!r} label={label!r}")
+        self.assertEqual(state_attr, "warn", f"expected warn state, got {state_attr!r} label={label!r}")
+        self.assertIn("1 outcome uncertain", label)
+        self.assertNotIn("1 failed", label)
+        rows = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                status: li.children[1]?.textContent || '',
+                cls: li.children[1]?.className || '',
+                outcome: li.children[1]?.dataset.outcome || '',
+            }))"""
+        )
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["outcome"], "outcome_unknown", rows)
+        self.assertEqual(rows[0]["cls"], "status-skip", rows)
+        self.assertIn("folder on server", rows[0]["status"], rows)
+
+    def test_v225_wave3_defect_fix_empty_dirs_2xx_classification_matrix_e2e(self) -> None:
+        root = self._make_temp_dir()
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        drop_empty_dir_js = """(dirName) => {
+            const ev = new Event('drop', { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, 'dataTransfer', {
+                value: {
+                    types: ['Files'],
+                    files: [],
+                    items: [{
+                        webkitGetAsEntry: () => ({
+                            isFile: false,
+                            isDirectory: true,
+                            name: dirName,
+                            createReader: () => ({ readEntries: (cb) => cb([]) }),
+                        }),
+                    }],
+                },
+            });
+            document.dispatchEvent(ev);
+        }"""
+
+        def _drop_and_wait(dir_name: str):
+            page.evaluate(drop_empty_dir_js, dir_name)
+            page.wait_for_function(
+                """(d) => {
+                    const s = document.querySelector('#upload-status');
+                    const li = document.querySelector('#upload-results li');
+                    return Boolean(
+                        s && s.dataset.state !== 'uploading' &&
+                        li && li.children[0] && li.children[0].textContent === d &&
+                        li.children[1] && li.children[1].textContent !== 'Queued' &&
+                        li.children[1].textContent !== 'Creating...'
+                    );
+                }""",
+                arg=dir_name,
+                timeout=10000,
+            )
+            page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+            return (
+                page.locator("#upload-status").get_attribute("data-outcome") or "",
+                page.locator("#upload-status").get_attribute("data-state") or "",
+                page.locator("#upload-label").text_content() or "",
+                page.evaluate(
+                    """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                        name: li.children[0]?.textContent || '',
+                        status: li.children[1]?.textContent || '',
+                        cls: li.children[1]?.className || '',
+                        outcome: li.children[1]?.dataset.outcome || '',
+                    }))"""
+                ),
+            )
+
+        uncertain_cases = [
+            ("dir_str_ok", b'{"ok": "true"}', True, "folder on server"),
+            ("dir_num_ok", b'{"ok": 1}', True, "folder on server"),
+            ("dir_null_json", b"null", True, "folder on server"),
+            ("dir_not_found", b"{}", False, "not found on server"),
+        ]
+        for dir_name, body_bytes, keep_on_disk, expected_status_sub in uncertain_cases:
+            proxy.clear_rules()
+
+            def _make_hook(_dir=dir_name, _body=body_bytes, _keep=keep_on_disk):
+                def _hook(method, target, req_body, status, resp_body):
+                    d_path = root / _dir
+                    if status == 200 and d_path.is_dir():
+                        if not _keep:
+                            d_path.rmdir()
+                        return {"action": "replace", "status": 200, "body": _body, "content_type": "application/json"}
+                    return None
+                return _hook
+
+            proxy.add_rule("POST", "/_tfb/api/upload", hook=_make_hook())
+            outcome, state_attr, label, rows = _drop_and_wait(dir_name)
+            self.assertEqual((root / dir_name).is_dir(), keep_on_disk, dir_name)
+            self.assertEqual(outcome, "outcome_unknown", (dir_name, outcome, state_attr, label))
+            self.assertEqual(state_attr, "warn", (dir_name, outcome, state_attr, label))
+            self.assertIn("1 outcome uncertain", label, dir_name)
+            self.assertNotIn("1 failed", label, dir_name)
+            self.assertNotIn("created", label, dir_name)
+            self.assertEqual(len(rows), 1, (dir_name, rows))
+            self.assertEqual(rows[0]["outcome"], "outcome_unknown", (dir_name, rows))
+            self.assertEqual(rows[0]["cls"], "status-skip", (dir_name, rows))
+            self.assertIn(expected_status_sub, rows[0]["status"], (dir_name, rows))
+
+        # Case 5: explicit boolean ok=false stays definitive failed / error
+        proxy.clear_rules()
+
+        def _explicit_false(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "dir_ok_false").is_dir():
+                return {
+                    "action": "replace",
+                    "status": 200,
+                    "body": b'{"ok": false, "error": "Explicit dir rejection"}',
+                    "content_type": "application/json",
+                }
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_explicit_false)
+        outcome5, state5, label5, rows5 = _drop_and_wait("dir_ok_false")
+        self.assertEqual(outcome5, "", (outcome5, state5, label5))
+        self.assertEqual(state5, "error", (outcome5, state5, label5))
+        self.assertIn("1 failed", label5)
+        self.assertNotIn("outcome uncertain", label5)
+        self.assertEqual(len(rows5), 1, rows5)
+        self.assertEqual(rows5[0]["cls"], "status-err", rows5)
+        self.assertEqual(rows5[0]["outcome"], "", rows5)
+        self.assertIn("Explicit dir rejection", rows5[0]["status"], rows5)
+        self.assertEqual(proxy.hook_errors, [])
+

@@ -2135,6 +2135,246 @@ class E2EPreviewDiffTests(E2EBaseCase):
         ro_page.wait_for_selector("#preview-body .preview-code")
         self.assertTrue(ro_page.locator("#preview-edit-btn").is_hidden())
 
+    def test_v225_wave3_a15_e2e_unicode_separators_clipboard_and_download_git_apply(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git binary is required for A15 E2E git apply verification")
+
+        root = self._make_temp_dir()
+        cases = [
+            ("u2028_lf", "\u2028", "\n"),
+            ("u2029_lf", "\u2029", "\n"),
+            ("nel_lf", "\u0085", "\n"),
+            ("ff_lf", "\x0c", "\n"),
+            ("u2028_nonl", "\u2028", ""),
+        ]
+        for label, sep, nl in cases:
+            (root / f"{label}_a.txt").write_bytes(f"abc{sep}def{nl}".encode("utf-8"))
+            (root / f"{label}_b.txt").write_bytes(f"abc{sep}xyz{nl}".encode("utf-8"))
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.add_init_script(
+            """(() => {
+                window.__copiedPatch = null;
+                const fake = { writeText: async (t) => { window.__copiedPatch = String(t); } };
+                Object.defineProperty(navigator, 'clipboard', { value: fake, configurable: true });
+            })();"""
+        )
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        for label, sep, nl in cases:
+            bytes_a = f"abc{sep}def{nl}".encode("utf-8")
+            bytes_b = f"abc{sep}xyz{nl}".encode("utf-8")
+            a_name = f"{label}_a.txt"
+            b_name = f"{label}_b.txt"
+            page.evaluate("() => { window.__copiedPatch = null; }")
+            page.locator(f'input[aria-label="Select {a_name}"]').click()
+            page.locator(f'input[aria-label="Select {b_name}"]').click()
+            page.wait_for_selector("#bulk-diff-btn:not([hidden])")
+            page.click("#bulk-diff-btn")
+            page.wait_for_selector("#diff-dialog[open]")
+            page.wait_for_function(
+                f"() => (document.getElementById('diff-title')?.textContent || '').includes('{b_name}')"
+            )
+            subtitle = page.locator("#diff-subtitle").text_content() or ""
+            self.assertIn("(1L)", subtitle, (label, subtitle))
+            self.assertTrue(page.locator("#diff-copy-patch-btn").is_enabled(), label)
+            self.assertTrue(page.locator("#diff-dl-patch-btn").is_enabled(), label)
+
+            page.click("#diff-copy-patch-btn")
+            page.wait_for_function("() => window.__copiedPatch !== null")
+            copied = page.evaluate("() => window.__copiedPatch")
+
+            with page.expect_download() as dl_info:
+                page.click("#diff-dl-patch-btn")
+            dl_bytes = Path(dl_info.value.path()).read_bytes()
+            self.assertEqual(dl_bytes, copied.encode("utf-8"), label)
+
+            with tempfile.TemporaryDirectory() as gtd:
+                gdir = Path(gtd).resolve()
+                tgt = gdir / b_name
+                tgt.write_bytes(bytes_a)
+                pf = gdir / "ui.patch"
+                pf.write_bytes(dl_bytes)
+                chk = subprocess.run([git_bin, "apply", "--check", "-p1", str(pf)], cwd=str(gdir), capture_output=True, check=False)
+                self.assertEqual(chk.returncode, 0, f"{label} git apply --check failed: {chk.stderr.decode('utf-8', 'replace')}")
+                app = subprocess.run([git_bin, "apply", "-p1", str(pf)], cwd=str(gdir), capture_output=True, check=False)
+                self.assertEqual(app.returncode, 0, f"{label} git apply failed: {app.stderr.decode('utf-8', 'replace')}")
+                self.assertEqual(tgt.read_bytes(), bytes_b, label)
+            page.click("#diff-close-btn")
+            page.wait_for_selector("#diff-dialog", state="hidden")
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#bulk-diff-btn", state="hidden")
+
+        # --read-only mode: Diff + patch download still work
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('input[aria-label="Select u2028_lf_a.txt"]').click()
+        ro_page.locator('input[aria-label="Select u2028_lf_b.txt"]').click()
+        ro_page.wait_for_selector("#bulk-diff-btn:not([hidden])")
+        ro_page.click("#bulk-diff-btn")
+        ro_page.wait_for_selector("#diff-dialog[open]")
+        ro_page.wait_for_function("() => (document.getElementById('diff-title')?.textContent || '').includes('u2028_lf_b.txt')")
+        with ro_page.expect_download() as ro_dl:
+            ro_page.click("#diff-dl-patch-btn")
+        self.assertTrue(len(Path(ro_dl.value.path()).read_bytes()) > 0)
+
+        # 360px mobile Dark theme zero horizontal overflow
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('input[aria-label="Select u2028_lf_a.txt"]').click()
+        mob.locator('input[aria-label="Select u2028_lf_b.txt"]').click()
+        mob.wait_for_selector("#bulk-diff-btn:not([hidden])")
+        mob.click("#bulk-diff-btn")
+        mob.wait_for_selector("#diff-dialog[open]")
+        mob.wait_for_function("() => (document.getElementById('diff-title')?.textContent || '').includes('u2028_lf_b.txt')")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+    def test_v225_wave3_a08_e2e_hex_weak_etag_over_2mib_and_4gib_sparse(self) -> None:
+        root = self._make_temp_dir()
+        over_p = root / "over_2m.bin"
+        over_p.write_bytes(bytes(range(256)) * (12 * 1024))  # 3 MiB
+
+        sparse_p = root / "sparse_4g.bin"
+        with sparse_p.open("wb") as fh:
+            fh.seek(0x100000000)
+            fh.write(b"SPARSE4G")
+            fh.truncate(0x100000000 + 65536)
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. 3 MiB binary file -> Hex viewer shows weak-validator notice; Next/Prev/Last succeed cleanly
+        page.locator('.name-link[title="over_2m.bin"]').dblclick()
+        page.wait_for_selector("#preview-open-hex-btn")
+        page.click("#preview-open-hex-btn")
+        page.wait_for_selector("#preview-notice:not([hidden])")
+        self.assertIn("weak validator", (page.locator("#preview-notice").text_content() or "").lower())
+        page.wait_for_selector(".hex-row")
+        page.locator('.hex-toolbar button:has-text("Next")').click()
+        page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('00004000')")
+        page.locator('.hex-toolbar button:has-text("Prev")').click()
+        page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('00000000')")
+        page.locator('.hex-toolbar button:has-text("Last")').click()
+        page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('002FC000')")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 2. > 4 GiB sparse file -> weak validator notice + Go to 0x100000000 displays sentinel ASCII
+        page.locator('.name-link[title="sparse_4g.bin"]').dblclick()
+        page.wait_for_selector("#preview-open-hex-btn")
+        page.click("#preview-open-hex-btn")
+        page.wait_for_selector("#preview-notice:not([hidden])")
+        self.assertIn("weak validator", (page.locator("#preview-notice").text_content() or "").lower())
+        page.fill(".hex-goto-input", "0x100000000")
+        page.click('.hex-goto-form button[type="submit"]')
+        page.wait_for_function("() => (document.querySelector('.hex-view-wrap')?.textContent || '').includes('SPARSE4G')")
+        page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('100000000')")
+
+    def test_v225_wave3_combined_a06_a10_a11_delayed_save_failed_reload_and_dropped_ack_e2e(self) -> None:
+        root = self._make_temp_dir()
+        doc = root / "combo.txt"
+        doc.write_text("init\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+
+        page = self._open_page(
+            viewport=(1280, 800),
+            color_scheme="light",
+            expected_http_error_statuses=(404, 409),
+            expected_net_errors=("net::ERR_EMPTY_RESPONSE", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED"),
+        )
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. A06: Hold Save A, queue Save B, type unsaved C, release -> disk holds B, editor open & dirty with C
+        a_hit = threading.Event()
+        a_rel = threading.Event()
+        b_hit = threading.Event()
+
+        def _hold_save_a(method, target, req_body, status, resp_body):
+            body = json.loads(req_body.decode("utf-8"))
+            if body.get("content") == "A":
+                a_hit.set()
+                a_rel.wait(timeout=10.0)
+            elif body.get("content") == "B":
+                b_hit.set()
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hold_save_a)
+        page.locator('.name-link[title="combo.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        page.fill("#preview-editor-textarea", "A")
+        page.keyboard.press("Control+s")
+        self.assertTrue(a_hit.wait(timeout=5.0), "save A did not reach proxy")
+        page.fill("#preview-editor-textarea", "B")
+        page.keyboard.press("Control+s")
+        page.fill("#preview-editor-textarea", "C")
+        a_rel.set()
+        self.assertTrue(b_hit.wait(timeout=5.0), "queued save B did not reach proxy")
+        page.wait_for_selector('#toast-container .toast:has-text("newer edits remain unsaved")', timeout=5000)
+        self.assertEqual(doc.read_text(encoding="utf-8"), "B")
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "C")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
+
+        # 2. A10: Externally overwrite -> 409 conflict dialog -> rename away -> Reload latest 404 keeps draft C -> Save as copy
+        proxy.clear_rules()
+        doc.write_text("external-v2", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        doc.rename(root / "combo_moved.txt")
+        with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 404):
+            page.click("#confirm-alt-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        self.assertTrue(page.locator("#preview-editor-textarea").is_visible())
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "C")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 404):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200):
+            page.click("#confirm-submit-btn")
+        page.wait_for_selector('#toast-container .toast:has-text("Saved draft copy")', timeout=5000)
+        self.assertEqual((root / "combo (conflict copy).txt").read_text(encoding="utf-8"), "C")
+        page.click("#preview-cancel-edit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 3. A11: Upload with proxy dropping post-commit TCP ACK -> outcome_unknown + warn + reconciled
+        def _drop_combo_up(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "combo_ack.txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_combo_up)
+        page.set_input_files(
+            "#file-input",
+            [{"name": "combo_ack.txt", "mimeType": "text/plain", "buffer": b"COMBO-ACK-BYTES"}],
+        )
+        page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "combo_ack.txt").read_bytes(), b"COMBO-ACK-BYTES")
+        page.wait_for_selector('.name-link[title="combo_ack.txt"]', timeout=5000)
+        self.assertIn("on server: combo_ack.txt", page.locator("#upload-results li").first.text_content() or "")
+        self.assertEqual(proxy.hook_errors, [])
+
+
 
 
 

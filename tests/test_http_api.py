@@ -2600,6 +2600,82 @@ class HttpApiFeatureTests(ServerCase):
         st_miss, _h_miss, _d_miss = self.json_request("GET", "/_tfb/api/search?path=/does_not_exist&q=hit&include_hidden=0")
         self.assertEqual(st_miss, 400)
 
+    def test_v225_wave3_move_entry_same_dev_no_clobber_unsupported_http_409(self) -> None:
+        import errno
+
+        src_dir = self.root / "mv_nc_dir"
+        src_dir.mkdir()
+        (src_dir / "item.txt").write_bytes(b"dir-payload")
+        src_file = self.root / "mv_nc_file.txt"
+        src_file.write_bytes(b"file-payload")
+        dst_dir = self.root / "mv_nc_dst"
+        dst_dir.mkdir()
+        tgt_f = self.root / "mv_nc_target.txt"
+        tgt_f.write_bytes(b"sym-target")
+        sym_p = self.root / "mv_nc_sym"
+        sym_p.symlink_to("mv_nc_target.txt")
+
+        st_l, _h, d_l = self.json_request("GET", "/_tfb/api/list?path=/")
+        self.assertEqual(st_l, 200)
+        by_name = {e["name"]: e for e in d_l["entries"]}
+        dst_id = self._dir_id("/mv_nc_dst")
+
+        def _trap_rename(s, d):
+            raise AssertionError(f"os.rename fallback must not be called: {s} -> {d}")
+
+        no_link_err = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
+        for name, kind in (("mv_nc_dir", "dir"), ("mv_nc_file.txt", "file")):
+            ent = by_name[name]
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "link", side_effect=OSError(no_link_err, "not supported")),
+                mock.patch.object(os, "rename", side_effect=_trap_rename),
+            ):
+                st_m, _hm, d_m = self.json_request(
+                    "POST",
+                    "/_tfb/api/move",
+                    {
+                        "sources": [f"/{name}"],
+                        "destination": "/mv_nc_dst",
+                        "expected": {f"/{name}": {"kind": kind, "rev": ent["rev"]}},
+                        "expected_dest_id": dst_id,
+                    },
+                )
+            self.assertEqual(st_m, 409, (name, d_m))
+            self.assertEqual(d_m.get("code"), "no_clobber_unsupported", (name, d_m))
+            self.assertFalse((dst_dir / name).exists() or (dst_dir / name).is_symlink(), name)
+
+        sym_ent = by_name["mv_nc_sym"]
+        sym_same_dev = sym_p.lstat().st_dev == dst_dir.stat().st_dev
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+            mock.patch.object(os, "rename", side_effect=_trap_rename),
+        ):
+            st_s, _hs, d_s = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/mv_nc_sym"],
+                    "destination": "/mv_nc_dst",
+                    "expected": {"/mv_nc_sym": {"kind": "symlink", "rev": sym_ent["rev"]}},
+                    "expected_dest_id": dst_id,
+                },
+            )
+        if sym_same_dev:
+            self.assertEqual(st_s, 409, d_s)
+            self.assertEqual(d_s.get("code"), "no_clobber_unsupported", d_s)
+            self.assertTrue(sym_p.is_symlink())
+            self.assertEqual(os.readlink(sym_p), "mv_nc_target.txt")
+            self.assertFalse((dst_dir / "mv_nc_sym").is_symlink())
+        else:
+            # Linux overlayfs gives symlink lstat().st_dev != dir stat().st_dev; EXDEV uses atomic os.symlink
+            self.assertEqual(st_s, 200, d_s)
+            self.assertTrue((dst_dir / "mv_nc_sym").is_symlink())
+            self.assertEqual(os.readlink(dst_dir / "mv_nc_sym"), "mv_nc_target.txt")
+
+        self.assertEqual((src_dir / "item.txt").read_bytes(), b"dir-payload")
+        self.assertEqual(src_file.read_bytes(), b"file-payload")
+
 
 def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:
     """Build a minimal JPEG containing an APP1 EXIF IFD0 -> IFD1 embedded thumbnail."""
@@ -5123,6 +5199,182 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                 self.assertEqual(st_pre, 428, ep)
         self.assertTrue(d_nc.is_dir() and d_cp.is_dir())
 
+    def test_v225_wave3_a15_diff_unicode_separators_api_and_git_apply_roundtrip(self) -> None:
+        import shutil
+        import subprocess
+
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git binary is required for A15 git apply verification")
+
+        def _build_unified_patch(data: dict) -> str:
+            def _fmt_hdr(prefix: str, p: str) -> str:
+                return prefix + p + ("\t" if any(ch.isspace() for ch in p) else "")
+
+            eol_a = "\r\n" if data["a"]["eol"] == "CRLF" else "\n"
+            eol_b = "\r\n" if data["b"]["eol"] == "CRLF" else "\n"
+            total_a = int(data["a"]["lines"])
+            total_b = int(data["b"]["lines"])
+            a_tr = bool(data["a"]["trailing_nl"])
+            b_tr = bool(data["b"]["trailing_nl"])
+            hunks = list(data.get("hunks") or [])
+            if data.get("trailing_nl_hunk"):
+                hunks.append(data["trailing_nl_hunk"])
+            out = [_fmt_hdr("--- a", data["a"]["path"]) + "\n", _fmt_hdr("+++ b", data["b"]["path"]) + "\n"]
+            for h in hunks:
+                out.append(h["header"] + "\n")
+                dels: list[tuple[int, str]] = []
+                inss: list[tuple[int, str]] = []
+
+                def _flush() -> None:
+                    for ln, txt in dels:
+                        no_nl = ln == total_a and not a_tr
+                        out.append("-" + txt + ("\n\\ No newline at end of file\n" if no_nl else eol_a))
+                    for ln, txt in inss:
+                        no_nl = ln == total_b and not b_tr
+                        out.append("+" + txt + ("\n\\ No newline at end of file\n" if no_nl else eol_b))
+                    dels.clear()
+                    inss.clear()
+
+                for r in h.get("rows") or []:
+                    rt = r["type"]
+                    if rt == "eq":
+                        a_nn = r["ln_a"] == total_a and not a_tr
+                        b_nn = r["ln_b"] == total_b and not b_tr
+                        if a_nn != b_nn:
+                            dels.append((r["ln_a"], r["text_a"]))
+                            inss.append((r["ln_b"], r["text_b"]))
+                        else:
+                            _flush()
+                            out.append(" " + r["text_a"] + ("\n\\ No newline at end of file\n" if (a_nn and b_nn) else eol_a))
+                    elif rt == "del":
+                        dels.append((r["ln_a"], r["text_a"]))
+                    elif rt == "ins":
+                        inss.append((r["ln_b"], r["text_b"]))
+                    else:
+                        dels.append((r["ln_a"], r["text_a"]))
+                        inss.append((r["ln_b"], r["text_b"]))
+                _flush()
+            return "".join(out)
+
+        def _check_apply(patch_text: str, src_bytes: bytes, dst_bytes: bytes, target_rel: str, label: str) -> None:
+            with tempfile.TemporaryDirectory() as gtd:
+                gdir = Path(gtd).resolve()
+                target_file = gdir / target_rel.lstrip("/")
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                target_file.write_bytes(src_bytes)
+                patch_file = gdir / "test.patch"
+                patch_file.write_bytes(patch_text.encode("utf-8"))
+                r_chk = subprocess.run(
+                    [git_bin, "apply", "--check", "-p1", str(patch_file)],
+                    cwd=str(gdir),
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(r_chk.returncode, 0, f"{label} git apply --check failed: {r_chk.stderr.decode('utf-8', 'replace')}")
+                r_app = subprocess.run(
+                    [git_bin, "apply", "-p1", str(patch_file)],
+                    cwd=str(gdir),
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(r_app.returncode, 0, f"{label} git apply failed: {r_app.stderr.decode('utf-8', 'replace')}")
+                self.assertEqual(target_file.read_bytes(), dst_bytes, f"{label} post-apply bytes mismatch")
+
+        separators = [("U+2028", "\u2028"), ("U+2029", "\u2029"), ("NEL", "\u0085"), ("FF", "\x0c")]
+        for name, sep in separators:
+            for eol_label, nl in (("LF", "\n"), ("CRLF", "\r\n"), ("None", "")):
+                sub_a = self.root / f"dir_a_{name}_{eol_label}"
+                sub_b = self.root / f"dir_b_{name}_{eol_label}"
+                sub_a.mkdir()
+                sub_b.mkdir()
+                bytes_a = f"abc{sep}def{nl}".encode("utf-8")
+                bytes_b = f"abc{sep}xyz{nl}".encode("utf-8")
+                (sub_a / "sample.txt").write_bytes(bytes_a)
+                (sub_b / "sample.txt").write_bytes(bytes_b)
+
+                rel_a = f"/{sub_a.name}/sample.txt"
+                rel_b = f"/{sub_b.name}/sample.txt"
+                st_ab, _h, d_ab = self.json_request("GET", f"/_tfb/api/diff?a={quote(rel_a)}&b={quote(rel_b)}")
+                self.assertEqual(st_ab, 200, (name, eol_label, d_ab))
+                self.assertEqual(d_ab["a"]["lines"], 1, (name, eol_label))
+                self.assertEqual(d_ab["b"]["lines"], 1, (name, eol_label))
+                self.assertIs(d_ab["patch_exportable"], True, (name, eol_label, d_ab.get("patch_block_reason")))
+                patch_ab = _build_unified_patch(d_ab)
+                _check_apply(patch_ab, bytes_a, bytes_b, rel_b, f"{name}-{eol_label}-AtoB")
+
+                # Reverse direction B -> A
+                st_ba, _h2, d_ba = self.json_request("GET", f"/_tfb/api/diff?a={quote(rel_b)}&b={quote(rel_a)}")
+                self.assertEqual(st_ba, 200, (name, eol_label, d_ba))
+                patch_ba = _build_unified_patch(d_ba)
+                _check_apply(patch_ba, bytes_b, bytes_a, rel_a, f"{name}-{eol_label}-BtoA")
+
+            # Gap expansion containing Unicode separators stays unsplit
+            ga = self.root / f"gap_{name}_a.txt"
+            gb = self.root / f"gap_{name}_b.txt"
+            gap_line = f"row{sep}intact"
+            body_head = [f"top_a"] + [gap_line] + [f"eq_{i}" for i in range(10)] + ["end_a"]
+            body_b = [f"top_b"] + [gap_line] + [f"eq_{i}" for i in range(10)] + ["end_b"]
+            ga.write_bytes(("\n".join(body_head) + "\n").encode("utf-8"))
+            gb.write_bytes(("\n".join(body_b) + "\n").encode("utf-8"))
+            st_d, _hd, d_d = self.json_request("GET", f"/_tfb/api/diff?a={quote(f'/{ga.name}')}&b={quote(f'/{gb.name}')}&context=0")
+            self.assertEqual(st_d, 200)
+            st_s, _hs, d_s = self.json_request(
+                "GET",
+                f"/_tfb/api/diff?a={quote(f'/{ga.name}')}&b={quote(f'/{gb.name}')}&slice_a=1:2&slice_b=1:2&rev_a={quote(d_d['a']['rev'])}&rev_b={quote(d_d['b']['rev'])}",
+            )
+            self.assertEqual(st_s, 200, (name, d_s))
+            self.assertEqual(d_s["rows"][0]["text_a"], gap_line, name)
+            self.assertEqual(d_s["rows"][0]["text_b"], gap_line, name)
+
+    def test_v225_wave3_risk8_r6_concurrent_edits_during_checksum_and_diff_slice(self) -> None:
+        import hashlib
+
+        # 1. Concurrent in-place edit during /_tfb/api/checksum refuses inconsistent hash (409) or returns coherent post-edit digest
+        chk_p = self.root / "chk_race.bin"
+        buf_a = b"A" * (1024 * 1024)
+        buf_b = b"B" * (1024 * 1024)
+        chk_p.write_bytes(buf_a)
+        sha_a = hashlib.sha256(buf_a).hexdigest()
+        sha_b = hashlib.sha256(buf_b).hexdigest()
+
+        real_sha = BUNDLE.compute_open_file_sha256
+        mutated = {"done": False}
+
+        def _mutate_during_hash(fobj, chunk_size=512 * 1024):
+            if not mutated["done"]:
+                mutated["done"] = True
+                with chk_p.open("r+b") as fh:
+                    fh.seek(0)
+                    fh.write(buf_b)
+                    fh.flush()
+            return real_sha(fobj, chunk_size=chunk_size)
+
+        with mock.patch.object(BUNDLE, "compute_open_file_sha256", _mutate_during_hash):
+            st_c, _hc, d_c = self.json_request("GET", "/_tfb/api/checksum?path=/chk_race.bin")
+        self.assertTrue(mutated["done"])
+        if st_c == 200:
+            digest = d_c.get("digest")
+            self.assertIn(digest, (sha_a, sha_b), d_c)
+            self.assertTrue(str(d_c.get("rev", "")).endswith(":" + str(digest)), d_c)
+        else:
+            self.assertEqual(st_c, 409, d_c)
+
+        # 2. External edit between /_tfb/api/diff and gap expansion slice_a/rev_a returns 409 instead of mixing revisions
+        da = self.root / "r6_a.txt"
+        db = self.root / "r6_b.txt"
+        lines_a = ["head_a"] + [f"common_{i}" for i in range(12)] + ["tail_a"]
+        lines_b = ["head_b"] + [f"common_{i}" for i in range(12)] + ["tail_b"]
+        da.write_text("\n".join(lines_a) + "\n", encoding="utf-8")
+        db.write_text("\n".join(lines_b) + "\n", encoding="utf-8")
+        st_d, _hd, d_d = self.json_request("GET", "/_tfb/api/diff?a=/r6_a.txt&b=/r6_b.txt&context=0")
+        self.assertEqual(st_d, 200)
+        # Modify file A in place with same length before requesting gap slice
+        da.write_text("\n".join(["head_X"] + [f"common_{i}" for i in range(12)] + ["tail_a"]) + "\n", encoding="utf-8")
+        st_sl, _hsl, d_sl = self.json_request(
+            "GET",
+            f"/_tfb/api/diff?a=/r6_a.txt&b=/r6_b.txt&slice_a=1:4&slice_b=1:4&rev_a={quote(d_d['a']['rev'])}&rev_b={quote(d_d['b']['rev'])}",
+        )
+        self.assertEqual(st_sl, 409, d_sl)
 
 
 class V221AuthAndReadOnlyApiTests(ServerCase):
