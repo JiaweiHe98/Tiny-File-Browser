@@ -2723,9 +2723,228 @@ class TransferAndArchiveTests(ServerCase):
             )
             self.assertEqual(body_c, expected_bytes, label)
 
+    def test_v225_wave3_defect_fix_a08_vstat_nlink_and_coarse_sha_retry_boundaries(self) -> None:
+        import hashlib
+        import random
+        import types
 
+        def _ns_stat(base: os.stat_result, **overrides: int) -> types.SimpleNamespace:
+            return types.SimpleNamespace(
+                st_dev=overrides.get("st_dev", base.st_dev),
+                st_ino=overrides.get("st_ino", base.st_ino),
+                st_size=overrides.get("st_size", base.st_size),
+                st_mtime_ns=overrides.get("st_mtime_ns", base.st_mtime_ns),
+                st_ctime_ns=overrides.get("st_ctime_ns", base.st_ctime_ns),
+                st_nlink=overrides.get("st_nlink", base.st_nlink),
+            )
 
+        # Subtest A: Unmodified-server /_tfb/raw/<path> inline atomic-replace parity
+        size_16m = 16 * 1024 * 1024
+        data_a = random.Random(201).randbytes(size_16m)
+        data_b = random.Random(202).randbytes(size_16m)
+        raw_p = self.root / "raw_ctrl.bin"
+        raw_tmp = self.root / "raw_b.tmp"
+        for label, extra_hdr, expected_bytes in (
+            ("raw_full", "", data_a),
+            ("raw_range", "Range: bytes=1048576-\r\n", data_a[1048576:]),
+        ):
+            raw_p.write_bytes(data_a)
+            raw_tmp.write_bytes(data_b)
 
+            def _swap_raw() -> None:
+                os.replace(raw_tmp, raw_p)
 
+            req_raw = (
+                f"GET /_tfb/raw/raw_ctrl.bin HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"{extra_hdr}"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st_r, hdrs_r, body_r, trig_r = self._raw_stream_and_trigger(req_raw, 256 * 1024, _swap_raw)
+            self.assertEqual(st_r, 206 if extra_hdr else 200, label)
+            self.assertTrue(trig_r, label)
+            self.assertEqual(len(body_r), int(hdrs_r["content-length"]), label)
+            self.assertEqual(body_r, expected_bytes, label)
 
+        # Subtest B: Unmodified-server st_ctime_ns change WITHOUT st_nlink decrease MUST still abort
+        ct_p = self.root / "ctime_only.bin"
+        ct_p.write_bytes(data_a)
+        orig_ct_st = ct_p.stat()
+
+        def _rewrite_restore_mtime() -> None:
+            with ct_p.open("r+b") as fh:
+                fh.seek(0)
+                fh.write(data_b)
+                fh.flush()
+            os.utime(ct_p, ns=(orig_ct_st.st_atime_ns, orig_ct_st.st_mtime_ns))
+            deadline = time.monotonic() + 1.0
+            while ct_p.stat().st_ctime_ns == orig_ct_st.st_ctime_ns and time.monotonic() < deadline:
+                time.sleep(0.01)
+                os.utime(ct_p, ns=(orig_ct_st.st_atime_ns, orig_ct_st.st_mtime_ns))
+
+        req_ct = (
+            f"GET /_tfb/download/ctime_only.bin HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        st_ct, hdrs_ct, body_ct, trig_ct = self._raw_stream_and_trigger(req_ct, 256 * 1024, _rewrite_restore_mtime)
+        after_ct_st = ct_p.stat()
+        self.assertEqual(after_ct_st.st_dev, orig_ct_st.st_dev)
+        self.assertEqual(after_ct_st.st_ino, orig_ct_st.st_ino)
+        self.assertEqual(after_ct_st.st_size, orig_ct_st.st_size)
+        self.assertEqual(after_ct_st.st_mtime_ns, orig_ct_st.st_mtime_ns)
+        self.assertEqual(after_ct_st.st_nlink, orig_ct_st.st_nlink)
+        self.assertNotEqual(after_ct_st.st_ctime_ns, orig_ct_st.st_ctime_ns)
+        self.assertEqual(st_ct, 200)
+        self.assertTrue(trig_ct)
+        self.assertLess(len(body_ct), int(hdrs_ct["content-length"]))
+
+        # Subtest C: Deterministic _stream_open_file() vstat() state machine boundaries
+        class _DummyHandler:
+            cfg = BUNDLE.ServerConfig(root=self.root, bind="127.0.0.1", port=0, chunk_size=4096)
+            connection = mock.Mock()
+            connection.fileno.return_value = 999
+
+            def __init__(self) -> None:
+                self.wfile = io.BytesIO()
+
+        real_fstat = os.fstat
+        vstat_p = self.root / "nc_vstat.bin"
+        vstat_p.write_bytes(bytes(range(256)) * 64)  # 16 KiB
+        with vstat_p.open("rb") as f_vs:
+            base_st = real_fstat(f_vs.fileno())
+            target_fd = f_vs.fileno()
+            vstat_cases = [
+                (
+                    "nlink_increase",
+                    [_ns_stat(base_st, st_nlink=base_st.st_nlink + 1, st_ctime_ns=base_st.st_ctime_ns + 1000)],
+                    0,
+                ),
+                (
+                    "post_replace_second_ctime_bump",
+                    [
+                        _ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 1000),
+                        _ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 2000),
+                    ],
+                    4096,
+                ),
+                (
+                    "nlink_decrease_plus_mtime_drift",
+                    [_ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 1000, st_mtime_ns=base_st.st_mtime_ns + 1000)],
+                    0,
+                ),
+                (
+                    "nlink_decrease_plus_size_drift",
+                    [_ns_stat(base_st, st_nlink=base_st.st_nlink - 1, st_ctime_ns=base_st.st_ctime_ns + 1000, st_size=base_st.st_size + 1)],
+                    0,
+                ),
+            ]
+            for label, seq, expected_written in vstat_cases:
+                idx_state = {"i": 0}
+
+                def _scripted_fstat(fd: int, _seq=seq, _idx=idx_state, _tfd=target_fd):
+                    if fd != _tfd:
+                        return real_fstat(fd)
+                    pos = min(_idx["i"], len(_seq) - 1)
+                    _idx["i"] += 1
+                    return _seq[pos]
+
+                dummy = _DummyHandler()
+                f_vs.seek(0)
+                with (
+                    mock.patch.object(os, "sendfile", side_effect=OSError("no sendfile")),
+                    mock.patch.object(os, "fstat", side_effect=_scripted_fstat),
+                ):
+                    with self.assertRaises(BUNDLE._HttpTransferModifiedError, msg=label):
+                        BUNDLE._HttpTransferMixin._stream_open_file(
+                            dummy, f_vs, 0, base_st.st_size, expected_st=base_st, expected_sha=None
+                        )
+                self.assertEqual(len(dummy.wfile.getvalue()), expected_written, label)
+                self.assertLess(len(dummy.wfile.getvalue()), base_st.st_size, label)
+
+        # Subtest D: Coarse-timestamp expected_sha retry loop (all 4 branches)
+        payload_16 = b"0123456789ABCDEF"
+        expected_sha = hashlib.sha256(payload_16).hexdigest()
+        cr_p = self.root / "coarse_retry.bin"
+        cr_p.write_bytes(payload_16)
+        cr_hl1 = self.root / "coarse_retry_hl1.bin"
+        cr_hl2 = self.root / "coarse_retry_hl2.bin"
+        cr_hl1.write_bytes(payload_16)
+        os.link(cr_hl1, cr_hl2)
+
+        with cr_p.open("rb") as f_cr, cr_hl1.open("rb") as f_hl:
+            st1 = real_fstat(f_cr.fileno())
+            st2 = real_fstat(f_hl.fileno())
+            retry_cases = [
+                (
+                    "single_nlink_decrement_retry_ok",
+                    f_cr,
+                    st1,
+                    [
+                        (expected_sha, _ns_stat(st1, st_nlink=st1.st_nlink - 1, st_ctime_ns=st1.st_ctime_ns + 1000), False),
+                        (expected_sha, _ns_stat(st1, st_nlink=st1.st_nlink - 1, st_ctime_ns=st1.st_ctime_ns + 1000), True),
+                    ],
+                    True,
+                    2,
+                ),
+                (
+                    "nlink_decrement_digest_mismatch_abort",
+                    f_cr,
+                    st1,
+                    [
+                        ("0" * 64, _ns_stat(st1, st_nlink=st1.st_nlink - 1, st_ctime_ns=st1.st_ctime_ns + 1000), False),
+                    ],
+                    False,
+                    1,
+                ),
+                (
+                    "double_nlink_decrement_bounded_abort",
+                    f_hl,
+                    st2,
+                    [
+                        (expected_sha, _ns_stat(st2, st_nlink=1, st_ctime_ns=st2.st_ctime_ns + 1000), False),
+                        (expected_sha, _ns_stat(st2, st_nlink=0, st_ctime_ns=st2.st_ctime_ns + 2000), False),
+                    ],
+                    False,
+                    2,
+                ),
+                (
+                    "unstable_without_nlink_decrement_abort",
+                    f_cr,
+                    st1,
+                    [
+                        (expected_sha, _ns_stat(st1, st_nlink=st1.st_nlink, st_ctime_ns=st1.st_ctime_ns + 1000), False),
+                    ],
+                    False,
+                    1,
+                ),
+            ]
+            for label, fh, exp_st, outcomes, should_succeed, expected_calls in retry_cases:
+                calls: list[int] = []
+
+                def _fake_sha(_fobj, chunk_size=512 * 1024, _outcomes=outcomes, _calls=calls):
+                    idx = len(_calls)
+                    _calls.append(idx)
+                    return _outcomes[idx]
+
+                dummy = _DummyHandler()
+                fh.seek(0)
+                with (
+                    mock.patch.object(os, "sendfile", side_effect=OSError("no sendfile")),
+                    mock.patch.object(BUNDLE, "compute_open_file_sha256", side_effect=_fake_sha),
+                ):
+                    if should_succeed:
+                        BUNDLE._HttpTransferMixin._stream_open_file(
+                            dummy, fh, 0, len(payload_16), expected_st=exp_st, expected_sha=expected_sha
+                        )
+                    else:
+                        with self.assertRaises(BUNDLE._HttpTransferModifiedError, msg=label):
+                            BUNDLE._HttpTransferMixin._stream_open_file(
+                                dummy, fh, 0, len(payload_16), expected_st=exp_st, expected_sha=expected_sha
+                            )
+                self.assertEqual(len(calls), expected_calls, label)
+                if should_succeed:
+                    self.assertEqual(dummy.wfile.getvalue(), payload_16, label)
+                else:
+                    self.assertEqual(dummy.wfile.getvalue(), payload_16[:15], label)
 
