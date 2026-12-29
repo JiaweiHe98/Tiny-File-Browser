@@ -121,16 +121,28 @@ class TransferAndArchiveTests(ServerCase):
         # Send truncated raw upload over raw TCP socket and close abruptly.
         dest_id = self._dir_id("/")
         sock = socket.create_connection((self.host, self.port), timeout=5)
-        req = (
-            "POST /_tfb/api/upload?path=/ HTTP/1.1\r\n"
-            f"Host: {self.host}:{self.port}\r\n"
-            "Content-Type: application/octet-stream\r\n"
-            "X-TFB-Filename: aborted.bin\r\n"
-            f"X-TFB-Dest-Id: {dest_id}\r\n"
-            "Content-Length: 100000\r\n\r\n"
-        ).encode("ascii") + (b"partial" * 50)
-        sock.sendall(req)
-        sock.close()
+        try:
+            req = (
+                "POST /_tfb/api/upload?path=/ HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "X-TFB-Filename: aborted.bin\r\n"
+                f"X-TFB-Dest-Id: {dest_id}\r\n"
+                "Content-Length: 100000\r\n\r\n"
+            ).encode("ascii") + (b"partial" * 50)
+            sock.sendall(req)
+
+            # A18: wait for the server worker to accept and create staging before aborting.
+            start_deadline = time.monotonic() + 5.0
+            staging_started = False
+            while time.monotonic() < start_deadline:
+                if self.server.active_transfers > 0 and any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()):
+                    staging_started = True
+                    break
+                time.sleep(0.01)
+            self.assertTrue(staging_started, "aborted upload worker did not begin staging within 5s")
+        finally:
+            sock.close()
 
         # A18: wait with a bounded deadline for the server worker to finish cleanup.
         deadline = time.monotonic() + 5.0
@@ -888,12 +900,17 @@ class TransferAndArchiveTests(ServerCase):
                 ).encode("ascii")
                 sock.sendall(req1)
                 raw = bytearray()
+                sent_second = False
                 while True:
-                    chunk = sock.recv(8192)
+                    try:
+                        chunk = sock.recv(8192)
+                    except (ConnectionResetError, BrokenPipeError):
+                        break
                     if not chunk:
                         break
                     raw.extend(chunk)
-                    if len(raw) > 2000 and b"\r\n\r\n" in raw:
+                    if not sent_second and len(raw) > 2000 and b"\r\n\r\n" in raw:
+                        sent_second = True
                         try:
                             sock.sendall(
                                 f"GET /_tfb/api/info HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
