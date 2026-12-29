@@ -6,13 +6,35 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 from .e2e_harness import E2EBaseCase
+
+
+def _wait_for_tmp_file(directory: Path, timeout: float = 5.0) -> Path:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        hits = [p for p in directory.iterdir() if p.name.startswith(".tfb-tmp-")]
+        if hits:
+            return hits[0]
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for staging file in {directory}")
+
+
+def _wait_no_tmp_file(directory: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(p.name.startswith(".tfb-tmp-") for p in directory.iterdir()):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"staging file still present in {directory}: {[p.name for p in directory.iterdir()]}")
 
 
 class E2ECrudUploadTests(E2EBaseCase):
@@ -1345,6 +1367,113 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual((beta / "mob_up.txt").read_bytes(), b"mobile-bytes")
         self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
 
+    def test_v225_wave2_e2e_c04_c08_xattr_save_and_active_upload_parent_guard(self) -> None:
+        root = self._make_temp_dir()
+        note = root / "xattr_note.txt"
+        note.write_text("initial-e2e-xattr", encoding="utf-8")
+        os.chmod(note, 0o640)
+        has_xattr = sys.platform.startswith("linux") and hasattr(os, "setxattr")
+        if has_xattr:
+            os.setxattr(note, "user.tfb_e2e", b"keep-xattr")
+        active_dir = root / "active_dir"
+        active_dir.mkdir()
 
+        srv = self._start_bundle_server(root)
 
+        # 1. Desktop Light (1280x800): Edit & Save preserves user.tfb_e2e xattr and mode 0o640
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.locator('.name-link[title="xattr_note.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "updated-e2e-xattr")
+        page.click("#preview-save-btn")
+        page.wait_for_function("() => document.querySelector('#preview-body pre.preview-code')?.textContent === 'updated-e2e-xattr'")
+        self.assertEqual(note.read_text(encoding="utf-8"), "updated-e2e-xattr")
+        self.assertEqual(note.stat().st_mode & 0o777, 0o640)
+        if has_xattr:
+            self.assertEqual(os.getxattr(note, "user.tfb_e2e"), b"keep-xattr")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
+        # 2. Fetch active_dir dir_id and open paused 2 MiB raw upload (first 1 MiB sent)
+        with urllib.request.urlopen(f"{srv.base_url}/_tfb/api/list?path=/", timeout=5) as resp:
+            list_data = json.loads(resp.read().decode("utf-8"))
+        active_ent = next(e for e in list_data["entries"] if e["name"] == "active_dir")
+        active_dir_id = str(active_ent["dir_id"])
+
+        half = b"P" * (1024 * 1024)
+        up_sock = socket.create_connection(("127.0.0.1", srv.port), timeout=10)
+        self.addCleanup(up_sock.close)
+        up_sock.sendall(
+            (
+                f"POST /_tfb/api/upload?path={quote('/active_dir', safe='/')}&conflict=rename HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"X-TFB-Action: 1\r\n"
+                f"X-TFB-Filename: uploaded.bin\r\n"
+                f"X-TFB-Dest-Id: {active_dir_id}\r\n"
+                f"Content-Type: application/octet-stream\r\n"
+                f"Content-Length: {len(half) * 2}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            + half
+        )
+        _wait_for_tmp_file(active_dir)
+
+        # 3. Mobile 360x740 Dark + reduced-motion: zero overflow + Rename blocked with 409 active_upload_in_parent
+        mob = self._open_page(
+            viewport=(360, 740),
+            color_scheme="dark",
+            reduced_motion="reduce",
+            expected_http_error_statuses=(409,),
+        )
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click('button[aria-label="Actions for active_dir"]')
+        mob.locator('#row-menu .menu-item:has-text("Rename")').click()
+        mob.wait_for_selector("#prompt-dialog[open]")
+        mob.fill("#prompt-input", "renamed_active")
+        with mob.expect_response(lambda r: "/_tfb/api/rename" in r.url) as rn_resp:
+            mob.click("#prompt-submit-btn")
+        self.assertEqual(rn_resp.value.status, 409)
+        rn_json = rn_resp.value.json()
+        self.assertEqual(rn_json.get("code"), "active_upload_in_parent", rn_json)
+        mob.wait_for_selector("#toast-container .toast:has-text('upload is active inside it')")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        self.assertTrue(active_dir.is_dir())
+        self.assertFalse((root / "renamed_active").exists())
+
+        # Finish paused upload -> 200 and exact 2 MiB file
+        up_sock.sendall(half)
+        raw_resp = bytearray()
+        while True:
+            chunk = up_sock.recv(65536)
+            if not chunk:
+                break
+            raw_resp.extend(chunk)
+        up_sock.close()
+        self.assertIn(b" 200 ", bytes(raw_resp).split(b"\r\n", 1)[0])
+        self.assertEqual((active_dir / "uploaded.bin").stat().st_size, len(half) * 2)
+        _wait_no_tmp_file(active_dir)
+
+        # 4. --read-only server hides write actions while POST /_tfb/api/archive succeeds (200)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.click('button[aria-label="Actions for active_dir"]')
+        ro_menu = ro_page.locator("#row-menu").text_content() or ""
+        for forbidden in ("Rename", "Move...", "Copy...", "Delete"):
+            self.assertNotIn(forbidden, ro_menu)
+        req = urllib.request.Request(
+            f"{ro_srv.base_url}/_tfb/api/archive",
+            data=json.dumps({"paths": ["/active_dir"], "format": "zip"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-TFB-Action": "1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as arc_resp:
+            self.assertEqual(arc_resp.status, 200)
+            arc_bytes = arc_resp.read()
+        self.assertTrue(arc_bytes.startswith(b"PK"))

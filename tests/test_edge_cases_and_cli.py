@@ -311,6 +311,56 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 BUNDLE.resolve_browse_path(root, "/p.txt", encoded=False),
             )
 
+    def test_v225_wave2_dev_vs_bundle_parity(self) -> None:
+        from tfb import fs as tfb_fs
+
+        exc_names = (
+            "NoClobberUnsupportedError",
+            "SecondaryDataUnsupportedError",
+            "CopyCoherenceError",
+            "CrossDevicePartialMoveError",
+        )
+        fn_names = (
+            "register_staging_inode",
+            "open_dir_fd",
+            "unlink_staging_by_dir_fd",
+            "track_active_upload_ancestors",
+            "release_active_upload_ancestors",
+            "has_active_upload_in_dir",
+            "close_fd_quiet",
+            "rename_dir_no_clobber",
+            "read_secondary_data",
+            "write_and_verify_secondary_data",
+            "copy_file_verified",
+            "move_entry_exdev_verified",
+        )
+        for name in exc_names:
+            self.assertTrue(issubclass(getattr(tfb_fs, name), OSError), f"tfb.fs missing {name}")
+            self.assertTrue(issubclass(getattr(BUNDLE, name), OSError), f"BUNDLE missing {name}")
+        for name in fn_names:
+            self.assertTrue(callable(getattr(tfb_fs, name, None)), f"tfb.fs missing {name}")
+            self.assertTrue(callable(getattr(BUNDLE, name, None)), f"BUNDLE missing {name}")
+
+        # Verify behavioral parity on CrossDevicePartialMoveError.retained_sources and SecondaryDataUnsupportedError.failed_attrs
+        e_dev = tfb_fs.CrossDevicePartialMoveError(Path("/a"), Path("/b"), "drift", retained_sources=["/a/late"])
+        e_bun = BUNDLE.CrossDevicePartialMoveError(Path("/a"), Path("/b"), "drift", retained_sources=["/a/late"])
+        self.assertEqual(e_dev.retained_sources, e_bun.retained_sources)
+
+        s_dev = tfb_fs.SecondaryDataUnsupportedError(Path("/a"), ["user.k"])
+        s_bun = BUNDLE.SecondaryDataUnsupportedError(Path("/a"), ["user.k"])
+        self.assertEqual(s_dev.failed_attrs, s_bun.failed_attrs)
+        self.assertEqual(s_dev.errno, s_bun.errno)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            f = root / "parity_w2.txt"
+            f.write_bytes(b"wave2-parity")
+            sym = root / "parity_sym"
+            sym.symlink_to(f)
+            self.assertEqual(tfb_fs.read_secondary_data(f), BUNDLE.read_secondary_data(f))
+            self.assertIsNone(tfb_fs._fs_read_rsrc_fork(sym))
+            self.assertIsNone(BUNDLE._fs_read_rsrc_fork(sym))
+
     def test_v224_wave1d_dev_vs_bundle_strict_428_and_backslash_parity(self) -> None:
         import http.client
         from tfb import config as tfb_config
