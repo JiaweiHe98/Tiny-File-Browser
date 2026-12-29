@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import threading
@@ -525,8 +526,7 @@ class E2EViewsDndTests(E2EBaseCase):
         # Dragging a different unselected item while batch_1.txt is selected preserves selection
         page.locator('input[aria-label="Select batch_1.txt"]').click()
         (root / "solo_card.txt").write_text("card drag\n", encoding="utf-8")
-        page.click("#refresh-btn")
-        page.wait_for_selector('tr[data-path="/solo_card.txt"]')
+        page.wait_for_selector('tr[data-path="/solo_card.txt"]', timeout=5000)
         page.click("#view-card-btn")
         page.wait_for_selector('.file-card[data-path="/solo_card.txt"] .card-snippet-pre')
         page.evaluate(
@@ -1336,5 +1336,196 @@ class E2EViewsDndTests(E2EBaseCase):
             f"WS watch_status reverted badge after crossing >2,000 entries: label={page.locator('#sync-status .sync-label').text_content()!r}, cls={page.locator('#sync-status').get_attribute('class')!r}",
         )
         self.assertEqual(page.locator("#sync-status .sync-label").text_content(), "Uncertain")
+
+    def test_v225_wave1b_c05_c07_picker_and_dnd_source_and_dest_replacement(self) -> None:
+        root = self._make_temp_dir()
+        for fname in ("src_pick.txt", "src_dnd.txt", "m1.txt", "c1.txt", "drow.txt"):
+            (root / fname).write_text(fname + "\n", encoding="utf-8")
+        for dname in ("dest", "dest_m", "dest_c", "dest_row"):
+            (root / dname).mkdir()
+        aside = root / ".aside"
+        aside.mkdir()
+        (root / "parent_crumb" / "child_c").mkdir(parents=True)
+        (root / "parent_crumb" / "child_c" / "bc.txt").write_text("crumb-move\n", encoding="utf-8")
+        (aside / "rep_crumb" / "child_c").mkdir(parents=True)
+        (root / "parent_back" / "child_b").mkdir(parents=True)
+        (root / "parent_back" / "child_b" / "bb.txt").write_text("back-move\n", encoding="utf-8")
+        (aside / "rep_back" / "child_b").mkdir(parents=True)
+        big_coarse = root / "big_coarse.bin"
+        big_coarse.write_bytes(b"C" * (2 * 1024 * 1024 + 64))
+
+        srv = self._start_bundle_server(root)
+        # Replacing an ancestor of the watched directory emits external_removed, so
+        # recoverDeletedDirectory() may probe the swapped ancestor (404) before recovering.
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(404, 409))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _dispatch_drag(src_sel: str, dst_sel: str, *, copy: bool = False) -> None:
+            page.evaluate(
+                """([srcSel, dstSel, altKey]) => {
+                    const src = document.querySelector(srcSel);
+                    const dst = document.querySelector(dstSel);
+                    if (!src || !dst) throw new Error("missing drag node: " + srcSel + " -> " + dstSel);
+                    const dt = new DataTransfer();
+                    src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt, altKey }));
+                    dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey }));
+                    dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, altKey }));
+                    src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+                }""",
+                [src_sel, dst_sel, copy],
+            )
+
+        def _open_row_action(name: str, label: str) -> None:
+            page.evaluate(
+                """(n) => {
+                    const b = document.querySelector('button[aria-label="Actions for ' + n + '"]');
+                    if (b) b.scrollIntoView({ block: 'center' });
+                }""",
+                name,
+            )
+            self._wait_raf(page, 2)
+            page.click(f'button[aria-label="Actions for {name}"]')
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator(f'#row-menu .menu-item:has-text("{label}")').click()
+
+        # C05: Picker Copy rejects file->dir source replacement
+        _open_row_action("src_pick.txt", "Copy...")
+        page.wait_for_selector("#picker-dialog[open]")
+        page.locator('.picker-row[data-path="/dest"]').click()
+        (root / "src_pick.txt").unlink()
+        (root / "src_pick.txt").mkdir()
+        (root / "src_pick.txt" / "secret.txt").write_text("keep-pick", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/copy" in r.url) as cp_resp:
+            page.click("#picker-submit-btn")
+        cp_req_body = json.loads(cp_resp.value.request.post_data or "{}")
+        self.assertIn("expected", cp_req_body)
+        self.assertIn("expected_dest_id", cp_req_body)
+        self.assertEqual(cp_resp.value.status, 409)
+        self.assertFalse((root / "dest" / "src_pick.txt").exists())
+        self.assertEqual((root / "src_pick.txt" / "secret.txt").read_text(encoding="utf-8"), "keep-pick")
+        page.click("#picker-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+        page.wait_for_selector('tr[data-path="/src_pick.txt"] .icon-dir')
+
+        # C05: DnD Copy rejects file->dir source replacement
+        (root / "src_dnd.txt").unlink()
+        (root / "src_dnd.txt").mkdir()
+        (root / "src_dnd.txt" / "secret.txt").write_text("keep-dnd", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/copy" in r.url) as dnd_cp_resp:
+            _dispatch_drag('tr[data-path="/src_dnd.txt"]', 'tr[data-drop-dir="/dest"]', copy=True)
+        self.assertEqual(dnd_cp_resp.value.status, 409)
+        self.assertFalse((root / "dest" / "src_dnd.txt").exists())
+        self.assertEqual((root / "src_dnd.txt" / "secret.txt").read_text(encoding="utf-8"), "keep-dnd")
+        page.wait_for_selector('tr[data-path="/src_dnd.txt"] .icon-dir')
+
+        # C07: Picker Move rejects destination replacement
+        _open_row_action("m1.txt", "Move...")
+        page.wait_for_selector("#picker-dialog[open]")
+        page.locator('.picker-row[data-path="/dest_m"]').click()
+        (root / "dest_m").rename(aside / "dest_m_old")
+        (root / "dest_m").mkdir()
+        with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as mv_resp:
+            page.click("#picker-submit-btn")
+        self.assertIn("expected_dest_id", json.loads(mv_resp.value.request.post_data or "{}"))
+        self.assertEqual(mv_resp.value.status, 409)
+        self.assertEqual(mv_resp.value.json().get("code"), "dest_changed")
+        self.assertTrue((root / "m1.txt").is_file())
+        self.assertEqual(list((root / "dest_m").iterdir()), [])
+        page.click("#picker-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+
+        # C07: Picker Copy rejects destination replacement
+        _open_row_action("c1.txt", "Copy...")
+        page.wait_for_selector("#picker-dialog[open]")
+        page.locator('.picker-row[data-path="/dest_c"]').click()
+        (root / "dest_c").rename(aside / "dest_c_old")
+        (root / "dest_c").mkdir()
+        with page.expect_response(lambda r: "/_tfb/api/copy" in r.url) as cp_d_resp:
+            page.click("#picker-submit-btn")
+        self.assertEqual(cp_d_resp.value.status, 409)
+        self.assertEqual(cp_d_resp.value.json().get("code"), "dest_changed")
+        self.assertEqual(list((root / "dest_c").iterdir()), [])
+        page.click("#picker-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+
+        # C07: DnD Move onto folder row rejects destination replacement
+        self.assertTrue(page.locator('tr[data-drop-dir="/dest_row"]').get_attribute("data-drop-dir-id"))
+        (root / "dest_row").rename(aside / "dest_row_old")
+        (root / "dest_row").mkdir()
+        with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as drow_resp:
+            _dispatch_drag('tr[data-path="/drow.txt"]', 'tr[data-drop-dir="/dest_row"]')
+        self.assertEqual(drow_resp.value.status, 409)
+        self.assertEqual(drow_resp.value.json().get("code"), "dest_changed")
+        self.assertTrue((root / "drow.txt").is_file())
+        self.assertEqual(list((root / "dest_row").iterdir()), [])
+
+        # C07: DnD Move onto breadcrumb rejects destination replacement
+        page.goto(f"{srv.base_url}/parent_crumb/child_c", wait_until="networkidle")
+        self._wait_ready(page)
+        self.assertTrue(page.locator('.crumb-item[data-drop-dir="/parent_crumb"]').get_attribute("data-drop-dir-id"))
+        (root / "parent_crumb").rename(aside / "parent_crumb_old")
+        (aside / "rep_crumb").rename(root / "parent_crumb")
+        with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as cr_resp:
+            _dispatch_drag('tr[data-path="/parent_crumb/child_c/bc.txt"]', '.crumb-item[data-drop-dir="/parent_crumb"]')
+        self.assertEqual(cr_resp.value.status, 409)
+        self.assertEqual(cr_resp.value.json().get("code"), "dest_changed")
+        self.assertTrue((aside / "parent_crumb_old" / "child_c" / "bc.txt").is_file())
+        self.assertFalse((root / "parent_crumb" / "bc.txt").exists())
+
+        # C07: DnD Move onto #back-btn rejects destination replacement
+        page.goto(f"{srv.base_url}/parent_back/child_b", wait_until="networkidle")
+        self._wait_ready(page)
+        self.assertEqual(page.locator("#back-btn").get_attribute("data-drop-dir"), "/parent_back")
+        self.assertTrue(page.locator("#back-btn").get_attribute("data-drop-dir-id"))
+        (root / "parent_back").rename(aside / "parent_back_old")
+        (aside / "rep_back").rename(root / "parent_back")
+        with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as bk_resp:
+            _dispatch_drag('tr[data-path="/parent_back/child_b/bb.txt"]', "#back-btn")
+        self.assertEqual(bk_resp.value.status, 409)
+        self.assertEqual(bk_resp.value.json().get("code"), "dest_changed")
+        self.assertTrue((aside / "parent_back_old" / "child_b" / "bb.txt").is_file())
+        self.assertFalse((root / "parent_back" / "bb.txt").exists())
+
+        # Coarse-timestamp > 2 MiB UI preflight fetches /_tfb/api/checksum before Rename & Delete
+        def _flag_coarse(route) -> None:
+            resp = route.fetch()
+            data = json.loads(resp.text())
+            for ent in data.get("entries", []):
+                if ent.get("name") in ("big_coarse.bin", "big_coarse_renamed.bin"):
+                    ent["coarse_timestamp"] = True
+            hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-encoding", "content-length")}
+            route.fulfill(
+                status=resp.status,
+                headers=hdrs,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps(data),
+            )
+
+        checksum_reqs: list[str] = []
+        page.on("request", lambda req: checksum_reqs.append(req.url) if "/_tfb/api/checksum" in req.url else None)
+        page.route("**/_tfb/api/list*", _flag_coarse)
+        try:
+            page.goto(f"{srv.base_url}/", wait_until="networkidle")
+            self._wait_ready(page)
+            _open_row_action("big_coarse.bin", "Rename")
+            page.wait_for_selector("#prompt-dialog[open]")
+            self.assertTrue(any("big_coarse.bin" in u for u in checksum_reqs), f"checksum_reqs={checksum_reqs}")
+            page.fill("#prompt-input", "big_coarse_renamed.bin")
+            with page.expect_response(lambda r: "/_tfb/api/rename" in r.url) as rn_resp:
+                page.click("#prompt-submit-btn")
+            self.assertEqual(rn_resp.value.status, 200)
+            rn_body = json.loads(rn_resp.value.request.post_data or "{}")
+            self.assertEqual(str(rn_body.get("expected_rev", "")).count(":"), 7, rn_body)
+
+            page.wait_for_selector('tr[data-path="/big_coarse_renamed.bin"]')
+            checksum_reqs.clear()
+            _open_row_action("big_coarse_renamed.bin", "Delete")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertTrue(any("big_coarse_renamed.bin" in u for u in checksum_reqs), f"checksum_reqs={checksum_reqs}")
+            page.click("#confirm-cancel-btn")
+        finally:
+            page.unroute("**/_tfb/api/list*", _flag_coarse)
+
 
 

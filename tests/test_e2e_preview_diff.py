@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 from urllib.parse import quote
 
 from .e2e_harness import E2EBaseCase, _is_allowed_browser_request_url
@@ -1800,6 +1801,259 @@ class E2EPreviewDiffTests(E2EBaseCase):
         resp = resp_info.value
         self.assertEqual(resp.status, 200, f"unchanged >1 MB gap expansion returned HTTP {resp.status}")
         self.assertTrue(page.locator("#diff-stale-banner").is_hidden())
+
+    def test_v225_wave1b_a06_queued_save_snapshot_via_delayed_proxy(self) -> None:
+        root = self._make_temp_dir()
+        draft = root / "draft.txt"
+        draft.write_text("init\n", encoding="utf-8")
+        other = root / "other.txt"
+        other.write_text("other\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _save_contents_since(start_idx: int) -> list[str]:
+            items: list[str] = []
+            for entry in proxy.log[start_idx:]:
+                if entry["method"] == "POST" and str(entry["path"]).startswith("/_tfb/api/save"):
+                    payload = json.loads(bytes(entry["req_body"]).decode("utf-8"))
+                    items.append(str(payload.get("content", "")))
+            return items
+
+        def _open_edit(name: str) -> None:
+            page.locator(f'.name-link[title="{name}"]').dblclick()
+            page.wait_for_selector("#preview-dialog[open]")
+            page.wait_for_selector("#preview-edit-btn:not([hidden])")
+            page.click("#preview-edit-btn")
+            page.wait_for_selector("#preview-editor-textarea")
+
+        # Sub-scenario 1: save A (held in flight), queue B, type C unsaved -> saves [A, B], C stays dirty
+        s1_hit = threading.Event()
+        s1_release = threading.Event()
+        s2_hit = threading.Event()
+
+        def _hook_s1(method, target, req_body, status, resp_body) -> None:
+            body = json.loads(req_body.decode("utf-8"))
+            if body.get("content") == "A":
+                s1_hit.set()
+                s1_release.wait(timeout=10.0)
+            elif body.get("content") == "B":
+                s2_hit.set()
+
+        log_s1 = len(proxy.log)
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hook_s1)
+        _open_edit("draft.txt")
+        page.fill("#preview-editor-textarea", "A")
+        page.keyboard.press("Control+s")
+        self.assertTrue(s1_hit.wait(timeout=5.0), "save A did not reach proxy")
+        page.fill("#preview-editor-textarea", "B")
+        page.keyboard.press("Control+s")
+        page.fill("#preview-editor-textarea", "C")
+        s1_release.set()
+        self.assertTrue(s2_hit.wait(timeout=5.0), "queued save B did not reach proxy")
+        page.wait_for_selector('#toast-container .toast:has-text("newer edits remain unsaved")', timeout=5000)
+        self.assertEqual(_save_contents_since(log_s1), ["A", "B"])
+        self.assertEqual(draft.read_text(encoding="utf-8"), "B")
+        self.assertTrue(page.locator("#preview-editor-textarea").is_visible())
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "C")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
+
+        # Sub-scenario 2: undo back to in-flight A2 clears queued B2 and exits edit cleanly
+        proxy.clear_rules()
+        a2_hit = threading.Event()
+        a2_release = threading.Event()
+
+        def _hook_s2(method, target, req_body, status, resp_body) -> None:
+            body = json.loads(req_body.decode("utf-8"))
+            if body.get("content") == "A2":
+                a2_hit.set()
+                a2_release.wait(timeout=10.0)
+
+        log_s2 = len(proxy.log)
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hook_s2)
+        page.fill("#preview-editor-textarea", "A2")
+        page.keyboard.press("Control+s")
+        self.assertTrue(a2_hit.wait(timeout=5.0), "save A2 did not reach proxy")
+        page.fill("#preview-editor-textarea", "B2")
+        page.keyboard.press("Control+s")
+        page.fill("#preview-editor-textarea", "A2")
+        page.keyboard.press("Control+s")
+        a2_release.set()
+        page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
+        self.assertEqual(_save_contents_since(log_s2), ["A2"])
+        self.assertEqual(draft.read_text(encoding="utf-8"), "A2")
+
+        # Sub-scenario 3: Save & close while D1 is in flight queues D2 and closes after D2 commits
+        proxy.clear_rules()
+        d1_hit = threading.Event()
+        d1_release = threading.Event()
+        d2_hit = threading.Event()
+
+        def _hook_s3(method, target, req_body, status, resp_body) -> None:
+            body = json.loads(req_body.decode("utf-8"))
+            if body.get("content") == "D1":
+                d1_hit.set()
+                d1_release.wait(timeout=10.0)
+            elif body.get("content") == "D2":
+                d2_hit.set()
+
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hook_s3)
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        page.fill("#preview-editor-textarea", "D1")
+        page.keyboard.press("Control+s")
+        self.assertTrue(d1_hit.wait(timeout=5.0), "save D1 did not reach proxy")
+        page.fill("#preview-editor-textarea", "D2")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("Save in progress", page.locator("#confirm-title").text_content() or "")
+        page.click("#confirm-submit-btn")
+        d1_release.set()
+        self.assertTrue(d2_hit.wait(timeout=5.0), "queued save D2 did not reach proxy")
+        page.wait_for_selector("#preview-dialog", state="hidden", timeout=5000)
+        self.assertEqual(draft.read_text(encoding="utf-8"), "D2")
+
+        # Sub-scenario 4: 409 conflict on queued E2 preserves newer unsaved E3
+        proxy.clear_rules()
+        e1_hit = threading.Event()
+        e1_release = threading.Event()
+        e2_hit = threading.Event()
+
+        def _hook_s4(method, target, req_body, status, resp_body) -> None:
+            body = json.loads(req_body.decode("utf-8"))
+            if body.get("content") == "E1":
+                e1_hit.set()
+                e1_release.wait(timeout=10.0)
+            elif body.get("content") == "E2":
+                e2_hit.set()
+
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hook_s4)
+        _open_edit("draft.txt")
+        page.fill("#preview-editor-textarea", "E1")
+        page.keyboard.press("Control+s")
+        self.assertTrue(e1_hit.wait(timeout=5.0), "save E1 did not reach proxy")
+        page.fill("#preview-editor-textarea", "E2")
+        page.keyboard.press("Control+s")
+        page.fill("#preview-editor-textarea", "E3")
+        draft.write_text("EXTERNAL", encoding="utf-8")
+        e1_release.set()
+        self.assertTrue(e2_hit.wait(timeout=5.0), "queued save E2 did not reach proxy")
+        page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
+        self.assertIn("File changed on disk", page.locator("#confirm-title").text_content() or "")
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "E3")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
+        self.assertEqual(draft.read_text(encoding="utf-8"), "EXTERNAL")
+
+        # Sub-scenario 5: Discard while delayed F1 save is in flight stays isolated across sessions
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        proxy.clear_rules()
+        f1_hit = threading.Event()
+        f1_release = threading.Event()
+
+        def _hook_s5(method, target, req_body, status, resp_body) -> None:
+            body = json.loads(req_body.decode("utf-8"))
+            if body.get("content") == "F1":
+                f1_hit.set()
+                f1_release.wait(timeout=10.0)
+
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hook_s5)
+        _open_edit("other.txt")
+        page.fill("#preview-editor-textarea", "F1")
+        page.keyboard.press("Control+s")
+        self.assertTrue(f1_hit.wait(timeout=5.0), "save F1 did not reach proxy")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+        f1_release.set()
+        self.assertEqual(other.read_text(encoding="utf-8"), "F1")
+
+        page.locator('.name-link[title="draft.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open]")
+        page.wait_for_selector("#preview-body pre.preview-code")
+        self.assertEqual(page.locator("#preview-body pre.preview-code").text_content(), "EXTERNAL")
+        self.assertEqual(proxy.hook_errors, [])
+
+    def test_v225_wave1b_a10_failed_conflict_reload_404_preserves_draft(self) -> None:
+        root = self._make_temp_dir()
+        notes = root / "notes.txt"
+        notes.write_text("v1\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+
+        page = self._open_page(viewport=(1280, 800), color_scheme="dark", expected_http_error_statuses=(404, 409))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.locator('.name-link[title="notes.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open]")
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        page.fill("#preview-editor-textarea", "my precious draft\n")
+
+        notes.write_text("external v2\n", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("File changed on disk", page.locator("#confirm-title").text_content() or "")
+
+        moved = root / "notes_moved.txt"
+        notes.rename(moved)
+        with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 404):
+            page.click("#confirm-alt-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        self.assertTrue(page.locator("#preview-editor-textarea").is_visible())
+        self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "my precious draft\n")
+        self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
+        notice_txt = page.locator("#preview-notice").text_content() or ""
+        self.assertTrue(page.locator("#preview-notice").is_visible())
+        self.assertIn("draft is preserved", notice_txt)
+        self.assertGreater(page.locator("#preview-dialog #toast-container.in-modal").count(), 0)
+
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 404):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("File no longer exists on disk", page.locator("#confirm-title").text_content() or "")
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200):
+            page.click("#confirm-submit-btn")
+        page.wait_for_selector('#toast-container .toast:has-text("Saved draft copy")')
+        self.assertEqual((root / "notes (conflict copy).txt").read_text(encoding="utf-8"), "my precious draft\n")
+
+        # Mobile 360x640 dark mode + reduced motion check with conflict dialog open
+        mob = self._open_page(
+            viewport=(360, 640),
+            color_scheme="dark",
+            reduced_motion="reduce",
+            expected_http_error_statuses=(404, 409),
+        )
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('.name-link[title="notes_moved.txt"]').dblclick()
+        mob.wait_for_selector("#preview-dialog[open]")
+        mob.wait_for_selector("#preview-edit-btn:not([hidden])")
+        mob.click("#preview-edit-btn")
+        mob.wait_for_selector("#preview-editor-textarea")
+        mob.fill("#preview-editor-textarea", "mobile draft\n")
+        moved.write_text("mobile external\n", encoding="utf-8")
+        with mob.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            mob.click("#preview-save-btn")
+        mob.wait_for_selector("#confirm-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        box = mob.locator("#confirm-dialog").bounding_box()
+        self.assertIsNotNone(box)
+        assert box is not None
+        self.assertGreaterEqual(box["x"], -1)
+        self.assertLessEqual(box["x"] + box["width"], 361)
+
 
 
 

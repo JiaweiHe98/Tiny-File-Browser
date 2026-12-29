@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -997,5 +1001,245 @@ class E2ECrudUploadTests(E2EBaseCase):
         label = page.locator("#upload-label").text_content() or ""
         self.assertIn("1 empty folder", label)
         self.assertIn("1 failed", label)
+
+    def test_v225_wave1b_a09_queued_upload_dest_changed_via_delayed_proxy(self) -> None:
+        root = self._make_temp_dir()
+        dest_d = root / "d"
+        dest_d.mkdir()
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+
+        lock = threading.Lock()
+        state = {"seen_ok": 0}
+        b_arrived = threading.Barrier(2, timeout=10.0)
+        b_swapped = threading.Barrier(2, timeout=10.0)
+
+        def _hook_swap(method, target, req_body, status, resp_body) -> None:
+            if status != 200:
+                return
+            with lock:
+                if state["seen_ok"] >= 2:
+                    return
+                idx = state["seen_ok"]
+                state["seen_ok"] += 1
+            b_arrived.wait()
+            if idx == 0:
+                dest_d.rename(root / "orig")
+                dest_d.mkdir()
+            b_swapped.wait()
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_hook_swap)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        page.goto(f"{proxy.base_url}/d", wait_until="networkidle")
+        self._wait_ready(page)
+
+        payloads = [
+            {"name": f"f{i}.txt", "mimeType": "text/plain", "buffer": f"file-{i}".encode("utf-8")}
+            for i in range(1, 5)
+        ]
+        page.set_input_files("#file-input", payloads)
+        page.wait_for_selector('#upload-status[data-state="error"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+
+        self.assertEqual(proxy.hook_errors, [])
+        self.assertEqual(sorted(p.name for p in (root / "orig").iterdir()), ["f1.txt", "f2.txt"])
+        self.assertEqual(list(dest_d.iterdir()), [])
+
+        label = page.locator("#upload-label").text_content() or ""
+        self.assertNotIn("4 uploaded", label)
+        self.assertIn("2 uploaded", label)
+        self.assertIn("2 failed", label)
+
+        rows = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                name: li.children[0]?.textContent || '',
+                status: li.children[1]?.textContent || '',
+                cls: li.children[1]?.className || '',
+            }))"""
+        )
+        by_name = {r["name"]: r for r in rows}
+        for stopped_name in ("f3.txt", "f4.txt"):
+            self.assertEqual(by_name[stopped_name]["cls"], "status-err", f"rows={rows}")
+            self.assertTrue(
+                ("Stopped (destination changed)" in by_name[stopped_name]["status"])
+                or ("destination folder changed" in by_name[stopped_name]["status"]),
+                f"unexpected status for {stopped_name}: {by_name[stopped_name]}",
+            )
+
+    def test_v225_wave1b_c03_copy_curl_command_and_real_curl_execution(self) -> None:
+        curl_bin = shutil.which("curl")
+        sh_bin = shutil.which("sh")
+        self.assertIsNotNone(curl_bin, "curl binary is required for C03 E2E execution")
+        self.assertIsNotNone(sh_bin, "sh binary is required for C03 E2E execution")
+
+        root = self._make_temp_dir()
+        fname = "hello 'world' file.txt"
+        content = (b"0123456789abcdef" * 1024)  # 16 KiB
+        (root / fname).write_bytes(content)
+        srv = self._start_bundle_server(root)
+
+        page = self._open_page(viewport=(1280, 800))
+        page.add_init_script(
+            """(() => {
+                window.__copiedCurl = "";
+                const stub = { writeText: (t) => { window.__copiedCurl = String(t); return Promise.resolve(); } };
+                try {
+                    Object.defineProperty(navigator, "clipboard", { value: stub, configurable: true });
+                } catch (_) {
+                    navigator.clipboard.writeText = stub.writeText;
+                }
+            })();"""
+        )
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.locator(f'button[aria-label="Actions for {fname}"]').click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu .menu-item:has-text("Copy curl command")').click()
+        page.wait_for_function("() => Boolean(window.__copiedCurl)")
+        cmd = str(page.evaluate("() => window.__copiedCurl"))
+        self.assertNotIn("-C -", cmd)
+        self.assertIn("mktemp", cmd)
+        self.assertIn("curl -fL -o", cmd)
+
+        clean_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        clean_env["NO_PROXY"] = "127.0.0.1,localhost"
+
+        clean_dir = self._make_temp_dir()
+        res_ok = subprocess.run([sh_bin, "-c", cmd], cwd=str(clean_dir), env=clean_env, capture_output=True, timeout=15, check=False)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr.decode("utf-8", "replace"))
+        self.assertEqual((clean_dir / fname).read_bytes(), content)
+        self.assertEqual([p.name for p in clean_dir.iterdir()], [fname])
+
+        existing_dir = self._make_temp_dir()
+        existing_bytes = b"Z" * len(content)
+        (existing_dir / fname).write_bytes(existing_bytes)
+        res_ref = subprocess.run([sh_bin, "-c", cmd], cwd=str(existing_dir), env=clean_env, capture_output=True, timeout=15, check=False)
+        self.assertNotEqual(res_ref.returncode, 0)
+        self.assertEqual((existing_dir / fname).read_bytes(), existing_bytes)
+        self.assertEqual([p.name for p in existing_dir.iterdir()], [fname])
+
+    def test_v225_wave1b_a13_a16_delete_scope_hint_and_whitespace_prompts(self) -> None:
+        root = self._make_temp_dir()
+        (root / "sub_a").mkdir()
+        (root / "f1.txt").write_text("one\n", encoding="utf-8")
+        (root / "f2.txt").write_text("two\n", encoding="utf-8")
+        os.symlink("sub_a", root / "link_dir")
+        srv = self._start_bundle_server(root)
+
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(400,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _open_row_action(name: str, label: str) -> None:
+            page.locator(f'button[aria-label="Actions for {name}"]').click()
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator(f'#row-menu .menu-item:has-text("{label}")').click()
+
+        # A13: recursive delete scope disclosure matrix
+        _open_row_action("sub_a", "Delete")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("recursively, including all descendants present at execution time", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+
+        _open_row_action("f1.txt", "Delete")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertNotIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+
+        _open_row_action("link_dir", "Delete")
+        page.wait_for_selector("#confirm-dialog[open]")
+        hint_sym = page.locator("#confirm-hint").text_content() or ""
+        self.assertIn("Only the symlink is removed", hint_sym)
+        self.assertNotIn("recursively", hint_sym)
+        page.click("#confirm-cancel-btn")
+
+        page.locator('input[aria-label="Select f1.txt"]').click()
+        page.locator('input[aria-label="Select f2.txt"]').click()
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertNotIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+
+        page.locator('input[aria-label="Select f2.txt"]').click()
+        page.locator('input[aria-label="Select sub_a"]').click()
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("recursively, including all descendants present at execution time", page.locator("#confirm-hint").text_content() or "")
+        page.click("#confirm-cancel-btn")
+        page.keyboard.press("Escape")
+
+        # A16: New Folder, Rename, and Picker inline mkdir send literal whitespace without .trim()
+        page.click("#new-folder-btn")
+        page.wait_for_selector("#prompt-dialog[open]")
+        page.fill("#prompt-input", " padded ")
+        with page.expect_response(lambda r: "/_tfb/api/mkdir" in r.url) as mk_resp:
+            page.click("#prompt-submit-btn")
+        self.assertEqual(mk_resp.value.status, 400)
+        self.assertEqual(json.loads(mk_resp.value.request.post_data or "{}").get("name"), " padded ")
+        self.assertFalse((root / "padded").exists())
+        self.assertFalse((root / " padded ").exists())
+
+        _open_row_action("f1.txt", "Rename")
+        page.wait_for_selector("#prompt-dialog[open]")
+        page.fill("#prompt-input", " padded.txt ")
+        with page.expect_response(lambda r: "/_tfb/api/rename" in r.url) as rn_resp:
+            page.click("#prompt-submit-btn")
+        self.assertEqual(rn_resp.value.status, 400)
+        self.assertEqual(json.loads(rn_resp.value.request.post_data or "{}").get("new_name"), " padded.txt ")
+        self.assertTrue((root / "f1.txt").exists())
+        self.assertFalse((root / "padded.txt").exists())
+
+        _open_row_action("f1.txt", "Move...")
+        page.wait_for_selector("#picker-dialog[open]")
+        page.click("#picker-mkdir-btn")
+        page.wait_for_selector("#picker-mkdir-form:not([hidden])")
+        page.fill("#picker-mkdir-input", " subpad ")
+        with page.expect_response(lambda r: "/_tfb/api/mkdir" in r.url) as pm_resp:
+            page.click("#picker-mkdir-submit")
+        self.assertEqual(pm_resp.value.status, 400)
+        self.assertEqual(json.loads(pm_resp.value.request.post_data or "{}").get("name"), " subpad ")
+        self.assertTrue(page.locator("#picker-status").is_visible())
+        self.assertFalse((root / "subpad").exists())
+        page.click("#picker-cancel-btn")
+
+        # Mobile 360x640 dark mode + reduced motion zero horizontal overflow
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('button[aria-label="Actions for sub_a"]').click()
+        mob.locator('#row-menu .menu-item:has-text("Delete")').click()
+        mob.wait_for_selector("#confirm-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        mob.click("#confirm-cancel-btn")
+        mob.click("#new-folder-btn")
+        mob.wait_for_selector("#prompt-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+        # --read-only creates zero probe files during list, search, preview, and diff
+        ro_root = self._make_temp_dir()
+        (ro_root / "a.txt").write_text("alpha\n", encoding="utf-8")
+        (ro_root / "b.txt").write_text("beta\n", encoding="utf-8")
+        ro_srv = self._start_bundle_server(ro_root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800))
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.check("#recursive-toggle")
+        with ro_page.expect_response(lambda r: "/_tfb/api/search" in r.url and r.status == 200):
+            ro_page.fill("#filter-input", "a")
+        ro_page.wait_for_function("() => document.querySelectorAll('#file-tbody tr').length >= 1")
+        ro_page.locator('.name-link[title="a.txt"]').dblclick()
+        ro_page.wait_for_selector("#preview-dialog[open]")
+        ro_page.click("#preview-close-btn")
+        ro_page.wait_for_selector("#preview-dialog", state="hidden")
+        ro_page.uncheck("#recursive-toggle")
+        ro_page.fill("#filter-input", "")
+        self._wait_ready(ro_page)
+        ro_page.locator('input[aria-label="Select a.txt"]').click()
+        ro_page.locator('input[aria-label="Select b.txt"]').click()
+        ro_page.click("#bulk-diff-btn")
+        ro_page.wait_for_selector("#diff-dialog[open]")
+        self.assertEqual(sorted(p.name for p in ro_root.iterdir()), ["a.txt", "b.txt"])
+
 
 
