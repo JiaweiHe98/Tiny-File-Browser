@@ -36,11 +36,12 @@ async function createEmptyDirs(emptyDirs, targetDir, signal, targetDirId = "") {
     );
     let parsedOk = true;
     const data = await resp.json().catch(() => { parsedOk = false; return {}; });
-    if (!resp.ok || !parsedOk || !data || typeof data.ok !== "boolean" || !data.ok) {
+    const validOk = parsedOk && Boolean(data) && typeof data.ok === "boolean";
+    if (!resp.ok || !validOk || !data.ok) {
         const err = new Error((data && data.error) || (resp.ok ? "Invalid server response" : ("HTTP " + resp.status)));
         err.status = resp.status;
         err.data = parsedOk ? data : null;
-        err.uncertain = (resp.ok && !parsedOk) || resp.status === 0;
+        err.uncertain = (resp.ok && !validOk) || resp.status === 0;
         throw err;
     }
     return data;
