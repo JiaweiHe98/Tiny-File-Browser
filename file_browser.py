@@ -1292,17 +1292,23 @@ def copy_file_verified(
                     out_fd = -1
                     shutil.copyfileobj(reader, out, length=chunk_size)
                     out.flush()
-                    if os.name == "posix":
-                        os.fchmod(out.fileno(), st_before.st_mode & 0o777)
-                    os.fsync(out.fileno())
-                st_after = os.fstat(inp.fileno())
-                stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
-                src_sha = reader.hexdigest()
-                if stable and _fs_is_coarse_timestamp_dev(src.parent):
-                    sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
-                    stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
-                if stable and read_secondary_data(src) != sec_before:
-                    stable = False
+                    st_after = os.fstat(inp.fileno())
+                    stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
+                    src_sha = reader.hexdigest()
+                    if stable and _fs_is_coarse_timestamp_dev(src.parent):
+                        sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
+                        stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
+                    if stable and read_secondary_data(src) != sec_before:
+                        stable = False
+                    if stable:
+                        write_and_verify_secondary_data(dst, sec_before, src)
+                        try:
+                            os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+                        except OSError:
+                            pass
+                        if os.name == "posix":
+                            os.fchmod(out.fileno(), st_before.st_mode & 0o777)
+                        os.fsync(out.fileno())
             if not stable:
                 unlink_staging_by_dir_fd(-1, "", dst_ino, dst)
                 if register_staging and dst_ino is not None:
@@ -1311,11 +1317,6 @@ def copy_file_verified(
                 if attempt < max_retries and expected_st is None:
                     continue
                 raise CopyCoherenceError(src)
-            write_and_verify_secondary_data(dst, sec_before, src)
-            try:
-                os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
-            except OSError:
-                pass
             return st_before, src_sha, sec_before, dst_ino
         except BaseException:
             close_fd_quiet(src_fd)
@@ -6922,15 +6923,15 @@ class _HttpWriteApiMixin:
                         tmp_path = make_staging_path(entry.parent)
                         write_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         tmp_ino = register_staging_inode(tmp_path, os.fstat(write_fd))
-                        with os.fdopen(write_fd, "wb") as out:
-                            write_fd = -1
-                            out.write(encoded)
-                            out.flush()
-                            if os.name == "posix":
-                                os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
-                            fsync_file_and_parent(out.fileno(), entry.parent)
                         try:
-                            write_and_verify_secondary_data(tmp_path, orig_secondary, entry)
+                            with os.fdopen(write_fd, "wb") as out:
+                                write_fd = -1
+                                out.write(encoded)
+                                out.flush()
+                                write_and_verify_secondary_data(tmp_path, orig_secondary, entry)
+                                if os.name == "posix":
+                                    os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
+                                fsync_file_and_parent(out.fileno(), entry.parent)
                         except SecondaryDataUnsupportedError as exc:
                             unlink_staging_by_dir_fd(parent_fd, tmp_path.name, tmp_ino, tmp_path)
                             self.send_json(

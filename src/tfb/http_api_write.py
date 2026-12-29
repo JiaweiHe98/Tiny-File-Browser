@@ -367,15 +367,15 @@ class _HttpWriteApiMixin:
                         tmp_path = make_staging_path(entry.parent)
                         write_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         tmp_ino = register_staging_inode(tmp_path, os.fstat(write_fd))
-                        with os.fdopen(write_fd, "wb") as out:
-                            write_fd = -1
-                            out.write(encoded)
-                            out.flush()
-                            if os.name == "posix":
-                                os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
-                            fsync_file_and_parent(out.fileno(), entry.parent)
                         try:
-                            write_and_verify_secondary_data(tmp_path, orig_secondary, entry)
+                            with os.fdopen(write_fd, "wb") as out:
+                                write_fd = -1
+                                out.write(encoded)
+                                out.flush()
+                                write_and_verify_secondary_data(tmp_path, orig_secondary, entry)
+                                if os.name == "posix":
+                                    os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
+                                fsync_file_and_parent(out.fileno(), entry.parent)
                         except SecondaryDataUnsupportedError as exc:
                             unlink_staging_by_dir_fd(parent_fd, tmp_path.name, tmp_ino, tmp_path)
                             self.send_json(
