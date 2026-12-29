@@ -568,7 +568,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             exdev_dst = root / "exdev_dst"
             exdev_dst.mkdir()
             real_link = os.link
-            real_rename = os.rename
+            real_try_rn = BUNDLE._fs_try_rename_noreplace
 
             def _make_exdev_link(src_obj: Path):
                 src_abs = os.path.abspath(str(src_obj))
@@ -580,15 +580,15 @@ class FilesystemAndMultipartTests(unittest.TestCase):
 
                 return _fake_link
 
-            def _make_exdev_rename(src_obj: Path):
+            def _make_exdev_try_rn(src_obj: Path):
                 src_abs = os.path.abspath(str(src_obj))
 
-                def _fake_rename(s, d):
+                def _fake_try_rn(s: Path, d: Path) -> bool:
                     if os.path.abspath(str(s)) == src_abs:
                         raise OSError(errno.EXDEV, "cross-device link")
-                    return real_rename(s, d)
+                    return real_try_rn(s, d)
 
-                return _fake_rename
+                return _fake_try_rn
 
             # 3a. Regular file: write failure rolls back staging and keeps source
             mv_f = root / "mv_file.bin"
@@ -637,21 +637,17 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertFalse(mv_f2.exists())
             self.assertEqual((exdev_dst / "mv_file2.bin").read_bytes(), b"exdev-ok")
 
-            # 3d. Directory EXDEV: source removal failure raises CrossDevicePartialMoveError, then happy path succeeds
+            # 3d. Directory EXDEV: source removal failure raises CrossDevicePartialMoveError (rmdir-only), then happy path succeeds
             mv_d = root / "mv_dir"
             mv_d.mkdir()
             (mv_d / "inner.txt").write_bytes(b"dir-bytes")
             real_rmtree = shutil.rmtree
-            real_try_rn = BUNDLE._fs_try_rename_noreplace
+            mv_d_abs = os.path.abspath(str(mv_d))
 
-            def _no_rn_mv_d(s: Path, d: Path) -> bool:
-                if os.path.abspath(str(s)) == os.path.abspath(str(mv_d)):
-                    return False
-                return real_try_rn(s, d)
-
-            def _fail_src_rmtree(path_obj, *args, **kwargs):
-                if Path(path_obj) == mv_d:
-                    raise PermissionError("cannot remove source dir")
+            def _forbid_mv_d_rmtree(path_obj, *args, **kwargs):
+                p_abs = os.path.abspath(str(path_obj))
+                if p_abs == mv_d_abs or p_abs.startswith(mv_d_abs + os.sep):
+                    raise AssertionError(f"shutil.rmtree must not be called on src: {path_obj}")
                 return real_rmtree(path_obj, *args, **kwargs)
 
             def _fail_inner_unlink(self_path: Path, missing_ok: bool = False):
@@ -660,19 +656,19 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 return real_unlink(self_path, missing_ok=missing_ok)
 
             with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_no_rn_mv_d),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_d)),
-                mock.patch.object(shutil, "rmtree", side_effect=_fail_src_rmtree),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_d)),
+                mock.patch.object(shutil, "rmtree", side_effect=_forbid_mv_d_rmtree),
                 mock.patch.object(Path, "unlink", _fail_inner_unlink),
             ):
-                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_d:
                     BUNDLE.move_entry_no_clobber(mv_d, exdev_dst / "mv_dir_partial")
+            self.assertTrue(any("inner.txt" in p for p in ctx_d.exception.retained_sources), ctx_d.exception.retained_sources)
             self.assertEqual((mv_d / "inner.txt").read_bytes(), b"dir-bytes")
             self.assertEqual((exdev_dst / "mv_dir_partial" / "inner.txt").read_bytes(), b"dir-bytes")
 
             with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_no_rn_mv_d),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_d)),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_d)),
+                mock.patch.object(shutil, "rmtree", side_effect=_forbid_mv_d_rmtree),
             ):
                 BUNDLE.move_entry_no_clobber(mv_d, exdev_dst / "mv_dir_ok")
             self.assertFalse(mv_d.exists())
@@ -688,8 +684,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 return real_unlink(self_path, missing_ok=missing_ok)
 
             with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_s)),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_s)),
                 mock.patch.object(Path, "unlink", _fail_sym_unlink),
             ):
                 with self.assertRaises(BUNDLE.CrossDevicePartialMoveError):
@@ -697,10 +692,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertTrue(mv_s.is_symlink())
             self.assertEqual(os.readlink(exdev_dst / "mv_sym_partial"), "exdev-target")
 
-            with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_make_exdev_rename(mv_s)),
-            ):
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_make_exdev_try_rn(mv_s)):
                 BUNDLE.move_entry_no_clobber(mv_s, exdev_dst / "mv_sym_ok")
             self.assertFalse(mv_s.is_symlink())
             self.assertEqual(os.readlink(exdev_dst / "mv_sym_ok"), "exdev-target")
@@ -1883,3 +1875,279 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 thr.join(timeout=2)
+
+    def test_v225_wave2d_strict_copy_tree_exdev_propagate_and_rmdir_only_lock(self) -> None:
+        import ctypes
+        import inspect
+        import shutil
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src_f = root / "ex_src.txt"
+            dst_f = root / "ex_dst.txt"
+            src_f.write_bytes(b"exdev-propagate")
+
+            # 1. _fs_try_rename_noreplace propagates EXDEV directly on Linux & macOS; False only when unsupported
+            for plat, fn_attr, expected_args in (
+                ("linux", "renameat2", (-100, -100, 1)),
+                ("darwin", "renameatx_np", (-2, -2, 4)),
+            ):
+                calls: list[tuple[int, int, int]] = []
+                state = {"rc": -1, "err": errno.EXDEV}
+
+                class _Fn:
+                    argtypes = None
+                    restype = None
+
+                    def __call__(self, at1, _p1, at2, _p2, fl):
+                        calls.append((at1, at2, fl))
+                        if state["rc"] != 0:
+                            ctypes.set_errno(state["err"])
+                        return state["rc"]
+
+                fake_libc = types.SimpleNamespace(**{fn_attr: _Fn()})
+                with (
+                    mock.patch.object(sys, "platform", plat),
+                    mock.patch.object(ctypes, "CDLL", return_value=fake_libc),
+                ):
+                    with self.assertRaises(OSError) as ctx_ex:
+                        BUNDLE._fs_try_rename_noreplace(src_f, dst_f)
+                    self.assertEqual(ctx_ex.exception.errno, errno.EXDEV, plat)
+                    self.assertEqual(src_f.read_bytes(), b"exdev-propagate")
+
+                    state["err"] = errno.EEXIST
+                    with self.assertRaises(FileExistsError):
+                        BUNDLE._fs_try_rename_noreplace(src_f, dst_f)
+
+                    unsup_errnos = (
+                        errno.ENOSYS,
+                        errno.EINVAL,
+                        getattr(errno, "ENOTSUP", errno.EINVAL),
+                        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+                    )
+                    for u_err in unsup_errnos:
+                        state["err"] = u_err
+                        self.assertFalse(BUNDLE._fs_try_rename_noreplace(src_f, dst_f), f"{plat} errno={u_err}")
+                self.assertTrue(calls)
+                self.assertTrue(all(c == expected_args for c in calls), calls)
+
+            with mock.patch.object(sys, "platform", "win32"):
+                self.assertFalse(BUNDLE._fs_try_rename_noreplace(src_f, dst_f))
+
+            # 2. copy_tree_staged & _fs_copy_tree_staged_with_manifest default strict_no_clobber=True and remove os.rename fallback
+            for fn in (BUNDLE.copy_tree_staged, BUNDLE._fs_copy_tree_staged_with_manifest):
+                param = inspect.signature(fn).parameters.get("strict_no_clobber")
+                self.assertIsNotNone(param, f"{fn.__name__} missing strict_no_clobber")
+                self.assertEqual(param.kind, inspect.Parameter.KEYWORD_ONLY)
+                self.assertIs(param.default, True)
+
+            d_src = root / "strict_src"
+            d_src.mkdir()
+            (d_src / "a.txt").write_bytes(b"strict-copy-data")
+            real_rename = os.rename
+
+            def _trap_rename(s, d):
+                raise AssertionError(f"os.rename fallback must not be called: {s} -> {d}")
+
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_trap_rename),
+            ):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "def_ren", allow_rename=True)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "def_noren", allow_rename=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "exp_false_ren", allow_rename=True, strict_no_clobber=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE.copy_tree_staged(d_src, root, "exp_false_noren", allow_rename=False, strict_no_clobber=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE._fs_copy_tree_staged_with_manifest(d_src, root, "priv_false", allow_rename=False, strict_no_clobber=False)
+
+                # Broken symlink occupying destination preserves link and raises FileExistsError / advances rename candidate
+                broken = root / "broken_slot"
+                broken.symlink_to(root / "does_not_exist")
+                with self.assertRaises(FileExistsError):
+                    BUNDLE.copy_tree_staged(d_src, root, "broken_slot", allow_rename=False)
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError) as ctx_adv:
+                    BUNDLE.copy_tree_staged(d_src, root, "broken_slot", allow_rename=True)
+                self.assertIn("broken_slot (1)", str(ctx_adv.exception))
+                self.assertTrue(broken.is_symlink())
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
+
+            # 3. _fs_move_exdev_no_clobber unconditionally uses rmdir-only cleanup even on same st_dev
+            ex_dst = root / "ex_same_dev_dst"
+            ex_dst.mkdir()
+            real_rmtree = shutil.rmtree
+            real_copy_staged = BUNDLE._fs_copy_tree_staged_with_manifest
+
+            def _guard_src_rmtree(src_root: Path):
+                sr_abs = os.path.abspath(str(src_root))
+
+                def _fn(path_obj, *args, **kwargs):
+                    p_abs = os.path.abspath(str(path_obj))
+                    if p_abs == sr_abs or p_abs.startswith(sr_abs + os.sep):
+                        raise AssertionError(f"shutil.rmtree must not be called on src: {path_obj}")
+                    return real_rmtree(path_obj, *args, **kwargs)
+
+                return _fn
+
+            d_ok = root / "same_dev_ok"
+            (d_ok / "sub").mkdir(parents=True)
+            (d_ok / "sub" / "f.txt").write_bytes(b"ok-same-dev")
+            with mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(d_ok)):
+                BUNDLE._fs_move_exdev_no_clobber(d_ok, ex_dst / "same_dev_ok")
+            self.assertFalse(d_ok.exists())
+            self.assertEqual((ex_dst / "same_dev_ok" / "sub" / "f.txt").read_bytes(), b"ok-same-dev")
+
+            d_late = root / "same_dev_late"
+            d_late.mkdir()
+            (d_late / "init.txt").write_bytes(b"init-bytes")
+
+            def _inject_late(*args, **kwargs):
+                res = real_copy_staged(*args, **kwargs)
+                (d_late / "late.jpg").write_bytes(b"LATE-SAME-DEV")
+                return res
+
+            with (
+                mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(d_late)),
+                mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_inject_late),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_late:
+                    BUNDLE._fs_move_exdev_no_clobber(d_late, ex_dst / "same_dev_late")
+            self.assertEqual((d_late / "late.jpg").read_bytes(), b"LATE-SAME-DEV")
+            self.assertTrue(any("late.jpg" in p for p in ctx_late.exception.retained_sources), ctx_late.exception.retained_sources)
+            self.assertEqual((ex_dst / "same_dev_late" / "init.txt").read_bytes(), b"init-bytes")
+
+            d_mut = root / "same_dev_mut"
+            d_mut.mkdir()
+            mut_leaf = d_mut / "leaf.txt"
+            mut_leaf.write_bytes(b"before")
+
+            def _inject_mut(*args, **kwargs):
+                res = real_copy_staged(*args, **kwargs)
+                mut_leaf.write_bytes(b"after-keep")
+                return res
+
+            with (
+                mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(d_mut)),
+                mock.patch.object(BUNDLE, "_fs_copy_tree_staged_with_manifest", side_effect=_inject_mut),
+            ):
+                with self.assertRaises(BUNDLE.CrossDevicePartialMoveError) as ctx_mut:
+                    BUNDLE._fs_move_exdev_no_clobber(d_mut, ex_dst / "same_dev_mut")
+            self.assertEqual(mut_leaf.read_bytes(), b"after-keep")
+            self.assertTrue(any("leaf.txt" in p for p in ctx_mut.exception.retained_sources), ctx_mut.exception.retained_sources)
+
+            d_nc = root / "same_dev_nc"
+            d_nc.mkdir()
+            (d_nc / "k.txt").write_bytes(b"keep-nc")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch.object(os, "rename", side_effect=_trap_rename),
+            ):
+                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
+                    BUNDLE._fs_move_exdev_no_clobber(d_nc, ex_dst / "same_dev_nc")
+            self.assertEqual((d_nc / "k.txt").read_bytes(), b"keep-nc")
+            self.assertFalse((ex_dst / "same_dev_nc").exists())
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in ex_dst.iterdir()))
+
+            # 4. move_entry_no_clobber direct EXDEV & distinct-st_dev routing + error propagation outside try/except
+            real_try_rn = BUNDLE._fs_try_rename_noreplace
+            real_link = os.link
+            mv_f = root / "rt_file.txt"
+            mv_f.write_bytes(b"rt-f")
+            mv_d = root / "rt_dir"
+            mv_d.mkdir()
+            (mv_d / "inner.txt").write_bytes(b"rt-d")
+            mv_s = root / "rt_sym"
+            mv_s.symlink_to("rt-target")
+
+            for src_obj, dst_name, label in (
+                (mv_f, "rt_file.txt", "file"),
+                (mv_d, "rt_dir", "dir"),
+                (mv_s, "rt_sym", "symlink"),
+            ):
+                s_abs = os.path.abspath(str(src_obj))
+
+                def _exdev_on_src(s: Path, d: Path, _sa=s_abs) -> bool:
+                    if os.path.abspath(str(s)) == _sa:
+                        raise OSError(errno.EXDEV, "cross-device")
+                    return real_try_rn(s, d)
+
+                def _trap_link_src(s, d, _sa=s_abs):
+                    if os.path.abspath(str(s)) == _sa:
+                        raise AssertionError(f"os.link must not be called on {label}")
+                    return real_link(s, d)
+
+                def _trap_rn_src(s, d, _sa=s_abs):
+                    if os.path.abspath(str(s)) == _sa:
+                        raise AssertionError(f"os.rename must not be called on {label}")
+                    return real_rename(s, d)
+
+                with (
+                    mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_on_src),
+                    mock.patch.object(os, "link", side_effect=_trap_link_src),
+                    mock.patch.object(os, "rename", side_effect=_trap_rn_src),
+                    mock.patch.object(shutil, "rmtree", side_effect=_guard_src_rmtree(src_obj)),
+                ):
+                    BUNDLE.move_entry_no_clobber(src_obj, ex_dst / dst_name)
+                self.assertFalse(src_obj.exists() or src_obj.is_symlink(), label)
+            self.assertEqual((ex_dst / "rt_file.txt").read_bytes(), b"rt-f")
+            self.assertEqual((ex_dst / "rt_dir" / "inner.txt").read_bytes(), b"rt-d")
+            self.assertEqual(os.readlink(ex_dst / "rt_sym"), "rt-target")
+
+            # Non-EXDEV OSError from _fs_try_rename_noreplace propagates without invoking _fs_move_exdev_no_clobber
+            eacces_src = root / "eacces.txt"
+            eacces_src.write_bytes(b"stay")
+            with (
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=PermissionError(errno.EACCES, "denied")),
+                mock.patch.object(BUNDLE, "_fs_move_exdev_no_clobber", side_effect=AssertionError("must not call exdev")),
+            ):
+                with self.assertRaises(PermissionError):
+                    BUNDLE.move_entry_no_clobber(eacces_src, ex_dst / "eacces.txt")
+            self.assertEqual(eacces_src.read_bytes(), b"stay")
+
+            # Distinct st_dev when _fs_try_rename_noreplace returns False routes dir & symlink outside try/except OSError
+            real_lstat = Path.lstat
+            for is_dir in (True, False):
+                xd_src = root / ("xd_dir" if is_dir else "xd_sym")
+                if is_dir:
+                    xd_src.mkdir()
+                else:
+                    xd_src.symlink_to("xd-tgt")
+                xd_dst = ex_dst / xd_src.name
+
+                def _fake_lstat(self_p: Path, _target=xd_src):
+                    st = real_lstat(self_p)
+                    if self_p == _target:
+                        attrs = {k: getattr(st, k) for k in dir(st) if k.startswith("st_")}
+                        attrs["st_dev"] = st.st_dev + 99999
+                        return types.SimpleNamespace(**attrs)
+                    return st
+
+                with (
+                    mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                    mock.patch.object(Path, "lstat", _fake_lstat),
+                    mock.patch.object(os, "rename", side_effect=_trap_rename),
+                    mock.patch.object(BUNDLE, "_fs_move_exdev_no_clobber") as mock_exdev,
+                ):
+                    BUNDLE.move_entry_no_clobber(xd_src, xd_dst)
+                    mock_exdev.assert_called_once_with(xd_src, xd_dst)
+
+                # Errors raised by _fs_move_exdev_no_clobber MUST propagate (never swallowed by st_dev guard)
+                for err_obj in (
+                    OSError(errno.ENOSPC, "disk full"),
+                    BUNDLE.NoClobberUnsupportedError("no-clobber"),
+                    BUNDLE.CrossDevicePartialMoveError(xd_src, xd_dst, "partial", retained_sources=[str(xd_src)]),
+                ):
+                    with (
+                        mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                        mock.patch.object(Path, "lstat", _fake_lstat),
+                        mock.patch.object(os, "rename", side_effect=_trap_rename),
+                        mock.patch.object(BUNDLE, "_fs_move_exdev_no_clobber", side_effect=err_obj),
+                    ):
+                        with self.assertRaises(type(err_obj)):
+                            BUNDLE.move_entry_no_clobber(xd_src, xd_dst)
+

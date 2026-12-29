@@ -361,6 +361,72 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
             self.assertIsNone(tfb_fs._fs_read_rsrc_fork(sym))
             self.assertIsNone(BUNDLE._fs_read_rsrc_fork(sym))
 
+    def test_v225_wave2d_dev_vs_bundle_strict_lock_parity(self) -> None:
+        import ctypes
+        import errno
+        import inspect
+        import shutil
+        import sys
+        import types
+        from tfb import fs as tfb_fs
+
+        for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+            for fn_name in ("copy_tree_staged", "_fs_copy_tree_staged_with_manifest"):
+                param = inspect.signature(getattr(mod, fn_name)).parameters["strict_no_clobber"]
+                self.assertEqual(param.kind, inspect.Parameter.KEYWORD_ONLY, f"{label}.{fn_name}")
+                self.assertIs(param.default, True, f"{label}.{fn_name}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src_f = root / "p_ex_src.txt"
+            src_f.write_bytes(b"exdev")
+            dst_f = root / "p_ex_dst.txt"
+
+            class _ExdevFn:
+                argtypes = None
+                restype = None
+
+                def __call__(self, *_args):
+                    ctypes.set_errno(errno.EXDEV)
+                    return -1
+
+            fn_attr = "renameat2" if sys.platform.startswith("linux") else "renameatx_np"
+            fake_libc = types.SimpleNamespace(**{fn_attr: _ExdevFn()})
+            for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+                with mock.patch.object(ctypes, "CDLL", return_value=fake_libc):
+                    with self.assertRaises(OSError) as ctx:
+                        mod._fs_try_rename_noreplace(src_f, dst_f)
+                self.assertEqual(ctx.exception.errno, errno.EXDEV, label)
+
+            d_src = root / "p_tree"
+            d_src.mkdir()
+            (d_src / "file.txt").write_bytes(b"tree-parity")
+            for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+                with mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False):
+                    with self.assertRaises(mod.NoClobberUnsupportedError, msg=f"{label} default"):
+                        mod.copy_tree_staged(d_src, root, f"out_def_{label}", allow_rename=False)
+                    with self.assertRaises(mod.NoClobberUnsupportedError, msg=f"{label} explicit False"):
+                        mod.copy_tree_staged(d_src, root, f"out_f_{label}", allow_rename=False, strict_no_clobber=False)
+                self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()), label)
+
+            real_rmtree = shutil.rmtree
+            for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
+                mv_src = root / f"p_mv_{label}"
+                mv_src.mkdir()
+                (mv_src / "child.txt").write_bytes(b"rmdir-only")
+                mv_abs = os.path.abspath(str(mv_src))
+
+                def _forbid(p, *args, _ma=mv_abs, **kwargs):
+                    pa = os.path.abspath(str(p))
+                    if pa == _ma or pa.startswith(_ma + os.sep):
+                        raise AssertionError(f"shutil.rmtree called on src for {label}: {p}")
+                    return real_rmtree(p, *args, **kwargs)
+
+                with mock.patch.object(shutil, "rmtree", side_effect=_forbid):
+                    mod._fs_move_exdev_no_clobber(mv_src, root / f"p_mv_dst_{label}")
+                self.assertFalse(mv_src.exists(), label)
+                self.assertEqual((root / f"p_mv_dst_{label}" / "child.txt").read_bytes(), b"rmdir-only")
+
     def test_v224_wave1d_dev_vs_bundle_strict_428_and_backslash_parity(self) -> None:
         import http.client
         from tfb import config as tfb_config
