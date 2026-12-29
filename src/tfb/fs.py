@@ -1285,17 +1285,23 @@ def copy_file_verified(
                     out_fd = -1
                     shutil.copyfileobj(reader, out, length=chunk_size)
                     out.flush()
-                    if os.name == "posix":
-                        os.fchmod(out.fileno(), st_before.st_mode & 0o777)
-                    os.fsync(out.fileno())
-                st_after = os.fstat(inp.fileno())
-                stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
-                src_sha = reader.hexdigest()
-                if stable and _fs_is_coarse_timestamp_dev(src.parent):
-                    sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
-                    stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
-                if stable and read_secondary_data(src) != sec_before:
-                    stable = False
+                    st_after = os.fstat(inp.fileno())
+                    stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
+                    src_sha = reader.hexdigest()
+                    if stable and _fs_is_coarse_timestamp_dev(src.parent):
+                        sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
+                        stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
+                    if stable and read_secondary_data(src) != sec_before:
+                        stable = False
+                    if stable:
+                        write_and_verify_secondary_data(dst, sec_before, src)
+                        try:
+                            os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+                        except OSError:
+                            pass
+                        if os.name == "posix":
+                            os.fchmod(out.fileno(), st_before.st_mode & 0o777)
+                        os.fsync(out.fileno())
             if not stable:
                 unlink_staging_by_dir_fd(-1, "", dst_ino, dst)
                 if register_staging and dst_ino is not None:
@@ -1304,11 +1310,6 @@ def copy_file_verified(
                 if attempt < max_retries and expected_st is None:
                     continue
                 raise CopyCoherenceError(src)
-            write_and_verify_secondary_data(dst, sec_before, src)
-            try:
-                os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
-            except OSError:
-                pass
             return st_before, src_sha, sec_before, dst_ino
         except BaseException:
             close_fd_quiet(src_fd)
