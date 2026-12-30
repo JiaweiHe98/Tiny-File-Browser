@@ -177,8 +177,15 @@ def register_staging_path(path: Path) -> None:
     with _FS_STAGING_LOCK:
         _FS_ACTIVE_STAGING.add(key)
         if ino_key is not None:
-            _FS_ACTIVE_STAGING_INODES.add(ino_key)
+            prev_ino = _FS_STAGING_PATH_INODES.get(key)
             _FS_STAGING_PATH_INODES[key] = ino_key
+            _FS_ACTIVE_STAGING_INODES.add(ino_key)
+            if (
+                prev_ino is not None
+                and prev_ino != ino_key
+                and prev_ino not in _FS_STAGING_PATH_INODES.values()
+            ):
+                _FS_ACTIVE_STAGING_INODES.discard(prev_ino)
 
 
 def register_staging_inode(path: Path, st: os.stat_result) -> tuple[int, int]:
@@ -186,9 +193,16 @@ def register_staging_inode(path: Path, st: os.stat_result) -> tuple[int, int]:
     key = _fs_staging_key(path)
     ino_key = (st.st_dev, st.st_ino)
     with _FS_STAGING_LOCK:
+        prev_ino = _FS_STAGING_PATH_INODES.get(key)
         _FS_ACTIVE_STAGING.add(key)
-        _FS_ACTIVE_STAGING_INODES.add(ino_key)
         _FS_STAGING_PATH_INODES[key] = ino_key
+        _FS_ACTIVE_STAGING_INODES.add(ino_key)
+        if (
+            prev_ino is not None
+            and prev_ino != ino_key
+            and prev_ino not in _FS_STAGING_PATH_INODES.values()
+        ):
+            _FS_ACTIVE_STAGING_INODES.discard(prev_ino)
     return ino_key
 
 
@@ -213,6 +227,29 @@ def unregister_staging_path(path: Path, ino_key: tuple[int, int] | None = None) 
                 _FS_ACTIVE_STAGING_INODES.discard(mapped)
             if ino_key is not None and ino_key not in remaining_inodes:
                 _FS_ACTIVE_STAGING_INODES.discard(ino_key)
+
+
+def _int_quarantine_staging_inode(path: Path, ino_key: tuple[int, int]) -> None:
+    """Quarantine an uncleaned staging inode while releasing its active path mapping."""
+    key = _fs_staging_key(path)
+    target_name = os.path.normcase(path.name)
+    with _FS_STAGING_LOCK:
+        _INT_ORPHAN_STAGING_INODES.add(ino_key)
+        _FS_ACTIVE_STAGING.discard(key)
+        mapped = _FS_STAGING_PATH_INODES.pop(key, None)
+        if mapped is None and target_name:
+            stale_keys = [
+                k for k, v in _FS_STAGING_PATH_INODES.items()
+                if v == ino_key and os.path.basename(k) == target_name
+            ]
+            for sk in stale_keys:
+                _FS_STAGING_PATH_INODES.pop(sk, None)
+                _FS_ACTIVE_STAGING.discard(sk)
+        remaining_inodes = set(_FS_STAGING_PATH_INODES.values())
+        if mapped is not None and mapped not in remaining_inodes:
+            _FS_ACTIVE_STAGING_INODES.discard(mapped)
+        if ino_key not in remaining_inodes:
+            _FS_ACTIVE_STAGING_INODES.discard(ino_key)
 
 
 def is_active_staging_path(path: Path) -> bool:
@@ -276,10 +313,24 @@ def unlink_staging_by_dir_fd(
         return False
 
 
+def _int_darwin_unicode_variants(name: str) -> tuple[str, ...]:
+    """Return distinct NFC/NFD variants of name on Darwin (empty tuple elsewhere)."""
+    if sys.platform != "darwin":
+        return ()
+    variants: list[str] = []
+    for form in ("NFC", "NFD"):
+        cand = unicodedata.normalize(form, name)
+        if cand != name and cand not in variants:
+            variants.append(cand)
+    return tuple(variants)
+
+
 def rmtree_staging_by_dir_fd(
     parent_fd: int,
     name: str,
     expected_ino: tuple[int, int] | None,
+    *,
+    chmod_readonly: bool = True,
 ) -> bool:
     """Recursively remove an owned staging directory strictly via dir_fd after verifying identity."""
     if parent_fd < 0 or not name or "/" in name or name in (".", ".."):
@@ -292,10 +343,22 @@ def rmtree_staging_by_dir_fd(
         or os.listdir not in os.supports_fd
     ):
         return False
+    eff_name = name
+    st: os.stat_result | None = None
     try:
-        st = os.lstat(name, dir_fd=parent_fd)
+        st = os.lstat(eff_name, dir_fd=parent_fd)
     except FileNotFoundError:
-        return True
+        for alt in _int_darwin_unicode_variants(name):
+            try:
+                st = os.lstat(alt, dir_fd=parent_fd)
+                eff_name = alt
+                break
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+        if st is None:
+            return True
     except OSError:
         return False
     if not _stat.S_ISDIR(st.st_mode):
@@ -307,32 +370,88 @@ def rmtree_staging_by_dir_fd(
     open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     dir_fd = -1
     try:
-        dir_fd = os.open(name, open_flags, dir_fd=parent_fd)
+        try:
+            dir_fd = os.open(eff_name, open_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            opened_alt = False
+            for alt in _int_darwin_unicode_variants(eff_name):
+                cand_fd = -1
+                try:
+                    cand_fd = os.open(alt, open_flags, dir_fd=parent_fd)
+                    cand_st = os.fstat(cand_fd)
+                    if not _stat.S_ISDIR(cand_st.st_mode) or (cand_st.st_dev, cand_st.st_ino) != actual_ino:
+                        close_fd_quiet(cand_fd)
+                        return False
+                    dir_fd = cand_fd
+                    eff_name = alt
+                    opened_alt = True
+                    break
+                except FileNotFoundError:
+                    close_fd_quiet(cand_fd)
+                    continue
+                except OSError:
+                    close_fd_quiet(cand_fd)
+                    return False
+            if not opened_alt:
+                return True
         fd_st = os.fstat(dir_fd)
         if not _stat.S_ISDIR(fd_st.st_mode) or (fd_st.st_dev, fd_st.st_ino) != actual_ino:
             return False
-        if hasattr(os, "fchmod") and (fd_st.st_mode & 0o700) != 0o700:
+        if chmod_readonly and hasattr(os, "fchmod") and (fd_st.st_mode & 0o700) != 0o700:
             try:
                 os.fchmod(dir_fd, (fd_st.st_mode & 0o777) | 0o700)
             except OSError:
                 pass
         all_ok = True
         for child in os.listdir(dir_fd):
+            child_name = child
+            cst: os.stat_result | None = None
             try:
-                cst = os.lstat(child, dir_fd=dir_fd)
+                cst = os.lstat(child_name, dir_fd=dir_fd)
             except FileNotFoundError:
-                continue
+                for alt in _int_darwin_unicode_variants(child):
+                    try:
+                        cst = os.lstat(alt, dir_fd=dir_fd)
+                        child_name = alt
+                        break
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        all_ok = False
+                        cst = None
+                        break
+                if cst is None:
+                    continue
             except OSError:
                 all_ok = False
                 continue
             if _stat.S_ISDIR(cst.st_mode):
-                if not rmtree_staging_by_dir_fd(dir_fd, child, (cst.st_dev, cst.st_ino)):
+                if not rmtree_staging_by_dir_fd(
+                    dir_fd,
+                    child_name,
+                    (cst.st_dev, cst.st_ino),
+                    chmod_readonly=chmod_readonly,
+                ):
                     all_ok = False
             else:
+                child_ino = (cst.st_dev, cst.st_ino)
                 try:
-                    os.unlink(child, dir_fd=dir_fd)
+                    os.unlink(child_name, dir_fd=dir_fd)
                 except FileNotFoundError:
-                    pass
+                    for alt in _int_darwin_unicode_variants(child_name):
+                        try:
+                            alt_st = os.lstat(alt, dir_fd=dir_fd)
+                            if (
+                                not _stat.S_ISDIR(alt_st.st_mode)
+                                and (alt_st.st_dev, alt_st.st_ino) == child_ino
+                            ):
+                                os.unlink(alt, dir_fd=dir_fd)
+                                break
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            all_ok = False
+                            break
                 except OSError:
                     all_ok = False
     except FileNotFoundError:
@@ -345,10 +464,35 @@ def rmtree_staging_by_dir_fd(
     if not all_ok:
         return False
     try:
-        st_post = os.lstat(name, dir_fd=parent_fd)
+        st_post: os.stat_result | None = None
+        try:
+            st_post = os.lstat(eff_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            for alt in _int_darwin_unicode_variants(eff_name):
+                try:
+                    cand_post = os.lstat(alt, dir_fd=parent_fd)
+                    if _stat.S_ISDIR(cand_post.st_mode) and (cand_post.st_dev, cand_post.st_ino) == actual_ino:
+                        st_post = cand_post
+                        eff_name = alt
+                        break
+                except FileNotFoundError:
+                    continue
+            if st_post is None:
+                return True
         if not _stat.S_ISDIR(st_post.st_mode) or (st_post.st_dev, st_post.st_ino) != actual_ino:
             return False
-        os.rmdir(name, dir_fd=parent_fd)
+        try:
+            os.rmdir(eff_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            for alt in _int_darwin_unicode_variants(eff_name):
+                try:
+                    cand_post = os.lstat(alt, dir_fd=parent_fd)
+                    if _stat.S_ISDIR(cand_post.st_mode) and (cand_post.st_dev, cand_post.st_ino) == actual_ino:
+                        os.rmdir(alt, dir_fd=parent_fd)
+                        return True
+                except FileNotFoundError:
+                    continue
+            return True
         return True
     except FileNotFoundError:
         return True
@@ -547,7 +691,22 @@ class StagingScope:
 
     def bind_inode(self, st: os.stat_result) -> tuple[int, int]:
         """Bind a created staging artifact's (st_dev, st_ino) to this scope."""
-        self.ino_key = register_staging_inode(self.path, st)
+        prev_ino = self.ino_key
+        new_ino = register_staging_inode(self.path, st)
+        self.ino_key = new_ino
+        if prev_ino is not None and prev_ino != new_ino:
+            target_name = os.path.normcase(self.name)
+            with _FS_STAGING_LOCK:
+                if target_name:
+                    stale_keys = [
+                        k for k, v in _FS_STAGING_PATH_INODES.items()
+                        if v == prev_ino and os.path.basename(k) == target_name
+                    ]
+                    for sk in stale_keys:
+                        _FS_STAGING_PATH_INODES.pop(sk, None)
+                        _FS_ACTIVE_STAGING.discard(sk)
+                if prev_ino not in _FS_STAGING_PATH_INODES.values():
+                    _FS_ACTIVE_STAGING_INODES.discard(prev_ino)
         return self.ino_key
 
     adopt_inode = bind_inode
@@ -578,41 +737,28 @@ class StagingScope:
     def _quarantine_orphan(self) -> None:
         self.cleanup_failed = True
         if self.ino_key is not None:
-            ino = self.ino_key
-            key = _fs_staging_key(self.path)
-            target_name = os.path.normcase(self.name)
-            with _FS_STAGING_LOCK:
-                _INT_ORPHAN_STAGING_INODES.add(ino)
-                _FS_ACTIVE_STAGING.discard(key)
-                mapped = _FS_STAGING_PATH_INODES.pop(key, None)
-                if mapped is None and target_name:
-                    stale_keys = [
-                        k for k, v in _FS_STAGING_PATH_INODES.items()
-                        if v == ino and os.path.basename(k) == target_name
-                    ]
-                    for sk in stale_keys:
-                        _FS_STAGING_PATH_INODES.pop(sk, None)
-                        _FS_ACTIVE_STAGING.discard(sk)
-                if ino not in _FS_STAGING_PATH_INODES.values():
-                    _FS_ACTIVE_STAGING_INODES.discard(ino)
+            _int_quarantine_staging_inode(self.path, self.ino_key)
             self._registered = False
 
     def __exit__(self, exc_type, exc, tb) -> None:
         try:
             if not self.published and self._registered:
                 if self.ino_key is None and self.name:
-                    try:
-                        if self.parent_fd >= 0 and os.stat in os.supports_dir_fd:
-                            st = os.lstat(self.name, dir_fd=self.parent_fd)
-                        else:
-                            st = self.path.lstat()
-                        self.ino_key = register_staging_inode(self.path, st)
-                    except FileNotFoundError:
-                        unregister_staging_path(self.path, None)
-                        self._registered = False
-                        return
-                    except OSError:
-                        pass
+                    with _FS_STAGING_LOCK:
+                        self.ino_key = _FS_STAGING_PATH_INODES.get(_fs_staging_key(self.path))
+                    if self.ino_key is None:
+                        try:
+                            if self.parent_fd >= 0 and os.stat in os.supports_dir_fd:
+                                st = os.lstat(self.name, dir_fd=self.parent_fd)
+                            else:
+                                st = self.path.lstat()
+                            self.ino_key = register_staging_inode(self.path, st)
+                        except FileNotFoundError:
+                            unregister_staging_path(self.path, None)
+                            self._registered = False
+                            return
+                        except OSError:
+                            pass
 
                 if self.is_dir:
                     if self.parent_fd >= 0:

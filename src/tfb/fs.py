@@ -44,6 +44,7 @@ from .integrity import (
     _FS_XATTR_UNSUPPORTED_ERRNOS,
     _INT_APPLEDOUBLE_MAGIC,
     _INT_ORPHAN_STAGING_INODES,
+    _int_quarantine_staging_inode,
     BatchInodeTracker,
     CopyCoherenceError,
     CrossDevicePartialMoveError,
@@ -738,8 +739,7 @@ def publish_file_no_clobber(
             None if parent_fd >= 0 else tmp_path,
         )
         if not ok and tmp_ino is not None:
-            with _FS_STAGING_LOCK:
-                _INT_ORPHAN_STAGING_INODES.add(tmp_ino)
+            _int_quarantine_staging_inode(tmp_path, tmp_ino)
         return ok
 
     try:
@@ -827,48 +827,60 @@ def copy_file_verified(
                 else:
                     out_fd = os.open(str(dst), out_flags, 0o600)
                 dst_created = True
-                if register_staging:
-                    dst_ino = register_staging_inode(dst, os.fstat(out_fd))
+                st_init = os.fstat(out_fd)
+                dst_ino = register_staging_inode(dst, st_init) if register_staging else (st_init.st_dev, st_init.st_ino)
                 reader = _FsHashingReader(inp)
                 with os.fdopen(out_fd, "wb") as out:
                     out_fd = -1
-                    shutil.copyfileobj(reader, out, length=chunk_size)
-                    out.flush()
-                    st_after = os.fstat(inp.fileno())
-                    stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
-                    src_sha = reader.hexdigest()
-                    if stable and should_double_pass_verify(st_before, src.parent, allow_probe=False):
-                        sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
-                        stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
-                    if stable and read_secondary_data(src) != sec_before:
-                        stable = False
-                    if stable:
-                        write_and_verify_secondary_data(dst, sec_before, src)
+                    try:
+                        shutil.copyfileobj(reader, out, length=chunk_size)
+                        out.flush()
+                        st_out = os.fstat(out.fileno())
+                        dst_ino = register_staging_inode(dst, st_out) if register_staging else (st_out.st_dev, st_out.st_ino)
+                        st_after = os.fstat(inp.fileno())
+                        stable = reader.bytes_read == st_before.st_size and _fs_stat_sig(st_after) == _fs_stat_sig(st_before)
+                        src_sha = reader.hexdigest()
+                        if stable and should_double_pass_verify(st_before, src.parent, allow_probe=False):
+                            sha2, st_re, ok2 = compute_open_file_sha256(inp, chunk_size=chunk_size)
+                            stable = ok2 and sha2 == src_sha and _fs_stat_sig(st_re) == _fs_stat_sig(st_before)
+                        if stable and read_secondary_data(src) != sec_before:
+                            stable = False
+                        if stable:
+                            write_and_verify_secondary_data(dst, sec_before, src)
+                            try:
+                                os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+                            except OSError:
+                                pass
+                            if os.name == "posix":
+                                os.fchmod(out.fileno(), st_before.st_mode & 0o777)
+                            os.fsync(out.fileno())
+                    finally:
                         try:
-                            os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+                            out.flush()
                         except OSError:
                             pass
-                        if os.name == "posix":
-                            os.fchmod(out.fileno(), st_before.st_mode & 0o777)
-                        os.fsync(out.fileno())
+                        try:
+                            st_out = os.fstat(out.fileno())
+                            dst_ino = register_staging_inode(dst, st_out) if register_staging else (st_out.st_dev, st_out.st_ino)
+                        except OSError:
+                            pass
             if not stable:
                 will_retry = attempt < max_retries and expected_st is None
-                if manage_staging or will_retry:
+                if will_retry:
                     cleaned = unlink_staging_by_dir_fd(
                         parent_fd,
                         sname if parent_fd >= 0 else "",
                         dst_ino,
                         None if parent_fd >= 0 else dst,
                     )
+                    dst_created = False
                     if register_staging and manage_staging and dst_ino is not None:
                         if cleaned:
                             unregister_staging_path(dst, dst_ino)
                         else:
-                            with _FS_STAGING_LOCK:
-                                _INT_ORPHAN_STAGING_INODES.add(dst_ino)
-                        dst_ino = None
-                if will_retry:
-                    continue
+                            _int_quarantine_staging_inode(dst, dst_ino)
+                    if cleaned:
+                        continue
                 raise CopyCoherenceError(src)
             return st_before, src_sha, sec_before, dst_ino
         except BaseException:
@@ -885,8 +897,7 @@ def copy_file_verified(
                     if cleaned:
                         unregister_staging_path(dst, dst_ino)
                     else:
-                        with _FS_STAGING_LOCK:
-                            _INT_ORPHAN_STAGING_INODES.add(dst_ino)
+                        _int_quarantine_staging_inode(dst, dst_ino)
             raise
     raise CopyCoherenceError(src)
 
