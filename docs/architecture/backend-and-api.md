@@ -1,6 +1,6 @@
 # Backend Modules & HTTP/WS API Specification
 
-> **Baseline:** `v2.2.5` (`VERSION`; `v2.3.0` Wave 1a File Integrity Engine v2 on `dev`)  
+> **Baseline:** `v2.3.0`  
 > **Scope:** Exact 20-module backend inventory under `src/tfb/`, flat bundled namespace rules, HTTP/1.1 transport/caching, complete `/_tfb/*` endpoint contract, and WebSocket / filesystem watcher lifecycle.
 
 ---

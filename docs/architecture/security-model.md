@@ -1,6 +1,6 @@
 # Security Model & Trust Boundary
 
-> **Baseline:** `v2.2.5` (`VERSION`; `v2.3.0` Wave 1a File Integrity Engine v2 on `dev`)  
+> **Baseline:** `v2.3.0`  
 > **Scope:** Plain-HTTP over VPN trust boundary, network binding, two-tier symlink confinement, CSRF, token auth, read-only enforcement, sandboxing, atomic writes, and zero-outbound-network guarantees.
 
 ---

@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Baseline:** `v2.2.5` (`VERSION` is the single source of truth; `v2.3.0` Wave 1a File Integrity Engine v2 on `dev`)  
+> **Baseline:** `v2.3.0` (`VERSION` is the single source of truth)  
 > **Scope:** Product identity, design principles, non-goals, repository layout, and runtime topology for Tiny File Browser.
 
 ---
@@ -81,7 +81,8 @@ Tiny-File-Browser/
     ├── test_e2e_core_layout.py  # Boot, theme, responsive toolbar, scroll cues, breadcrumbs
     ├── test_e2e_crud_upload.py  # CRUD, WS sync, auth/read-only, upload dock, modals
     ├── test_e2e_views_dnd.py    # Selection, cold boot, menus, picker, Drag & Drop, Card Mode
-    └── test_e2e_preview_diff.py # Preview, EXIF, Gallery, Hex, online Diff, Edit Mode
+    ├── test_e2e_preview_diff.py # Preview, EXIF, Gallery, Hex, online Diff, Edit Mode
+    └── test_e2e_cross_storage.py # Mounted-volume (APFS/HFSX/FAT32/exFAT) & Linux E2E
 ```
 
 ---

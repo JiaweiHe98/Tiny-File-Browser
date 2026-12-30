@@ -1,6 +1,6 @@
 # Frontend UI & Responsive Architecture
 
-> **Baseline:** `v2.2.5` (`VERSION`; `v2.3.0` Wave 1a File Integrity Engine v2 on `dev`)  
+> **Baseline:** `v2.3.0`  
 > **Scope:** Current SPA static asset inventory, subsystem design, responsive/theme invariants, and z-index / top-layer contract.
 
 ---

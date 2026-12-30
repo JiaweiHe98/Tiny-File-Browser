@@ -1,6 +1,6 @@
 # Build Pipeline, Artifact Budgets & Waiver Policy
 
-> **Baseline:** `v2.2.5` (`VERSION`; `v2.3.0` Wave 1a File Integrity Engine v2 on `dev`)  
+> **Baseline:** `v2.3.0`  
 > **Single Machine-Readable Source of Truth:** [budgets.json](budgets.json) and [../waivers.json](../waivers.json)
 
 ---
@@ -30,15 +30,15 @@ To prevent unit confusion across build stats, tests, and Antigravity context lim
 
 All numeric limits below mirror the canonical values in [budgets.json](budgets.json):
 
-### 2.1 Artifact Size Ceilings & Measured Baseline (`v2.3.0` Wave 1a)
+### 2.1 Artifact Size Ceilings & Measured `v2.3.0` Baseline
 
 *(Ceilings reflect Human-approved `WAIVER-v2.2.4-01`, `WAIVER-v2.2.4-02`, `WAIVER-v2.2.5-01`, and `WAIVER-v2.3.0-01` in [../waivers.json](../waivers.json); prior `v2.2.5` release measured `429,989 B` disk / `132,502 B` gzip / `62,000 B` shell gzip.)*
 
-| Metric | `budgets.json` Key | Enforced Ceiling | Wave 1a Measured | Headroom |
+| Metric | `budgets.json` Key | Enforced Ceiling | `v2.3.0` Measured | Headroom |
 | :--- | :--- | :---: | :---: | :---: |
-| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 2,097,152 B` (`2 MiB`) | `509,663 B` (`497.7 KiB`, `11,258 lines`) | `1,587,489 B` |
-| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 524,288 B` (`512 KiB`) | `149,230 B` (`145.7 KiB`) | `375,058 B` |
-| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 163,840 B` (`160 KiB`) | `65,524 B` (`64.0 KiB`) | `98,316 B` |
+| `file_browser.py` disk size | `artifacts.file_browser_disk_bytes` | `< 2,097,152 B` (`2 MiB`) | `521,967 B` (`509.7 KiB`, `11,535 lines`) | `1,575,185 B` |
+| `file_browser.py` `gzip -9` wire | `artifacts.file_browser_gzip_bytes` | `< 524,288 B` (`512 KiB`) | `150,957 B` (`147.4 KiB`) | `373,331 B` |
+| Cold SPA shell (`ShellAsset.gzip`) | `artifacts.shell_gzip_bytes` | `< 163,840 B` (`160 KiB`) | `65,525 B` (`64.0 KiB`) | `98,315 B` |
 | Plain SPA shell (`ShellAsset.plain`) | — (informational) | — | `248,354 B` (`242.5 KiB`) | — |
 
 ### 2.2 Agent Context Caps & Test-Count Floors
