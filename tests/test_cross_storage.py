@@ -224,15 +224,15 @@ class CrossStorageAndCliTests(ServerCase):
                     finally:
                         conn.close()
 
+                s1 = work / "s1"
+                s2 = work / "s2"
+                dst = work / "dst"
+                nfc_name = unicodedata.normalize("NFC", "caf\u00e9-probe.txt")
+                nfd_name = unicodedata.normalize("NFD", "caf\u00e9-probe.txt")
                 try:
-                    s1 = work / "s1"
-                    s2 = work / "s2"
-                    dst = work / "dst"
                     for d in (s1, s2, dst):
                         d.mkdir()
                     dst_id = BUNDLE.make_dir_id(dst)
-                    nfc_name = unicodedata.normalize("NFC", "caf\u00e9-probe.txt")
-                    nfd_name = unicodedata.normalize("NFD", "caf\u00e9-probe.txt")
                     (s1 / nfc_name).write_text("nfc", encoding="utf-8")
                     (s2 / nfd_name).write_text("nfd", encoding="utf-8")
                     e1 = _req("GET", "/_tfb/api/list?path=/s1")[1]["entries"][0]
@@ -287,6 +287,9 @@ class CrossStorageAndCliTests(ServerCase):
                     srv.shutdown()
                     srv.server_close()
                     thr.join(timeout=2)
+                    for cleanup_p in (s1 / nfc_name, s2 / nfd_name, dst / nfc_name, dst / nfd_name):
+                        if cleanup_p.exists() or cleanup_p.is_symlink():
+                            cleanup_p.unlink(missing_ok=True)
 
     def test_v225_cross_storage_c03_real_curl_cli_5_state_matrix(self) -> None:
         curl_bin = shutil.which("curl")

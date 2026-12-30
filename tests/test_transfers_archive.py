@@ -3546,3 +3546,244 @@ class TransferAndArchiveTests(ServerCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_v230_defect_02_staging_inode_renumbering_cleanup_and_orphan_isolation(self) -> None:
+        """DEF-v2.3.0-02: FSKit exFAT 0-byte placeholder st_ino renumbering must not strand .tfb-tmp-* or leak inodes."""
+        import errno
+        import json
+        import stat
+        import types
+        from unittest import mock
+
+        real_fstat = os.fstat
+        placeholder_base = 0xFFFFFFFFFFFF0001
+        next_idx = [0]
+        placeholder_by_real: dict[tuple[int, int], int] = {}
+        injected_placeholders: set[tuple[int, int]] = set()
+        preexisting_inos: set[tuple[int, int]] = set()
+
+        def _snapshot_inos() -> set[tuple[int, int]]:
+            inos: set[tuple[int, int]] = set()
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                for entry_name in dirnames + filenames:
+                    try:
+                        est = (Path(dirpath) / entry_name).lstat()
+                        inos.add((est.st_dev, est.st_ino))
+                    except FileNotFoundError:
+                        continue
+            return inos
+
+        def _cleanup_staging_state() -> None:
+            with BUNDLE._FS_STAGING_LOCK:
+                for pkey in injected_placeholders:
+                    BUNDLE._FS_ACTIVE_STAGING_INODES.discard(pkey)
+                    BUNDLE._INT_ORPHAN_STAGING_INODES.discard(pkey)
+                stale_paths = [
+                    k for k, v in BUNDLE._FS_STAGING_PATH_INODES.items() if v in injected_placeholders
+                ]
+                for sp in stale_paths:
+                    BUNDLE._FS_STAGING_PATH_INODES.pop(sp, None)
+                    BUNDLE._FS_ACTIVE_STAGING.discard(sp)
+            if self.root.exists():
+                for leftover in list(self.root.iterdir()):
+                    if leftover.name.startswith(".tfb-tmp-") and (leftover.is_file() or leftover.is_symlink()):
+                        leftover.unlink(missing_ok=True)
+
+        self.addCleanup(_cleanup_staging_state)
+
+        def _proxy_stat(st: os.stat_result, fake_ino: int) -> types.SimpleNamespace:
+            data = {
+                "st_mode": st.st_mode,
+                "st_ino": fake_ino,
+                "st_dev": st.st_dev,
+                "st_nlink": st.st_nlink,
+                "st_uid": st.st_uid,
+                "st_gid": st.st_gid,
+                "st_size": st.st_size,
+                "st_atime": st.st_atime,
+                "st_mtime": st.st_mtime,
+                "st_ctime": st.st_ctime,
+                "st_atime_ns": st.st_atime_ns,
+                "st_mtime_ns": st.st_mtime_ns,
+                "st_ctime_ns": st.st_ctime_ns,
+            }
+            for opt in ("st_rdev", "st_blksize", "st_blocks"):
+                if hasattr(st, opt):
+                    data[opt] = getattr(st, opt)
+            return types.SimpleNamespace(**data)
+
+        def _renumbering_fstat(fd: int):
+            st = real_fstat(fd)
+            key = (st.st_dev, st.st_ino)
+            if stat.S_ISREG(st.st_mode) and st.st_size == 0 and key not in preexisting_inos:
+                fake_ino = placeholder_by_real.get(key)
+                if fake_ino is None:
+                    fake_ino = placeholder_base + next_idx[0]
+                    next_idx[0] += 1
+                    placeholder_by_real[key] = fake_ino
+                    injected_placeholders.add((st.st_dev, fake_ino))
+                return _proxy_stat(st, fake_ino)
+            return st
+
+        def _unlink_leftovers() -> list[str]:
+            leftovers = sorted(p.name for p in self.root.iterdir() if p.name.startswith(".tfb-tmp-"))
+            for name in leftovers:
+                p = self.root / name
+                if p.is_file() or p.is_symlink():
+                    p.unlink(missing_ok=True)
+            return leftovers
+
+        def _leaked_placeholders(before: set[tuple[int, int]]) -> list[tuple[int, int]]:
+            created = injected_placeholders - before
+            with BUNDLE._FS_STAGING_LOCK:
+                return sorted(
+                    pkey
+                    for pkey in created
+                    if pkey in BUNDLE._FS_ACTIVE_STAGING_INODES or pkey in BUNDLE._INT_ORPHAN_STAGING_INODES
+                )
+
+        def _raise_enotsup(*_args, **_kwargs):
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+
+        # 1. Raw single-file upload on linkless storage -> 409 no_clobber_unsupported, no residue/leak.
+        with self.subTest(case="raw_upload"):
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            hdrs = self._upload_headers(
+                "/",
+                {
+                    "Content-Type": "application/octet-stream",
+                    "X-TFB-Filename": "exfat_raw.bin",
+                },
+            )
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch("os.link", side_effect=_raise_enotsup),
+            ):
+                status, _rh, body = self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/&conflict=rename",
+                    body=b"RAW-EXFAT-PAYLOAD" * 64,
+                    headers=hdrs,
+                )
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get("code"), "no_clobber_unsupported", body)
+            self.assertEqual(leftovers, [], f"raw upload left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"raw upload leaked placeholder inode(s): {leaked}")
+
+        # 2. Multipart upload on linkless storage -> 409 no_clobber_unsupported, no residue/leak.
+        with self.subTest(case="multipart_upload"):
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            boundary = "----tfb-def02-boundary"
+            mp_body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="files"; filename="exfat_mp.bin"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("utf-8") + (b"MP-EXFAT-PAYLOAD" * 64) + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            hdrs = self._upload_headers(
+                "/",
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch("os.link", side_effect=_raise_enotsup),
+            ):
+                status, _rh, body = self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/&conflict=rename",
+                    body=mp_body,
+                    headers=hdrs,
+                )
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get("code"), "no_clobber_unsupported", body)
+            self.assertEqual(leftovers, [], f"multipart upload left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"multipart upload leaked placeholder inode(s): {leaked}")
+
+        # 3. api_save_text aborted on secondary_data_unsupported -> no residue/leak, original intact.
+        with self.subTest(case="api_save_text"):
+            save_path = self.root / "save_exfat.txt"
+            save_path.write_text("original-content\n", encoding="utf-8")
+            edit_rev = self._edit_rev("/save_exfat.txt")
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(
+                    BUNDLE,
+                    "write_and_verify_secondary_data",
+                    side_effect=BUNDLE.SecondaryDataUnsupportedError(save_path, ["user.tfb.test"]),
+                ),
+            ):
+                status, _rh, body = self.json_request(
+                    "POST",
+                    "/_tfb/api/save",
+                    body={"path": "/save_exfat.txt", "content": "updated-content\n", "expected_rev": edit_rev},
+                    headers={"X-TFB-Action": "1"},
+                )
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get("code"), "secondary_data_unsupported", body)
+            self.assertEqual(save_path.read_text(encoding="utf-8"), "original-content\n")
+            self.assertEqual(leftovers, [], f"api_save_text left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"api_save_text leaked placeholder inode(s): {leaked}")
+
+        # 4. copy_file_verified aborted on CopyCoherenceError -> no residue/leak.
+        with self.subTest(case="copy_file_verified"):
+            src_file = self.root / "copy_src.bin"
+            src_file.write_bytes(b"COPY-SRC-DATA" * 64)
+            stg_dst = self.root / ".tfb-tmp-def02-copy"
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            pfd = BUNDLE.open_dir_fd(self.root)
+            try:
+                fake_sha = "0" * 64
+                src_st = src_file.lstat()
+                with (
+                    mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                    mock.patch.object(BUNDLE, "compute_open_file_sha256", return_value=(fake_sha, src_st, False)),
+                ):
+                    with self.assertRaises(BUNDLE.CopyCoherenceError):
+                        BUNDLE.copy_file_verified(
+                            src_file,
+                            stg_dst,
+                            register_staging=True,
+                            parent_fd=pfd,
+                            staged_name=stg_dst.name,
+                            manage_staging=True,
+                        )
+            finally:
+                BUNDLE.close_fd_quiet(pfd)
+            exists_after = stg_dst.exists() or stg_dst.is_symlink()
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertFalse(exists_after, f"copy_file_verified left staging file: {stg_dst.name}")
+            self.assertEqual(leftovers, [], f"copy_file_verified left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"copy_file_verified leaked placeholder inode(s): {leaked}")
+
+        # 5. register_staging_inode re-binding must evict the superseded placeholder inode.
+        with self.subTest(case="register_staging_inode_eviction"):
+            tmp_p = self.root / ".tfb-tmp-def02-evict"
+            tmp_p.write_bytes(b"evict-test")
+            real_st = tmp_p.lstat()
+            fake_key = (real_st.st_dev, placeholder_base + 0x99)
+            injected_placeholders.add(fake_key)
+            placeholder_st = _proxy_stat(real_st, fake_key[1])
+            BUNDLE.register_staging_inode(tmp_p, placeholder_st)
+            BUNDLE.register_staging_inode(tmp_p, real_st)
+            BUNDLE.unregister_staging_path(tmp_p, (real_st.st_dev, real_st.st_ino))
+            with BUNDLE._FS_STAGING_LOCK:
+                still_active = fake_key in BUNDLE._FS_ACTIVE_STAGING_INODES
+            tmp_p.unlink(missing_ok=True)
+            self.assertFalse(still_active, f"superseded placeholder inode remained active: {fake_key}")
+

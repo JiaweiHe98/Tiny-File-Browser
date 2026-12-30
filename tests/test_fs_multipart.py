@@ -2700,7 +2700,10 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                     os.chmod(d_ro, 0o755)
 
             # SecondaryDataUnsupportedError carries failed_attrs and failed_paths.
-            with mock.patch.object(BUNDLE, "_fs_read_single_xattr", return_value=b"mismatch"):
+            with (
+                mock.patch.object(BUNDLE, "_fs_read_single_xattr", return_value=b"mismatch"),
+                mock.patch.object(BUNDLE, "_fs_darwin_getxattr", return_value=b"mismatch"),
+            ):
                 with self.assertRaises(BUNDLE.SecondaryDataUnsupportedError) as ctx:
                     BUNDLE.write_and_verify_secondary_data(d_empty, {"user.tfb.test": b"expected"}, d_root)
             self.assertEqual(ctx.exception.failed_attrs, ["user.tfb.test"])
