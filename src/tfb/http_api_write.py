@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import stat as _stat
+import sys
 import unicodedata
 
 from .fs import (
@@ -54,7 +55,9 @@ from .integrity import (
     _fs_is_coarse_timestamp_dev,
     close_fd_quiet,
     has_active_staging_in_dir,
+    open_dir_fd,
     read_secondary_data,
+    rmtree_staging_by_dir_fd,
     verify_open_file_sha256,
     verify_open_range_sha256,
     write_and_verify_secondary_data,
@@ -434,12 +437,23 @@ class _HttpWriteApiMixin:
                         try:
                             with os.fdopen(write_fd, "wb") as out:
                                 write_fd = -1
-                                out.write(encoded)
-                                out.flush()
-                                write_and_verify_secondary_data(scope.path, orig_secondary, entry)
-                                if os.name == "posix":
-                                    os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
-                                fsync_file_and_parent(out.fileno(), entry.parent)
+                                try:
+                                    out.write(encoded)
+                                    out.flush()
+                                    scope.bind_inode(os.fstat(out.fileno()))
+                                    write_and_verify_secondary_data(scope.path, orig_secondary, entry)
+                                    if os.name == "posix":
+                                        os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
+                                    fsync_file_and_parent(out.fileno(), entry.parent)
+                                finally:
+                                    try:
+                                        out.flush()
+                                    except OSError:
+                                        pass
+                                    try:
+                                        scope.bind_inode(os.fstat(out.fileno()))
+                                    except OSError:
+                                        pass
                         except SecondaryDataUnsupportedError as exc:
                             if not scope.verify_parent_unchanged():
                                 save_err = (
@@ -457,6 +471,8 @@ class _HttpWriteApiMixin:
                                     },
                                     HTTPStatus.CONFLICT,
                                 )
+                        finally:
+                            close_fd_quiet(write_fd)
 
                         if save_err is None:
                             if not scope.verify_parent_unchanged():
@@ -1444,7 +1460,23 @@ class _HttpWriteApiMixin:
                                     if not recorded:
                                         tainted_inodes.add(ino_key)
                         elif cur_kind == "dir":
-                            shutil.rmtree(entry)
+                            try:
+                                shutil.rmtree(entry)
+                            except OSError as rm_exc:
+                                if sys.platform == "darwin" and rm_exc.errno == errno.ENOTEMPTY:
+                                    del_pfd = open_dir_fd(parent)
+                                    try:
+                                        if del_pfd < 0 or not rmtree_staging_by_dir_fd(
+                                            del_pfd,
+                                            entry.name,
+                                            (cur_lstat.st_dev, cur_lstat.st_ino),
+                                            chmod_readonly=False,
+                                        ):
+                                            raise rm_exc
+                                    finally:
+                                        close_fd_quiet(del_pfd)
+                                else:
+                                    raise
                         else:
                             _fail_del(HTTPStatus.BAD_REQUEST, "can only delete files, symlinks, or folders")
                             break

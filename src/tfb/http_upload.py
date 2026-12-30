@@ -406,10 +406,21 @@ class _HttpUploadMixin:
                         try:
                             with os.fdopen(fd, "wb") as output:
                                 fd = -1
-                                done = reader.stream_part_to(output)
-                                part_body_consumed = True
-                                output.flush()
-                                fsync_file_and_parent(output.fileno(), destination.parent)
+                                try:
+                                    done = reader.stream_part_to(output)
+                                    part_body_consumed = True
+                                    output.flush()
+                                    scope.bind_inode(os.fstat(output.fileno()))
+                                    fsync_file_and_parent(output.fileno(), destination.parent)
+                                finally:
+                                    try:
+                                        output.flush()
+                                    except OSError:
+                                        pass
+                                    try:
+                                        scope.bind_inode(os.fstat(output.fileno()))
+                                    except OSError:
+                                        pass
                         finally:
                             close_fd_quiet(fd)
                         final_dest = self._commit_atomic_upload(
@@ -550,14 +561,25 @@ class _HttpUploadMixin:
                     try:
                         with os.fdopen(fd, "wb") as output:
                             fd = -1
-                            while remaining > 0:
-                                chunk = self.rfile.read(min(self.cfg.chunk_size, remaining))
-                                if not chunk:
-                                    raise ValueError("unexpected EOF during upload")
-                                output.write(chunk)
-                                remaining -= len(chunk)
-                            output.flush()
-                            fsync_file_and_parent(output.fileno(), destination.parent)
+                            try:
+                                while remaining > 0:
+                                    chunk = self.rfile.read(min(self.cfg.chunk_size, remaining))
+                                    if not chunk:
+                                        raise ValueError("unexpected EOF during upload")
+                                    output.write(chunk)
+                                    remaining -= len(chunk)
+                                output.flush()
+                                scope.bind_inode(os.fstat(output.fileno()))
+                                fsync_file_and_parent(output.fileno(), destination.parent)
+                            finally:
+                                try:
+                                    output.flush()
+                                except OSError:
+                                    pass
+                                try:
+                                    scope.bind_inode(os.fstat(output.fileno()))
+                                except OSError:
+                                    pass
                     finally:
                         close_fd_quiet(fd)
                     final_dest = self._commit_atomic_upload(
