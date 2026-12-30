@@ -55,10 +55,12 @@ function setPickerStatus(message, kind = "info") {
     if (!el.pickerStatus) return;
     if (!message) {
         el.pickerStatus.innerHTML = "&nbsp;";
+        el.pickerStatus.title = "";
         el.pickerStatus.className = "picker-status is-empty";
         return;
     }
     el.pickerStatus.textContent = message;
+    el.pickerStatus.title = message;
     el.pickerStatus.className = "picker-status " + kind;
 }
 
@@ -438,16 +440,17 @@ async function submitPicker() {
         pickerState.submitting = false;
         const resList = err && err.data && err.data.results;
         const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+        const errMsg = formatApiError(err, "Operation failed");
         if (summary && (summary.completed.length || summary.partial.length)) {
             const doneSet = new Set(summary.completed.map((r) => r.source));
             pickerState.paths = pickerState.paths.filter((p) => !doneSet.has(p));
             pickerState.items = pickerState.items.filter((it) => it && !doneSet.has(it.path));
-            const statusMsg = `${summary.completed.length} done${summary.partial.length ? ", " + summary.partial.length + " partial (source kept)" : ""}: ${err.message || "Operation stopped"}`;
+            const statusMsg = `${summary.completed.length} done${summary.partial.length ? ", " + summary.partial.length + " partial (source kept)" : ""}: ${formatApiError(err, "Operation stopped")}`;
             setPickerStatus(statusMsg, "error");
             updatePickerFooter(true);
             await loadDirectory(state.currentPath, { preserveScroll: true });
         } else {
-            setPickerStatus(err.message || "Operation failed", "error");
+            setPickerStatus(errMsg, "error");
             updatePickerFooter(true);
             if (err && err.status === 409) {
                 await loadDirectory(state.currentPath, { preserveScroll: true });
@@ -456,18 +459,38 @@ async function submitPicker() {
     }
 }
 
-async function moveOrCopyEntries(paths, op) {
+async function moveOrCopyEntries(paths, op, pinnedOverride = null) {
     if (!paths || !paths.length || state.info.read_only) return;
     if (el.pickerDialog.open) return;
-    const rawItems = paths.map((p) => resolveEntry(p) || { path: p, name: _pickerBaseName(p), kind: "file" });
+    const overrideMap = new Map();
+    if (Array.isArray(pinnedOverride)) {
+        for (const it of pinnedOverride) {
+            const frozen = freezePinnedEntry(it);
+            if (frozen) overrideMap.set(frozen.path, frozen);
+        }
+    }
+    const rawItems = [];
+    for (const p of paths) {
+        const pinned = overrideMap.get(p) || resolvePinnedEntry(p);
+        if (!pinned) {
+            toast("Selection is no longer valid; refresh and reselect.", "error");
+            return;
+        }
+        rawItems.push(pinned);
+    }
     const pinnedItems = [];
+    const verifiedCoarse = [];
     try {
         for (const it of rawItems) {
-            const rev = await _resolveCoarseFileRev(it);
-            pinnedItems.push(rev && rev !== it.rev ? { ...it, rev } : it);
+            const verified = await _verifyCoarseFileContinuity(it);
+            if (verified.verifiedCoarse) verifiedCoarse.push(verified);
+            pinnedItems.push(verified.rev && verified.rev !== it.rev ? Object.freeze({ ...it, rev: verified.rev }) : it);
         }
     } catch (err) {
-        toast(err.message || "Failed to verify selection", "error");
+        toast(formatApiError(err, "Failed to verify selection"), "error");
+        if (err && err.status === 409) {
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+        }
         return;
     }
     const verb = op === "move" ? "Move" : "Copy";
@@ -487,10 +510,22 @@ async function moveOrCopyEntries(paths, op) {
     el.pickerTitle.textContent = `${verb} ${paths.length} item${paths.length === 1 ? "" : "s"}`;
     const visibleSet = new Set(getVisibleEntries().map((e) => e.path));
     const hiddenCount = paths.filter((p) => !visibleSet.has(p)).length;
-    let namesPreview = paths.length === 1 ? _pickerBaseName(paths[0]) : `${paths.length} selected items`;
+    let namesPreview;
+    if (pinnedItems.length === 1) {
+        namesPreview = pinnedItems[0].name || _pickerBaseName(paths[0]);
+    } else {
+        const selSummary = formatSelectionSummary(pinnedItems);
+        const kindPart = selSummary.kindBreakdown ? ` (${selSummary.kindBreakdown})` : "";
+        namesPreview = `${pinnedItems.length} selected items${kindPart}: ${selSummary.namedPreview}`;
+    }
     if (hiddenCount > 0) namesPreview += ` (${hiddenCount} hidden by filter)`;
     el.pickerSubtitle.textContent = namesPreview;
     el.pickerSubtitle.title = namesPreview;
+    const coarseNote = formatCoarseVerificationNotice(verifiedCoarse);
+    if (el.pickerNotice) {
+        el.pickerNotice.textContent = coarseNote;
+        el.pickerNotice.hidden = !coarseNote;
+    }
     el.pickerMkdirBtn.hidden = false;
     hidePickerMkdir();
     exitPickerPathEdit();
@@ -523,6 +558,10 @@ function pickFileForDiff(baseEntry) {
         el.pickerTitle.textContent = "Compare with...";
         el.pickerSubtitle.textContent = baseEntry.name;
         el.pickerSubtitle.title = baseEntry.path;
+        if (el.pickerNotice) {
+            el.pickerNotice.textContent = "";
+            el.pickerNotice.hidden = true;
+        }
         el.pickerMkdirBtn.hidden = true;
         hidePickerMkdir();
         exitPickerPathEdit();
@@ -588,7 +627,7 @@ el.pickerMkdirForm.addEventListener("submit", async (ev) => {
         await loadPickerDir(pickerState.browsePath, { autoSelectName: name });
         toast("Created folder " + name, "ok");
     } catch (err) {
-        setPickerStatus(err.message || "Cannot create folder", "error");
+        setPickerStatus(formatApiError(err, "Cannot create folder"), "error");
         el.pickerMkdirInput.focus();
     }
 });

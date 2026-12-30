@@ -211,6 +211,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 ? new Set(state.entries.map((e) => e.name))
                 : null;
             const batchUncertain = [];
+            const overwrittenPaths = [];
             if (Array.isArray(currentBatch.enumErrors) && currentBatch.enumErrors.length) {
                 for (const errObj of currentBatch.enumErrors) {
                     failedCount += 1;
@@ -330,7 +331,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                             batchDestChanged = true;
                         }
                         const partial = err && err.data && err.data.dir_results;
-                        applyDirOutcomes(partial, (err && err.message) || "Failed");
+                        applyDirOutcomes(partial, formatApiError(err, "Failed"));
                     }
                 }
             } else if (dirRows.length && state.uploadCanceled) {
@@ -394,6 +395,10 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                         } else {
                             savedCount += 1;
                             const savedPath = Array.isArray(data.saved) ? data.saved[0] : "";
+                            if (currentBatch.conflict === "overwrite") {
+                                if (savedPath) overwrittenPaths.push(savedPath);
+                                overwrittenPaths.push(_joinRel(currentBatch.targetDir, rel));
+                            }
                             const savedName = savedPath ? savedPath.split("/").pop() : "";
                             const origName = rel.split("/").pop();
                             if (savedName && origName && savedName !== origName) {
@@ -411,7 +416,12 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                             batchDestChanged = true;
                         }
                         failedCount += 1;
-                        right.textContent = (data && data.error) || ("HTTP " + xhr.status);
+                        const errText = formatApiError(
+                            { message: (data && data.error) || ("HTTP " + xhr.status), data: parsedOk ? data : null },
+                            "HTTP " + xhr.status
+                        );
+                        right.textContent = errText;
+                        right.title = errText;
                         right.className = "status-err";
                         right.dataset.outcome = "failed";
                     }
@@ -475,6 +485,9 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 }
             }
 
+            if (overwrittenPaths.length) {
+                invalidateSelectedPaths(overwrittenPaths, "overwritten");
+            }
             const curPrefix = state.currentPath === "/" ? "/" : state.currentPath + "/";
             if (
                 batchDestChanged ||

@@ -243,7 +243,7 @@ el.bulkZipBtn.addEventListener("click", () => {
 if (el.bulkDiffBtn) {
     el.bulkDiffBtn.addEventListener("click", () => {
         const files = Array.from(state.selected)
-            .map((p) => resolveEntry(p))
+            .map((p) => resolvePinnedEntry(p) || resolveEntry(p))
             .filter((e) => isRegularAccessibleFile(e));
         if (files.length === 2) {
             openDiff(files[0].path, files[1].path);

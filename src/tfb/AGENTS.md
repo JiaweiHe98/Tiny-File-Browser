@@ -6,25 +6,26 @@
 
 ---
 
-## Module Catalog (19 `.py` Files)
+## Module Catalog (20 `.py` Files)
 
-### Bundled (`scripts/build.py:MODULE_ORDER`, 16 Files)
+### Bundled (`scripts/build.py:MODULE_ORDER`, 17 Files)
 1. `config.py` — `APP_NAME`, `__version__`, `INTERNAL_PREFIX`, `ServerConfig`
-2. `fs.py` (`_FS_*`) — two-tier path confinement, `lstat()`, 2-pass move/copy planners, search, Range, binary sniffing, SHA-256
-3. `exif.py` (`_EXIF_*`) — bounded pure-stdlib EXIF/IFD1 JPEG thumbnail & dimension parser
-4. `diff.py` (`_DIFF_*`) — pure-stdlib text/binary/image diff engine (`O(N)` trim, gap slices, word marks, head/tail cap)
-5. `multipart.py` — streaming multipart parser and RFC 5987 `Content-Disposition` decoder
-6. `archive.py` (`_ARCHIVE_*`) — chunked zero-temp-disk ZIP/TAR/TAR.GZ streamer and `build_archive_basename()`
-7. `ws.py` — thread-safe RFC 6455 `WebSocketHub` (per-client write lock, async queue, Ping/Pong)
-8. `watcher.py` (`_WATCH_*`, `_IN_*`) — ref-counted `DirectoryWatcher` (Linux `inotify` via `ctypes` + `1.5s` `scandir` fallback; 0 idle watches/CPU)
-9. `http_base.py` (`_HTTP_*`) — transport helpers, auth/CSRF/writable guards, JSON/shell/HTML/error writers (`_HttpBaseMixin`)
-10. `http_api_read.py` (`_HTTP_*`) — read-only JSON API endpoints (`_HttpReadApiMixin`)
-11. `http_api_write.py` (`_HTTP_*`) — mutating JSON API endpoints (`_HttpWriteApiMixin`)
-12. `http_transfer.py` (`_HTTP_*`) — file serving, Range/`sendfile`, and streaming archives (`_HttpTransferMixin`)
-13. `http_upload.py` (`_HTTP_*`) — atomic raw single-file and multipart uploads (`_HttpUploadMixin`)
-14. `http_handler.py` — `FileBrowserHandler` (routing, WS upgrade, final mixin composition). **Hard AST invariant:** keep `class FileBrowserHandler`, `_route_get`, and `_route_post` directly in `http_handler.py` (`test_ws_security_cli.py` parses them for the `/_tfb/*` security matrix). Access `watcher.py` via `getattr(self.server, "fs_watcher", None)`.
-15. `server.py` — dual-stack IPv4/IPv6 `ReusableTCPServer`, NIC IP resolution, `fs_watcher` wiring, idle watchdog
-16. `cli.py` — CLI parser, auto-port fallback, startup banner
+2. `integrity.py` (`_INT_*`) — backend integrity kernel: volume capabilities, 2-pass open-fd coherence verification, `StagingScope` + `dir_fd` cleanup & orphan isolation, uniform file/dir secondary data & AppleDouble reconciliation, `BatchInodeTracker` & cross-volume hard-link planning
+3. `fs.py` (`_FS_*`) — two-tier path confinement, `lstat()`, 2-pass move/copy planners, search, Range, binary sniffing, SHA-256
+4. `exif.py` (`_EXIF_*`) — bounded pure-stdlib EXIF/IFD1 JPEG thumbnail & dimension parser
+5. `diff.py` (`_DIFF_*`) — pure-stdlib text/binary/image diff engine (`O(N)` trim, gap slices, word marks, head/tail cap)
+6. `multipart.py` — streaming multipart parser and RFC 5987 `Content-Disposition` decoder
+7. `archive.py` (`_ARCHIVE_*`) — chunked zero-temp-disk ZIP/TAR/TAR.GZ streamer and `build_archive_basename()`
+8. `ws.py` — thread-safe RFC 6455 `WebSocketHub` (per-client write lock, async queue, Ping/Pong)
+9. `watcher.py` (`_WATCH_*`, `_IN_*`) — ref-counted `DirectoryWatcher` (Linux `inotify` via `ctypes` + `1.5s` `scandir` fallback; 0 idle watches/CPU)
+10. `http_base.py` (`_HTTP_*`) — transport helpers, auth/CSRF/writable guards, JSON/shell/HTML/error writers (`_HttpBaseMixin`)
+11. `http_api_read.py` (`_HTTP_*`) — read-only JSON API endpoints (`_HttpReadApiMixin`)
+12. `http_api_write.py` (`_HTTP_*`) — mutating JSON API endpoints (`_HttpWriteApiMixin`)
+13. `http_transfer.py` (`_HTTP_*`) — file serving, Range/`sendfile`, and streaming archives (`_HttpTransferMixin`)
+14. `http_upload.py` (`_HTTP_*`) — atomic raw single-file and multipart uploads (`_HttpUploadMixin`)
+15. `http_handler.py` — `FileBrowserHandler` (routing, WS upgrade, final mixin composition). **Hard AST invariant:** keep `class FileBrowserHandler`, `_route_get`, and `_route_post` directly in `http_handler.py` (`test_ws_security_cli.py` parses them for the `/_tfb/*` security matrix). Access `watcher.py` via `getattr(self.server, "fs_watcher", None)`.
+16. `server.py` — dual-stack IPv4/IPv6 `ReusableTCPServer`, NIC IP resolution, `fs_watcher` wiring, idle watchdog
+17. `cli.py` — CLI parser, auto-port fallback, startup banner
 
 ### Package & Dev-Only (3 Files, Outside `MODULE_ORDER`)
 - `__init__.py` — package metadata export
@@ -37,7 +38,7 @@
 
 - **100% Python stdlib at runtime:** Zero third-party imports anywhere under `src/tfb/`. Do not add any non-`tfb` file or directory directly under `src/` (prevents `sys.path` shadowing).
 - **Flat bundled Python namespace:** `scripts/build.py` strips relative imports and concatenates all `MODULE_ORDER` files into one flat module.
-  - Prefix module-private constants and helpers uniquely (`_ARCHIVE_*`, `_EXIF_*`, `_DIFF_*`, `_WATCH_*`, `_IN_*`, `_FS_*`, `_HTTP_*`, `_DEV_*`, `_STATIC_DIR`).
+  - Prefix module-private constants and helpers uniquely (`_INT_*`, `_ARCHIVE_*`, `_EXIF_*`, `_DIFF_*`, `_WATCH_*`, `_IN_*`, `_FS_*`, `_HTTP_*`, `_DEV_*`, `_STATIC_DIR`).
   - Keep stdlib import aliases consistent across modules (e.g., `import datetime as _dt`, `import stat as _stat`).
   - Never introduce duplicate top-level `def`, `class`, or assignment names across `MODULE_ORDER`.
 - **Security guard ordering:**

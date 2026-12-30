@@ -3,6 +3,7 @@
 const TFB_DRAG_MIME = "application/x-tfb-entries";
 let dragDepth = 0;
 let internalDragPaths = [];
+let internalDragItems = new Map();
 let internalDragEls = [];
 let activeDropTargetEl = null;
 let dropAltHeld = false;
@@ -46,6 +47,7 @@ function clearDragState() {
     }
     internalDragEls = [];
     internalDragPaths = [];
+    internalDragItems.clear();
     dropAltHeld = false;
     _clearDropTarget();
     el.dropZone.classList.remove("dragging");
@@ -100,9 +102,16 @@ function _paintDragFeedback(targetEl, isInternal, copyMode) {
     }
 }
 
-function beginInternalDrag(ev, paths) {
+function beginInternalDrag(ev, paths, items = []) {
     if (state.info.read_only || !paths || !paths.length) return;
     internalDragPaths = paths.slice();
+    internalDragItems.clear();
+    if (Array.isArray(items)) {
+        for (const it of items) {
+            const frozen = freezePinnedEntry(it);
+            if (frozen) internalDragItems.set(frozen.path, frozen);
+        }
+    }
     dropAltHeld = Boolean(ev.altKey);
     const pathSet = new Set(internalDragPaths);
     internalDragEls = Array.from(
@@ -184,6 +193,7 @@ document.addEventListener("drop", async (ev) => {
     const dest = targetEl ? targetEl.dataset.dropDir : "";
     const copyMode = Boolean(ev.altKey || dropAltHeld);
     let paths = internalDragPaths.slice();
+    const dragItemMap = new Map(internalDragItems);
     if (isInternal && !paths.length && ev.dataTransfer) {
         try { paths = JSON.parse(ev.dataTransfer.getData(TFB_DRAG_MIME) || "[]"); } catch (_) { paths = []; }
     }
@@ -202,19 +212,44 @@ document.addEventListener("drop", async (ev) => {
             toast(issue, "error");
             return;
         }
+        const pinnedItems = [];
+        for (const p of paths) {
+            const pinned = dragItemMap.get(p) || resolvePinnedEntry(p);
+            if (!pinned) {
+                toast("Selection is no longer valid; refresh and drag again.", "error");
+                return;
+            }
+            pinnedItems.push(pinned);
+        }
         try {
             const op = copyMode ? "copy" : "move";
             const body = { sources: paths, destination: dest };
             if (dropDestId) body.expected_dest_id = dropDestId;
             const expected = {};
-            for (const p of paths) {
-                const item = resolveEntry(p);
-                if (item && (item.kind || item.rev)) {
-                    const resolvedRev = await _resolveCoarseFileRev(item);
-                    expected[p] = { kind: item.kind || "", rev: resolvedRev };
+            const verifiedCoarse = [];
+            for (const item of pinnedItems) {
+                if (item.kind || item.rev) {
+                    const verified = await _verifyCoarseFileContinuity(item);
+                    expected[item.path] = { kind: item.kind || "", rev: verified.rev };
+                    if (verified.verifiedCoarse) verifiedCoarse.push(verified);
                 }
             }
             if (Object.keys(expected).length) body.expected = expected;
+            if (verifiedCoarse.length > 0) {
+                const verb = copyMode ? "Copy" : "Move";
+                const selSummary = formatSelectionSummary(pinnedItems);
+                const itemDesc = pinnedItems.length === 1
+                    ? `"${pinnedItems[0].name || paths[0].split("/").pop()}"`
+                    : `${pinnedItems.length} items${selSummary.kindBreakdown ? " (" + selSummary.kindBreakdown + ")" : ""}: ${selSummary.namedPreview}`;
+                const confirmed = await openConfirm({
+                    title: `Confirm ${verb}`,
+                    message: `${verb} ${itemDesc} to "${dest}"?`,
+                    hint: formatCoarseVerificationNotice(verifiedCoarse),
+                    confirmText: verb,
+                    danger: false,
+                });
+                if (!confirmed) return;
+            }
             const res = await apiPost("/_tfb/api/" + op, body);
             if (Array.isArray(res.results)) {
                 applyBatchResults(res.results);
@@ -228,11 +263,12 @@ document.addEventListener("drop", async (ev) => {
         } catch (err) {
             const resList = err && err.data && err.data.results;
             const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+            const errMsg = formatApiError(err, "Operation failed");
             if (summary && (summary.completed.length || summary.partial.length)) {
-                toast(`${summary.completed.length} done: ${err.message || "Operation stopped"}`, "error");
+                toast(`${summary.completed.length} done: ${formatApiError(err, "Operation stopped")}`, "error");
                 await loadDirectory(state.currentPath, { preserveScroll: true });
             } else {
-                toast(err.message || "Operation failed", "error");
+                toast(errMsg, "error");
                 if (err && err.status === 409) {
                     await loadDirectory(state.currentPath, { preserveScroll: true });
                 }

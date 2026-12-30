@@ -189,35 +189,47 @@ jobs:
             node --check "$f"
           done
 
-      - name: Mount disposable APFS, case-sensitive HFS+, and FAT32 images
+      - name: Mount disposable APFS, case-sensitive HFS+, FAT32, and exFAT images
         run: |
           set -euo pipefail
           VOL_ROOT="/tmp/tfb-ci-volumes"
           rm -rf "${VOL_ROOT}"
-          mkdir -p "${VOL_ROOT}/apfs" "${VOL_ROOT}/hfsx" "${VOL_ROOT}/fat32"
+          mkdir -p "${VOL_ROOT}/apfs" "${VOL_ROOT}/hfsx" "${VOL_ROOT}/fat32" "${VOL_ROOT}/exfat"
           hdiutil create -size 256m -type SPARSE -ov -fs APFS -volname TFB_APFS "${VOL_ROOT}/apfs.sparseimage"
           hdiutil create -size 256m -type SPARSE -ov -fs "Case-sensitive HFS+" -volname TFB_HFSX "${VOL_ROOT}/hfsx.sparseimage"
           hdiutil create -size 256m -type SPARSE -ov -fs "MS-DOS FAT32" -volname TFB_FAT32 "${VOL_ROOT}/fat32.sparseimage"
+          hdiutil create -size 128m -type UDIF -layout MBRSPUD -fs ExFAT -ov -volname TFB_EXFAT "${VOL_ROOT}/exfat.dmg"
           hdiutil attach "${VOL_ROOT}/apfs.sparseimage" -mountpoint "${VOL_ROOT}/apfs" -nobrowse -noautoopen
           hdiutil attach "${VOL_ROOT}/hfsx.sparseimage" -mountpoint "${VOL_ROOT}/hfsx" -nobrowse -noautoopen
           hdiutil attach "${VOL_ROOT}/fat32.sparseimage" -mountpoint "${VOL_ROOT}/fat32" -nobrowse -noautoopen
+          hdiutil attach "${VOL_ROOT}/exfat.dmg" -mountpoint "${VOL_ROOT}/exfat" -nobrowse -noautoopen
 
       - name: Probe mounted volume distinctness and capabilities
         run: |
+          mount | grep "/tmp/tfb-ci-volumes/" || true
           python3 -BP - <<'PY'
+          import ctypes
           import errno
           import os
           from pathlib import Path
+          import subprocess
           import unicodedata
 
           vols = {
               "apfs": Path("/tmp/tfb-ci-volumes/apfs"),
               "hfsx": Path("/tmp/tfb-ci-volumes/hfsx"),
               "fat32": Path("/tmp/tfb-ci-volumes/fat32"),
+              "exfat": Path("/tmp/tfb-ci-volumes/exfat"),
           }
+          libc = ctypes.CDLL(None, use_errno=True)
+          libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+          libc.setxattr.restype = ctypes.c_int
+          mount_out = subprocess.check_output(["mount"], text=True)
           devs = {"tmp": Path("/tmp").stat().st_dev}
           for name, root in vols.items():
               assert root.is_dir(), f"missing mount {root}"
+              mount_lines = [ln for ln in mount_out.splitlines() if str(root) in ln]
+              assert mount_lines, f"{name}: mount line not found for {root}"
               st = root.stat()
               assert st.st_dev not in devs.values(), f"{name} shares st_dev={st.st_dev}"
               devs[name] = st.st_dev
@@ -254,28 +266,55 @@ jobs:
               finally:
                   rf_base.unlink(missing_ok=True)
 
+              ad_base = root / "tfbcapad"
+              ad_sidecar = root / "._tfbcapad"
+              ad_base.write_bytes(b"x")
+              uses_appledouble = False
+              try:
+                  rc = int(libc.setxattr(os.fsencode(str(ad_base)), b"org.example.tfb.cap", b"v", 1, 0, 1))
+                  if rc == 0:
+                      uses_appledouble = ad_sidecar.exists()
+              except OSError:
+                  uses_appledouble = False
+              finally:
+                  ad_base.unlink(missing_ok=True)
+                  ad_sidecar.unlink(missing_ok=True)
+
               print(
                   f"{name}: st_dev={st.st_dev} case_fold={case_fold} "
-                  f"unicode_norm={unicode_norm} hardlink={hardlink_ok} rsrc={rsrc_ok}"
+                  f"unicode_norm={unicode_norm} hardlink={hardlink_ok} "
+                  f"rsrc={rsrc_ok} uses_appledouble_xattrs={uses_appledouble} "
+                  f"mount={mount_lines[0]}"
               )
           PY
+
+      - name: Install Playwright and Chromium (macOS E2E)
+        run: |
+          python3 -BP -m pip install playwright
+          python3 -BP -m playwright install chromium
+          python3 -BP -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); b.close(); p.stop(); print('macOS Chromium launch OK')"
 
       - name: Run macOS multi-storage test suites
         env:
           TFB_TEST_APFS_DIR: /tmp/tfb-ci-volumes/apfs
           TFB_TEST_HFSX_DIR: /tmp/tfb-ci-volumes/hfsx
           TFB_TEST_FAT32_DIR: /tmp/tfb-ci-volumes/fat32
+          TFB_TEST_EXFAT_DIR: /tmp/tfb-ci-volumes/exfat
           TFB_REQUIRE_MULTI_STORAGE: "1"
+          TFB_REQUIRE_E2E: "1"
         run: |
           PYTHONPATH=. python3 -BP -m unittest -v tests/test_frontend_build_and_http.py
           if [ -f tests/test_cross_storage.py ]; then
             PYTHONPATH=. python3 -BP -m unittest -v tests/test_fs_multipart.py tests/test_http_api.py tests/test_transfers_archive.py tests/test_edge_cases_and_cli.py tests/test_ws_security_cli.py tests/test_cross_storage.py
           fi
+          if [ -f tests/test_e2e_cross_storage.py ]; then
+            PYTHONPATH=. python3 -BP -m unittest -v tests/test_e2e_cross_storage.py
+          fi
 
       - name: Detach and clean disposable disk images
         if: always()
         run: |
-          for mnt in apfs hfsx fat32; do
+          for mnt in apfs hfsx fat32 exfat; do
             hdiutil detach "/tmp/tfb-ci-volumes/${mnt}" -force || true
           done
           rm -rf /tmp/tfb-ci-volumes

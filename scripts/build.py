@@ -38,6 +38,7 @@ OUTPUT_FILE = REPO_ROOT / "file_browser.py"
 
 MODULE_ORDER = [
     "config.py",
+    "integrity.py",
     "fs.py",
     "exif.py",
     "diff.py",

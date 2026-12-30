@@ -72,7 +72,7 @@ function _appendMenuSep() {
 function _getSelectedRegularFiles() {
     const files = [];
     for (const p of state.selected) {
-        const item = resolveEntry(p);
+        const item = resolvePinnedEntry(p) || resolveEntry(p);
         if (item && !item.is_dir && !item.broken && !item.escaped) files.push(item);
     }
     return files;
@@ -83,6 +83,8 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
         closeRowMenu();
         return;
     }
+    const pinned = freezePinnedEntry(entry);
+    if (!pinned) return;
     hideNameTooltip();
     closeAllDropdowns(el.rowMenu);
     if (activeRowMenuAnchor) activeRowMenuAnchor.setAttribute("aria-expanded", "false");
@@ -91,42 +93,42 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
     activeRowMenuTr = itemEl || (anchorOrPoint instanceof Element ? anchorOrPoint.closest("tr, .folder-card, .file-card") : null);
     el.rowMenu.innerHTML = "";
 
-    const accessible = !entry.broken && !entry.escaped;
+    const accessible = !pinned.broken && !pinned.escaped;
     if (!state.info.read_only || accessible) {
-        const isSel = state.selected.has(entry.path);
+        const isSel = state.selected.has(pinned.path);
         _appendMenuButton(isSel ? "Deselect" : "Select", () => {
             const visible = getVisibleEntries();
-            if (isSel) deselectPath(entry.path);
-            else selectEntry(entry);
-            state.lastCheckedIndex = visible.findIndex((e) => e.path === entry.path);
+            if (isSel) deselectPath(pinned.path);
+            else selectEntry(pinned);
+            state.lastCheckedIndex = visible.findIndex((e) => e.path === pinned.path);
             syncSelectionDom(visible);
         });
         if (accessible || !state.info.read_only) _appendMenuSep();
     }
 
     if (accessible) {
-        if (!entry.is_dir) {
+        if (!pinned.is_dir) {
             _appendMenuButton("Preview", () => openPreview(entry));
-            _appendMenuLink("Download", "/_tfb/download" + entry.href);
-            _appendMenuButton("Copy curl command", () => copyCurlCommand(entry));
-            _appendMenuButton("SHA-256 checksum", () => showChecksum(entry));
+            _appendMenuLink("Download", "/_tfb/download" + pinned.href);
+            _appendMenuButton("Copy curl command", () => copyCurlCommand(pinned));
+            _appendMenuButton("SHA-256 checksum", () => showChecksum(pinned));
             _appendMenuButton("Compare with...", async () => {
                 const target = await pickFileForDiff(entry);
-                if (target) openDiff(entry.path, target);
+                if (target) openDiff(pinned.path, target);
             });
         } else {
-            _appendMenuLink("Download ZIP", "/_tfb/archive" + entry.href + "?format=zip");
-            _appendMenuLink("Download TAR.GZ", "/_tfb/archive" + entry.href + "?format=tar&compress=1");
+            _appendMenuLink("Download ZIP", "/_tfb/archive" + pinned.href + "?format=zip");
+            _appendMenuLink("Download TAR.GZ", "/_tfb/archive" + pinned.href + "?format=tar&compress=1");
         }
     }
 
     if (!state.info.read_only) {
         if (accessible) _appendMenuSep();
-        _appendMenuButton("Rename", () => renameEntry(entry));
-        _appendMenuButton("Move...", () => moveOrCopyEntries([entry.path], "move"));
-        _appendMenuButton("Copy...", () => moveOrCopyEntries([entry.path], "copy"));
+        _appendMenuButton("Rename", () => renameEntry(pinned));
+        _appendMenuButton("Move...", () => moveOrCopyEntries([pinned.path], "move", [pinned]));
+        _appendMenuButton("Copy...", () => moveOrCopyEntries([pinned.path], "copy", [pinned]));
         _appendMenuSep();
-        _appendMenuButton("Delete", () => deleteEntries([entry.path], entry), "danger");
+        _appendMenuButton("Delete", () => deleteEntries([pinned.path], pinned), "danger");
     }
 
     if (!el.rowMenu.children.length) {
@@ -245,11 +247,22 @@ function closeAllDropdowns(exceptPanel = null) {
     return closed;
 }
 
-function setConflictPolicy(value) {
+function setConflictPolicy(value, { fromUser = false } = {}) {
     const labels = { rename: "Rename", overwrite: "Overwrite", skip: "Skip" };
+    const titles = {
+        rename: "Upload conflict policy: Rename keeps existing files and saves uploads with a numbered suffix",
+        overwrite: "Upload conflict policy: Overwrite replaces existing file data and extended attributes / resource forks (keeps POSIX permissions)",
+        skip: "Upload conflict policy: Skip leaves existing files untouched",
+    };
     if (!labels[value]) return;
     state.conflictPolicy = value;
-    if (el.conflictDropdown) el.conflictDropdown.dataset.value = value;
+    if (el.conflictDropdown) {
+        el.conflictDropdown.dataset.value = value;
+        el.conflictDropdown.classList.toggle("is-overwrite", value === "overwrite");
+    }
+    if (el.conflictTrigger) {
+        el.conflictTrigger.title = titles[value] || "Upload conflict policy";
+    }
     if (el.conflictLabel) el.conflictLabel.textContent = labels[value];
     if (el.conflictPanel) {
         for (const opt of el.conflictPanel.querySelectorAll("[role='option']")) {
@@ -259,6 +272,9 @@ function setConflictPolicy(value) {
         }
     }
     lsSet(STORAGE_CONFLICT, value);
+    if (fromUser && value === "overwrite") {
+        toast("Overwrite replaces existing file data and extended attributes / resource forks (keeps POSIX permissions)", "warn");
+    }
 }
 
 function bindDropdownKeyboard(trigger, panel) {
@@ -313,7 +329,7 @@ function initDropdowns() {
         el.conflictPanel.addEventListener("click", (ev) => {
             const option = ev.target.closest("[role='option']");
             if (!option) return;
-            setConflictPolicy(option.dataset.value);
+            setConflictPolicy(option.dataset.value, { fromUser: true });
             closeAllDropdowns();
             el.conflictTrigger.focus();
         });

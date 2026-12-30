@@ -304,7 +304,7 @@ async function loadHexPage(entry, rawOffset, { resetRev = false } = {}) {
         const cr = resp.headers.get("Content-Range") || "";
         const m = cr.match(/\/(\d+)/);
         const total = m ? Number(m[1]) : Math.max(totalHint, offset + buf.length);
-        entry.size = total;
+        if (!Object.isFrozen(entry)) entry.size = total;
         _renderHexBytes(offset, buf, total);
     } catch (err) {
         if (reqId !== previewHexReqId || !hexState.active) return;
@@ -318,7 +318,9 @@ function mountHexViewer(entry) {
     teardownHexViewer();
     hexState.active = true;
     state.previewMode = "hex";
+    state.editorPhase = "viewing";
     state.previewEditing = false;
+    state.editorDraftEpoch += 1;
     state.previewEditBaseline = "";
     syncPreviewDirtyBadge();
 

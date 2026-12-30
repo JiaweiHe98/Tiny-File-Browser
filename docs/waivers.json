@@ -84,6 +84,23 @@
       "rationale": "v2.2.4 sits at 359,765 B / 368,640 B (only 8,875 B disk headroom). Implementing the 26 A/C cross-storage data-integrity findings in v2.2.5 (volume capability probing, directory identity tokens, descriptor-anchored staging, cross-platform atomic no-clobber via renameat2/renameatx_np, macOS resource-fork and safe user-xattr preservation, verified copy and rmdir-only cross-device move, fail-loud streaming checks, and upload/editor recovery) requires raising bounded artifact ceilings while remaining 100% stdlib at runtime.",
       "replacement_coverage": "Enforced deterministically via scripts/build.py --check --stats, scripts/check_guardrails.py, and tests/test_frontend_build_and_http.py against updated SSOT ceilings in docs/architecture/budgets.json (420 KiB disk / 146 KiB gzip wire / 72 KiB cold shell gzip), paired with 5-layer and macOS hdiutil regressions for all 26 A/C findings.",
       "approved_in_pr": "Human Maintainer approval in v2.2.5 Prep-A/Prep-B planning conversation"
+    },
+    {
+      "id": "WAIVER-v2.3.0-01",
+      "category": "budget-ceiling",
+      "targets": [
+        "artifacts.file_browser_disk_bytes",
+        "artifacts.file_browser_gzip_bytes",
+        "artifacts.shell_gzip_bytes"
+      ],
+      "max_values": {
+        "artifacts.file_browser_disk_bytes": 2097152,
+        "artifacts.file_browser_gzip_bytes": 524288,
+        "artifacts.shell_gzip_bytes": 163840
+      },
+      "rationale": "v2.2.5 sits at 429,989 B / 430,080 B (only 91 B disk headroom), pressuring terse code golfing and point-patch shortcuts that left D01-D10 open. Raising bounded engineering ceilings to 2 MiB disk / 512 KiB gzip wire / 160 KiB cold shell gzip enables extracting a clean, readable, zero-dependency backend integrity kernel (src/tfb/integrity.py) and immutable frontend selection/editor state machines with correctness prioritized ahead of size tightening.",
+      "replacement_coverage": "Enforced deterministically via scripts/build.py --check --stats, scripts/check_guardrails.py, and tests/test_frontend_build_and_http.py against updated SSOT ceilings in docs/architecture/budgets.json (2 MiB disk / 512 KiB gzip wire / 160 KiB cold shell gzip), paired with 5-layer, Playwright E2E, and macOS APFS/HFSX/FAT32/exFAT regressions for D01-D10.",
+      "approved_in_pr": "Human Maintainer approval in v2.3.0 Prep-A/Prep-B planning conversation"
     }
   ]
 }

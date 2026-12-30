@@ -28,10 +28,39 @@ async function loadInfo() {
     }
 }
 
+function freezePinnedEntry(entry) {
+    if (!entry || !entry.path) return null;
+    if (Object.isFrozen(entry) && typeof entry.pinnedAt === "number") return entry;
+    const rawPath = String(entry.path);
+    const fallbackName = rawPath.split("/").pop() || rawPath;
+    return Object.freeze({
+        path: rawPath,
+        name: entry.name || fallbackName,
+        kind: entry.kind || (entry.is_dir ? "dir" : "file"),
+        is_dir: Boolean(entry.is_dir),
+        size: entry.size ?? null,
+        size_human: entry.size_human || "",
+        mtime: entry.mtime ?? null,
+        mtime_str: entry.mtime_str || "",
+        rev: entry.rev || "",
+        dir_id: entry.dir_id || "",
+        coarse_timestamp: Boolean(entry.coarse_timestamp),
+        href: entry.href || "",
+        broken: Boolean(entry.broken),
+        escaped: Boolean(entry.escaped),
+        symlink_target: entry.symlink_target || "",
+        preview: entry.preview ?? null,
+        mime: entry.mime || "",
+        hidden: Boolean(entry.hidden),
+        pinnedAt: Date.now(),
+    });
+}
+
 function selectEntry(entry) {
-    if (!entry || !entry.path) return;
-    state.selected.add(entry.path);
-    state.selectedMeta.set(entry.path, entry);
+    const pinned = freezePinnedEntry(entry);
+    if (!pinned) return;
+    state.selected.add(pinned.path);
+    state.selectedMeta.set(pinned.path, pinned);
 }
 
 function deselectPath(path) {
@@ -45,6 +74,10 @@ function clearSelection() {
     state.lastCheckedIndex = -1;
 }
 
+function resolvePinnedEntry(path) {
+    return state.selectedMeta.get(path) || null;
+}
+
 function resolveEntry(path) {
     if (state.searchEntries) {
         const match = state.searchEntries.find((e) => e.path === path);
@@ -53,6 +86,91 @@ function resolveEntry(path) {
     const entry = state.entries.find((e) => e.path === path);
     if (entry) return entry;
     return state.selectedMeta.get(path) || null;
+}
+
+function formatNameList(names, maxShow = 3) {
+    const list = (names || []).filter(Boolean);
+    if (!list.length) return "";
+    const shown = list.slice(0, maxShow).map((n) => `"${n}"`).join(", ");
+    const rest = list.length - maxShow;
+    return rest > 0 ? `${shown} +${rest} more` : shown;
+}
+
+function formatSelectionSummary(items) {
+    let files = 0;
+    let dirs = 0;
+    let symlinks = 0;
+    let other = 0;
+    const names = [];
+    for (const it of items || []) {
+        if (!it) continue;
+        names.push(it.name || (String(it.path || "").split("/").pop() || "item"));
+        // Check symlink before is_dir because symlink-to-dir has both kind="symlink" and is_dir=true.
+        if (it.kind === "symlink") symlinks += 1;
+        else if (it.kind === "dir" || it.is_dir) dirs += 1;
+        else if (it.kind === "file") files += 1;
+        else other += 1;
+    }
+    const kindParts = [];
+    if (files > 0) kindParts.push(`${files} file${files === 1 ? "" : "s"}`);
+    if (dirs > 0) kindParts.push(`${dirs} folder${dirs === 1 ? "" : "s"}`);
+    if (symlinks > 0) kindParts.push(`${symlinks} symlink${symlinks === 1 ? "" : "s"}`);
+    if (other > 0) kindParts.push(`${other} other`);
+    return {
+        names,
+        namedPreview: formatNameList(names, 3),
+        kindBreakdown: kindParts.join(", "),
+        hasDir: dirs > 0,
+        files,
+        dirs,
+        symlinks,
+    };
+}
+
+function reconcileSelection(freshMap, { fallbackMap = null, notify = true } = {}) {
+    const invalidated = [];
+    for (const p of Array.from(state.selected)) {
+        const pinned = state.selectedMeta.get(p);
+        const fresh = (freshMap && freshMap.get(p)) || (fallbackMap && fallbackMap.get(p)) || null;
+        const unchanged = Boolean(
+            pinned &&
+            fresh &&
+            fresh.kind === pinned.kind &&
+            fresh.rev === pinned.rev
+        );
+        if (!unchanged) {
+            const label = (pinned && pinned.name) || (fresh && fresh.name) || (p.split("/").pop() || p);
+            deselectPath(p);
+            invalidated.push(label);
+        }
+    }
+    if (invalidated.length && notify) {
+        const preview = formatNameList(invalidated, 3);
+        const noun = invalidated.length === 1 ? "item" : "items";
+        toast(`Deselected ${invalidated.length} changed or removed ${noun}: ${preview}`, "warn");
+    }
+    return invalidated;
+}
+
+function invalidateSelectedPaths(paths, reason = "changed") {
+    const removed = [];
+    const seen = new Set();
+    for (const raw of paths || []) {
+        if (!raw) continue;
+        const p = String(raw).startsWith("/") ? String(raw) : ("/" + String(raw));
+        if (seen.has(p) || !state.selected.has(p)) continue;
+        seen.add(p);
+        const pinned = state.selectedMeta.get(p);
+        deselectPath(p);
+        removed.push((pinned && pinned.name) || (p.split("/").pop() || p));
+    }
+    if (removed.length) {
+        syncSelectionDom();
+        const preview = formatNameList(removed, 3);
+        const noun = removed.length === 1 ? "item" : "items";
+        toast(`Selection cleared for ${removed.length} ${reason} ${noun}: ${preview}`, "warn");
+    }
+    return removed;
 }
 
 function syncSelectAllState(visible) {
@@ -167,19 +285,17 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
             state.focusedPath = null;
         } else if (!keepRecursive) {
             const byPath = new Map(state.entries.map((e) => [e.path, e]));
-            for (const p of Array.from(state.selected)) {
-                const fresh = byPath.get(p);
-                if (fresh) state.selectedMeta.set(p, fresh);
-                else deselectPath(p);
-            }
+            reconcileSelection(byPath);
         }
 
         if (fromSync && state.previewEntry) {
             const freshPreview = state.entries.find((e) => e.path === state.previewEntry.path);
             if (freshPreview && (freshPreview.rev !== state.previewEntry.rev || freshPreview.size !== state.previewEntry.size || freshPreview.mtime !== state.previewEntry.mtime)) {
-                if (state.previewEditing) {
-                    el.previewNotice.hidden = false;
-                    el.previewNotice.textContent = "File changed on disk \u2014 save will prompt to resolve conflict.";
+                if (isEditorActive()) {
+                    if (state.editorPhase !== "reloading") {
+                        el.previewNotice.hidden = false;
+                        el.previewNotice.textContent = "File changed on disk \u2014 save will prompt to resolve conflict.";
+                    }
                 } else {
                     state.previewEntry = freshPreview;
                     _invalidatePreviewCaches?.();
@@ -271,14 +387,7 @@ async function runRecursiveSearch({ fromRefresh = false } = {}) {
 
         const freshByPath = new Map(state.searchEntries.map((e) => [e.path, e]));
         const dirByPath = new Map(state.entries.map((e) => [e.path, e]));
-        for (const p of Array.from(state.selected)) {
-            const hit = freshByPath.get(p);
-            if (hit) {
-                state.selectedMeta.set(p, hit);
-            } else if (fromRefresh || !dirByPath.has(p)) {
-                deselectPath(p);
-            }
-        }
+        reconcileSelection(freshByPath, { fallbackMap: dirByPath });
         _renderView();
         syncSelectionDom();
         return data;
@@ -515,7 +624,7 @@ function updateBulkBar() {
     let hiddenSel = 0;
     for (const p of state.selected) {
         if (!visibleSet.has(p)) hiddenSel += 1;
-        const item = resolveEntry(p);
+        const item = resolvePinnedEntry(p) || resolveEntry(p);
         if (isRegularAccessibleFile(item)) regFiles.push(item);
         if (item && item.is_dir) dirCount += 1;
         else if (item && typeof item.size === "number" && Number.isFinite(item.size)) {

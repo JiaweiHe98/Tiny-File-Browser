@@ -1,5 +1,26 @@
 // ---- Preview Modal, Text/Edit Mode & Dirty Guards ----
 
+function _setEditorPhase(phase) {
+    const next = (phase === "editing" || phase === "saving" || phase === "conflict" || phase === "reloading")
+        ? phase
+        : "viewing";
+    state.editorPhase = next;
+    state.previewEditing = next !== "viewing";
+    const ta = document.getElementById("preview-editor-textarea");
+    const isReloading = next === "reloading";
+    if (ta) {
+        ta.readOnly = isReloading;
+        ta.setAttribute("aria-busy", isReloading ? "true" : "false");
+        ta.classList.toggle("is-reloading", isReloading);
+    }
+    if (el.previewSaveBtn) {
+        el.previewSaveBtn.disabled = isReloading || Boolean(state.previewSaveInFlight);
+    }
+    if (el.previewCancelEditBtn) {
+        el.previewCancelEditBtn.disabled = isReloading;
+    }
+}
+
 function _resetPreviewChrome() {
     hideNameTooltip();
     teardownImageViewer();
@@ -10,11 +31,11 @@ function _resetPreviewChrome() {
     previewImgReqId += 1;
     state.previewSessionId += 1;
     state.previewViewReqId += 1;
+    state.editorDraftEpoch += 1;
     state.previewTail = false;
     state.previewTruncated = false;
     state.previewEditable = false;
     state.previewIsBinary = false;
-    state.previewEditing = false;
     state.previewEditBaseline = "";
     state.previewRev = "";
     state.previewEol = "None";
@@ -26,6 +47,7 @@ function _resetPreviewChrome() {
     state.previewInFlightText = null;
     state.previewInFlightPromise = null;
     state.previewQueuedSave = null;
+    _setEditorPhase("viewing");
     state.previewMode = "text";
     state.previewShaPath = "";
     state.previewShaRev = "";
@@ -38,7 +60,10 @@ function _resetPreviewChrome() {
     el.previewEditBtn.textContent = "Edit";
     el.previewSaveBtn.disabled = false;
     if (el.previewDirtyBadge) el.previewDirtyBadge.hidden = true;
-    if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = true;
+    if (el.previewCancelEditBtn) {
+        el.previewCancelEditBtn.hidden = true;
+        el.previewCancelEditBtn.disabled = false;
+    }
     if (el.previewHexBtn) el.previewHexBtn.hidden = true;
     hidePreviewShaBar();
     resetButtonFeedback(el.previewShaBtn);
@@ -165,15 +190,23 @@ async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = 
     teardownHexViewer();
     const sessionId = state.previewSessionId;
     const viewReqId = (state.previewViewReqId += 1);
-    const keepEditor = Boolean(preserveEditorOnError && state.previewEditing);
+    const keepEditor = Boolean(preserveEditorOnError && isEditorActive());
+    let reloadStartEpoch = state.editorDraftEpoch;
+    let reloadStartText = "";
     if (!keepEditor) {
         state.previewMode = "text";
         state.previewTail = tail;
-        state.previewEditing = false;
+        state.editorDraftEpoch += 1;
+        _setEditorPhase("viewing");
         state.previewEditBaseline = "";
         syncPreviewDirtyBadge();
     } else {
-        el.previewSaveBtn.disabled = true;
+        const curTa = document.getElementById("preview-editor-textarea");
+        reloadStartText = curTa ? curTa.value : "";
+        reloadStartEpoch = state.editorDraftEpoch;
+        _setEditorPhase("reloading");
+        el.previewNotice.hidden = false;
+        el.previewNotice.textContent = "Reloading latest version from disk...";
     }
     try {
         const data = await apiGet(
@@ -182,11 +215,31 @@ async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = 
         if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return false;
         if (!state.previewEntry || state.previewEntry.path !== entry.path) return false;
         if (keepEditor) {
+            const liveTa = document.getElementById("preview-editor-textarea");
+            const draftChanged = state.editorDraftEpoch !== reloadStartEpoch
+                || Boolean(liveTa && liveTa.value !== reloadStartText);
+            if (draftChanged) {
+                _setEditorPhase("conflict");
+                const applyLatest = await openConfirm({
+                    title: "Draft changed during reload",
+                    message: `New edits were made to "${entry.name}" while reloading. Apply the latest disk version and discard those edits?`,
+                    confirmText: "Reload latest",
+                    cancelText: "Keep editing",
+                    danger: true,
+                });
+                if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return false;
+                if (!applyLatest) {
+                    _setEditorPhase("editing");
+                    el.previewNotice.hidden = false;
+                    el.previewNotice.textContent = "Reload canceled \u2014 your draft is preserved.";
+                    return false;
+                }
+            }
             state.previewMode = "text";
             state.previewTail = tail;
-            state.previewEditing = false;
+            state.editorDraftEpoch += 1;
+            _setEditorPhase("viewing");
             state.previewEditBaseline = "";
-            el.previewSaveBtn.disabled = false;
             syncPreviewDirtyBadge();
         }
         if (data.binary) {
@@ -221,22 +274,22 @@ async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = 
     } catch (err) {
         if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return false;
         if (keepEditor) {
-            el.previewSaveBtn.disabled = Boolean(state.previewSaveInFlight);
+            _setEditorPhase(state.previewSaveInFlight ? "saving" : "editing");
             el.previewNotice.hidden = false;
-            el.previewNotice.textContent = (err.message || "Reload failed") + " \u2014 your draft is preserved. Copy your text or click Save to Save as copy / retry.";
-            toast(err.message || "Failed to reload latest version", "error");
+            el.previewNotice.textContent = formatApiError(err, "Reload failed") + " \u2014 your draft is preserved. Copy your text or click Save to Save as copy / retry.";
+            toast(formatApiError(err, "Failed to reload latest version"), "error");
             return false;
         }
         el.previewBody.innerHTML = "";
         el.previewNotice.hidden = false;
-        el.previewNotice.textContent = err.message;
+        el.previewNotice.textContent = formatApiError(err, "Failed to load preview");
         return false;
     }
 }
 
 async function enterEditMode() {
     const entry = state.previewEntry;
-    if (!entry || state.previewEditing) return;
+    if (!entry || isEditorActive()) return;
     if (state.previewCanLoadFullEdit) {
         const sessionId = state.previewSessionId;
         const viewReqId = (state.previewViewReqId += 1);
@@ -257,21 +310,23 @@ async function enterEditMode() {
             el.previewNotice.hidden = true;
             el.previewEditBtn.disabled = false;
             el.previewEditBtn.textContent = "Edit";
-            state.previewEditing = true;
+            state.editorDraftEpoch += 1;
+            _setEditorPhase("editing");
             renderTextPreviewContent();
         } catch (err) {
             if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
             el.previewEditBtn.disabled = false;
             el.previewEditBtn.textContent = "Edit";
             el.previewNotice.hidden = false;
-            el.previewNotice.textContent = err.message;
-            toast(err.message, "error");
+            el.previewNotice.textContent = formatApiError(err, "Failed to load full file for edit");
+            toast(formatApiError(err, "Failed to load full file for edit"), "error");
         }
         return;
     }
     if (!state.previewEditable || state.previewTruncated) return;
     state.previewViewReqId += 1;
-    state.previewEditing = true;
+    state.editorDraftEpoch += 1;
+    _setEditorPhase("editing");
     renderTextPreviewContent();
 }
 
@@ -279,7 +334,7 @@ function renderTextPreviewContent() {
     el.previewWrapBtn.textContent = state.previewWrap ? "Wrap: On" : "Wrap: Off";
     el.previewWrapBtn.classList.toggle("active", state.previewWrap);
     el.previewBody.innerHTML = "";
-    if (state.previewEditing) {
+    if (isEditorActive()) {
         state.previewEditBaseline = state.previewRawText;
         el.previewHeadBtn.hidden = true;
         el.previewTailBtn.hidden = true;
@@ -288,14 +343,18 @@ function renderTextPreviewContent() {
         el.previewEditBtn.hidden = true;
         if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = false;
         el.previewSaveBtn.hidden = false;
-        el.previewSaveBtn.disabled = Boolean(state.previewSaveInFlight);
 
         const ta = document.createElement("textarea");
         ta.className = "preview-editor";
         ta.id = "preview-editor-textarea";
         ta.value = state.previewRawText;
-        ta.addEventListener("input", syncPreviewDirtyBadge);
+        ta.addEventListener("input", () => {
+            if (state.editorPhase === "reloading") return;
+            state.editorDraftEpoch += 1;
+            syncPreviewDirtyBadge();
+        });
         el.previewBody.appendChild(ta);
+        _setEditorPhase(state.editorPhase);
         syncPreviewDirtyBadge();
         ta.focus();
     } else {
@@ -359,14 +418,20 @@ async function _saveDraftAsCopy(entry, text, eol, bom) {
         body: new Blob(parts, { type: "application/octet-stream" }),
     });
     const data = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status }));
-    if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    if (!resp.ok || !data.ok) {
+        const err = new Error(data.error || ("HTTP " + resp.status));
+        err.status = resp.status;
+        err.data = data;
+        throw err;
+    }
     return (data.saved && data.saved[0]) || copyName;
 }
 
 async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, snapshotText = null, expectedSessionId = null } = {}) {
     const entry = state.previewEntry;
     const ta = document.getElementById("preview-editor-textarea");
-    if (!entry || !ta || !state.previewEditing) return false;
+    if (!entry || !ta || !isEditorActive()) return false;
+    if (state.editorPhase === "reloading") return false;
     if (expectedSessionId !== null && expectedSessionId !== state.previewSessionId) return false;
     if (state.previewTruncated) {
         toast("Cannot save a truncated preview", "error");
@@ -407,7 +472,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
     const expectedRev = state.previewRev;
     state.previewSaveInFlight = true;
     state.previewInFlightText = submittedText;
-    el.previewSaveBtn.disabled = true;
+    _setEditorPhase("saving");
 
     const run = (async () => {
         try {
@@ -440,21 +505,23 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
             state.previewInFlightText = null;
             state.previewInFlightPromise = null;
             state.previewQueuedSave = null;
-            el.previewSaveBtn.disabled = false;
 
             if (queued && queued.expectedSessionId === sessionId) {
                 return saveTextPreview(queued);
             }
             if (typedMore) {
+                _setEditorPhase("editing");
                 syncPreviewDirtyBadge();
                 toast("Saved earlier snapshot \u2014 newer edits remain unsaved", "ok");
                 loadDirectory(state.currentPath, { preserveScroll: true });
                 return false;
             }
             if (exitAfterSave) {
-                state.previewEditing = false;
+                state.editorDraftEpoch += 1;
+                _setEditorPhase("viewing");
                 renderTextPreviewContent();
             } else {
+                _setEditorPhase("editing");
                 syncPreviewDirtyBadge();
             }
             toast("Saved " + entry.name, "ok");
@@ -466,10 +533,10 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
             state.previewInFlightText = null;
             state.previewInFlightPromise = null;
             state.previewQueuedSave = null;
-            el.previewSaveBtn.disabled = false;
 
             const code = err && err.data && err.data.code;
             if (err && err.status === 409 && code === "hard_link_split") {
+                _setEditorPhase("conflict");
                 const count = (err.data && err.data.hard_link_count) || 2;
                 const ok = await openConfirm({
                     title: "Hard-linked file",
@@ -477,12 +544,15 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
                     confirmText: "Break link & save",
                     danger: true,
                 });
-                if (ok && sessionId === state.previewSessionId) {
+                if (sessionId !== state.previewSessionId) return false;
+                if (ok) {
                     return saveTextPreview({ exitAfterSave, breakHardLinks: true, snapshotText: submittedText, expectedSessionId: sessionId });
                 }
+                _setEditorPhase("editing");
                 return false;
             }
             if ((err && err.status === 409 && (code === "conflict" || code === "file_changed")) || (err && err.status === 404)) {
+                _setEditorPhase("conflict");
                 const choice = await openConfirmChoice({
                     title: err.status === 404 ? "File no longer exists on disk" : "File changed on disk",
                     message: err.status === 404
@@ -494,6 +564,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
                 });
                 if (sessionId !== state.previewSessionId) return false;
                 if (choice === "confirm") {
+                    _setEditorPhase("editing");
                     try {
                         const liveTa = document.getElementById("preview-editor-textarea");
                         const draftText = liveTa ? liveTa.value : submittedText;
@@ -501,7 +572,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
                         toast("Saved draft copy: " + savedPath, "ok");
                         await loadDirectory(state.currentPath, { preserveScroll: true });
                     } catch (copyErr) {
-                        toast(copyErr.message || "Failed to save copy", "error");
+                        toast(formatApiError(copyErr, "Failed to save copy"), "error");
                     }
                     return false;
                 }
@@ -509,9 +580,11 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
                     await loadTextPreview(entry, false, { preserveEditorOnError: true });
                     return false;
                 }
+                _setEditorPhase("editing");
                 return false;
             }
-            toast(err.message, "error");
+            _setEditorPhase("editing");
+            toast(formatApiError(err, "Save failed"), "error");
             return false;
         }
     })();
@@ -521,6 +594,24 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
 }
 
 async function requestExitPreview(action) {
+    if (state.editorPhase === "reloading") {
+        if (action !== "close") return;
+        const reqSessionId = state.previewSessionId;
+        const discardReload = await openConfirm({
+            title: "Reload in progress",
+            message: "Latest version is still reloading from disk. Close preview and discard?",
+            confirmText: "Close & discard",
+            cancelText: "Wait",
+            danger: true,
+        });
+        if (reqSessionId !== state.previewSessionId || !discardReload) return;
+        state.previewSessionId += 1;
+        state.previewViewReqId += 1;
+        state.editorDraftEpoch += 1;
+        _setEditorPhase("viewing");
+        closePreview();
+        return;
+    }
     if (isPreviewDirty() || state.previewSaveInFlight) {
         const reqSessionId = state.previewSessionId;
         const name = state.previewEntry ? state.previewEntry.name : "file";
@@ -545,12 +636,12 @@ async function requestExitPreview(action) {
         } else {
             state.previewSessionId += 1;
             state.previewViewReqId += 1;
+            state.editorDraftEpoch += 1;
             state.previewSaveInFlight = false;
             state.previewInFlightText = null;
             state.previewInFlightPromise = null;
             state.previewQueuedSave = null;
-            el.previewSaveBtn.disabled = false;
-            state.previewEditing = false;
+            _setEditorPhase("viewing");
             state.previewEditBaseline = "";
             syncPreviewDirtyBadge();
         }
@@ -558,7 +649,8 @@ async function requestExitPreview(action) {
     if (action === "close") {
         closePreview();
     } else if (action === "exit-edit") {
-        state.previewEditing = false;
+        state.editorDraftEpoch += 1;
+        _setEditorPhase("viewing");
         state.previewEditBaseline = "";
         renderTextPreviewContent();
     } else if (action === "switch-hex" && state.previewEntry) {
@@ -574,7 +666,7 @@ el.previewHeadBtn.addEventListener("click", () => state.previewEntry && loadText
 el.previewTailBtn.addEventListener("click", () => state.previewEntry && loadTextPreview(state.previewEntry, true));
 el.previewWrapBtn.addEventListener("click", () => {
     state.previewWrap = !state.previewWrap;
-    if (!state.previewEditing) renderTextPreviewContent();
+    if (!isEditorActive()) renderTextPreviewContent();
 });
 el.previewCopyBtn.addEventListener("click", async () => {
     const ok = await copyText(state.previewRawText, "Copied preview content");
@@ -618,7 +710,7 @@ el.previewDialog.addEventListener("cancel", (ev) => {
         setPreviewFullscreen(false);
         return;
     }
-    if (isPreviewDirty() || state.previewSaveInFlight) {
+    if (isPreviewDirty() || state.previewSaveInFlight || state.editorPhase === "reloading") {
         ev.preventDefault();
         requestExitPreview("close");
     }
@@ -626,8 +718,9 @@ el.previewDialog.addEventListener("cancel", (ev) => {
 
 el.previewDialog.addEventListener("keydown", (ev) => {
     if (getTopOpenDialog() !== el.previewDialog) return;
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && state.previewEditing) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && isEditorActive()) {
         ev.preventDefault();
+        if (state.editorPhase === "reloading" || state.editorPhase === "conflict") return;
         saveTextPreview();
         return;
     }

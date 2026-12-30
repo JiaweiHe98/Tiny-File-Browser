@@ -197,6 +197,7 @@ kbd {
 }
 .toast.error { border-color: var(--danger); color: var(--danger); }
 .toast.ok { border-color: var(--ok); }
+.toast.warn { border-color: var(--warn); color: var(--warn); }
 
 @keyframes tipIn {
     from { opacity: 0; transform: translateY(2px); }

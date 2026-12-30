@@ -57,6 +57,8 @@ const state = {
     previewEditable: false,
     previewIsBinary: false,
     previewEditing: false,
+    editorPhase: "viewing",
+    editorDraftEpoch: 0,
     previewEditBaseline: "",
     previewSessionId: 0,
     previewViewReqId: 0,
@@ -284,6 +286,82 @@ async function apiPost(url, bodyObj) {
         throw err;
     }
     return data;
+}
+
+function isEditorActive() {
+    return state.editorPhase !== "viewing";
+}
+
+function _formatShortList(items, maxShow) {
+    const clean = (items || []).map((x) => String(x || "")).filter(Boolean);
+    if (!clean.length) return "";
+    const head = clean.slice(0, maxShow).join(", ");
+    const rest = clean.length - maxShow;
+    return rest > 0 ? `${head} +${rest} more` : head;
+}
+
+function formatApiError(err, fallback = "Request failed") {
+    const data = err && err.data && typeof err.data === "object" ? err.data : null;
+    const code = data && typeof data.code === "string" ? data.code : "";
+    let base = (err && err.message) || (data && data.error) || fallback;
+    if (!data || !code) return base;
+
+    if (code === "active_operation_in_parent") {
+        return base || "Another file operation is active in this folder; retry after it finishes.";
+    }
+    if (code === "secondary_data_unsupported") {
+        const failedPaths = Array.isArray(data.failed_paths) ? data.failed_paths : [];
+        const failedAttrs = Array.isArray(data.failed_attrs) ? data.failed_attrs : [];
+        const parts = [];
+        if (failedPaths.length) {
+            const pText = _formatShortList(failedPaths, 3);
+            if (pText && !base.includes(failedPaths[0])) parts.push("paths: " + pText);
+        }
+        if (failedAttrs.length) {
+            const aText = _formatShortList(failedAttrs, 4);
+            if (aText && !base.includes(failedAttrs[0])) parts.push("attributes: " + aText);
+        }
+        return parts.length ? `${base} (${parts.join("; ")})` : base;
+    }
+    if (code === "hard_link_cross_volume_unsupported") {
+        const groups = Array.isArray(data.groups)
+            ? data.groups
+            : (Array.isArray(data.hard_link_groups) ? data.hard_link_groups : []);
+        const extras = [];
+        if (groups.length) {
+            const rendered = groups.slice(0, 2).map((g) => {
+                if (Array.isArray(g)) return "[" + _formatShortList(g, 3) + "]";
+                return String(g || "");
+            }).filter(Boolean);
+            const suffix = groups.length > 2 ? ` +${groups.length - 2} more groups` : "";
+            if (rendered.length) extras.push("linked groups: " + rendered.join(", ") + suffix);
+        }
+        if (data.hint && !base.includes(data.hint)) {
+            extras.push(data.hint);
+        } else if (!/copy/i.test(base)) {
+            extras.push("Use Copy to create independent files.");
+        }
+        return extras.length ? `${base} (${extras.join("; ")})` : base;
+    }
+    if (code === "partial_source_retained") {
+        const retained = Array.isArray(data.retained_sources) && data.retained_sources.length
+            ? data.retained_sources
+            : (Array.isArray(data.results)
+                ? data.results.filter((r) => r && r.status === "partial_source_retained" && r.source).map((r) => r.source)
+                : []);
+        const extras = [];
+        if (retained.length) {
+            const rText = _formatShortList(retained, 3);
+            if (rText && !base.includes(retained[0])) extras.push("retained: " + rText);
+        }
+        if (data.hint && !base.includes(data.hint)) {
+            extras.push(data.hint);
+        } else if (!/reconcile|compare/i.test(base)) {
+            extras.push("Compare source and destination before retrying.");
+        }
+        return extras.length ? `${base} (${extras.join("; ")})` : base;
+    }
+    return base;
 }
 
 // ---- Themed Dialog Helpers ----

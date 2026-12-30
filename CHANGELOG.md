@@ -5,6 +5,42 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-30
+
+### Added / Hardened
+- **Dedicated backend integrity kernel (`src/tfb/integrity.py`, `_INT_*`):**
+  - Extracted volume capability & Darwin AppleDouble probes, two-pass open-fd coherence verifiers, unified `StagingScope` + `dir_fd` cleanup & orphan isolation, uniform file/directory secondary-data preservation, `BatchInodeTracker`, and cross-volume hard-link planning into `src/tfb/integrity.py` (`17` bundled modules in `MODULE_ORDER`, `20` total `.py` files under `src/tfb/`), keeping 100% Python stdlib runtime execution and `BUNDLE` patch compatibility.
+- **Backend-authoritative identity, continuity-verified checksums & immutable `PinnedSelection` (`D01`, `D09`, `C01`, `C05`):**
+  - Replaced blind coarse-file `/checksum` token minting with `_verifyCoarseFileContinuity()` sending frozen `expected_rev`/`expected_kind` parameters (`409 conflict` on before/mid/after `lstat` mismatch), asserting exact `(dev, ino, size, mtime, ctime)` prefix continuity on `200 OK`, and disclosing the verified SHA-256 digest inside `#confirm-dialog` / `#prompt-dialog` / `#picker-dialog` (opening confirmation for Drag & Drop on coarse `> 2 MiB` files).
+  - Turned `state.selectedMeta` into an immutable frozen `Map` (`resolvePinnedEntry()`) with automatic deselection and user notification across directory refreshes, recursive search, WebSocket sync, post-`409` recovery, and upload `Overwrite`; captured frozen entries on `openRowMenu()`; upgraded bulk prompts with item names and kind counts; and enforced metadata-mismatch-first precedence (`409 conflict` before `409 coarse_timestamp_unverifiable`) in `_http_verify_entry_precondition()`.
+- **Size-unbounded two-pass open-fd coherence across reads, ranges & exports (`D02`, `D04`, `A07`, `A08`, `R6`):**
+  - Restricted the `2 MiB` cutoff strictly to eager strong-`ETag` computation and RAM snapshots while removing every coherence-disable guard.
+  - Enabled unconditional 2-pass open-fd SHA-256 (`verify_open_file_sha256()`, `409 file_changed`) on `/_tfb/api/checksum`, 2-pass verification on `/_tfb/api/text` and `src/tfb/diff.py`, and `should_double_pass_verify()` (all coarse-volume sizes, `< 5 s` recent files, and `<= 64 MiB` files) on downloads, `O(send_len)` `Range` (`206`) slices via `verify_open_range_sha256()`, and streaming ZIP/TAR/TAR.GZ archives — disabling blind `os.sendfile()` when enabled and aborting short of `Content-Length` / closing CD / EOF / trailer / `0\r\n\r\n` on drift.
+  - Tightened `_fs_is_coarse_timestamp_dev()` to eliminate the premature `or` fast-path and avoid permanently caching unprobed `False` results.
+- **Unified `StagingScope`, `dir_fd` cleanup & permanent orphan isolation (`D06`, `C04`, `R3`):**
+  - Routed raw/multipart Upload, Save, single/tree Copy, `EXDEV` Move, and case-only Rename through `StagingScope` holding `parent_fd`, generalized active-ancestor locks (`409 active_upload_in_parent` / `409 active_operation_in_parent`), pre-publish `verify_parent_unchanged()` (`409 dest_changed`), `rmtree_staging_by_dir_fd()` (with best-effort `os.fchmod(..., mode | 0o700)` for `0555` subdirs; zero prefix sweeps), and permanent `_INT_ORPHAN_STAGING_INODES` quarantine hiding unrecovered staging entries from listings, search, Copy, and archives.
+- **Uniform directory/file secondary-data preservation & Darwin AppleDouble reconciliation (`D03`, `D07`, `C08`):**
+  - Preserved and independently read-back-verified safe user xattrs uniformly across root, nested, and empty directories as well as regular files (plus Darwin regular-file resource forks) in post-order before `os.utime()` / `os.chmod()` / `os.rmdir()`, failing closed with `409 secondary_data_unsupported` (`failed_attrs`, `failed_paths`) on Save, Copy, and `EXDEV` Move.
+  - Added cached Darwin `uses_appledouble_xattrs()` detection and 3-condition `is_darwin_appledouble_sidecar()` classification (volume flag, sibling `<base>`, AppleDouble magic) sorting non-`._*` entries first to reconcile genuine companions while copying literal user `._*` files via `O_EXCL` + SHA-256.
+- **Hard-link-aware batch tracking, cross-volume policy & post-publication verification (`D08`, `D10`, Audit Section `4.1`):**
+  - Added `BatchInodeTracker` + `tainted_inodes` to allow self-inflicted `(st_nlink, st_ctime_ns)` updates on separately selected same-volume hard links while rejecting external edits with `409 conflict`.
+  - Added `plan_tree_hard_links()` preflight for cross-volume `EXDEV` moves (preserving intra-tree links via `os.link()` when `supports_hardlink == True`, or refusing `409 hard_link_cross_volume_unsupported` before retiring any source) and `verify_published_dest_intact()` checking both unchanged source and intact published destination before source unlink / `os.rmdir()` (`409 partial_source_retained`).
+- **Editor FSM & Section-4 contract closures (`D05`, `C03`, `4.2`, `A16`):**
+  - Refactored Text Edit Mode to explicit `state.editorPhase` (`viewing | editing | saving | conflict | reloading`) and monotonic `state.editorDraftEpoch`, locking the textarea and actions during `"reloading"` so delayed responses never discard post-decision typing while failed reloads keep drafts editable.
+  - Hardened `copyCurlCommand()` linkless fallback to `mv -n "$t" "$f" 2>/dev/null && [ ! -e "$t" ]` with temp cleanup (`4.4` / `C03`), added visible Upload `Overwrite` secondary-data disclosure (`4.2`), and documented `code: "conflict"` + `reason: "edit_baseline_required"` (`A16`).
+
+### Fixed
+- Resolved Wave 1b QA defects: `DEF-v2.3.0-01` (`d871673`, `f5a71c7`: defaulted read/copy/precondition checks and `make_entry_rev()` conflict payloads to `allow_probe=False`, switched `uses_appledouble_xattrs()` to zero-write Darwin `getattrlist(ATTR_VOL_CAPABILITIES)` with read-only sidecar fallback, and updated `os.supports_dir_fd` checks for Python `<= 3.12.10` on macOS) and `DEF-v2.3.0-02` (`919dfa0`: evicted superseded placeholder inodes in `register_staging_path()`, `register_staging_inode()`, and `StagingScope.bind_inode()`, added `_int_quarantine_staging_inode()`, refreshed staging inodes via `os.fstat(fd)` post-write and before fd close across uploads, `api_save_text`, and `copy_file_verified`, preserved `expected_ino` guard on `CopyCoherenceError` cleanup, and added Darwin-only inode-verified NFC/NFD fallback in `rmtree_staging_by_dir_fd()` and `api_delete()` on `errno.ENOTEMPTY`).
+
+### Governance & Budgets
+- Archived `docs/audits/audit-v2.2.5.md` and `docs/archive/upgrade-v2.2.5.md` verbatim and published `docs/upgrade-v2.3.0.md` (`Prep-A`, `fe2b5cc`).
+- Registered Human-approved `WAIVER-v2.3.0-01` (`2 MiB / 512 KiB / 160 KiB` = `2,097,152 / 524,288 / 163,840 B`) in `docs/waivers.json` and `docs/architecture/budgets.json`, added `integrity.py` build slot and `src/tfb/AGENTS.md` entry, and upgraded `.github/workflows/ci.yml` `macos-storage` with disposable `exFAT` (MBRSPUD) and Playwright/Chromium E2E (`Prep-B`, `ffbc675`; `hdiutil create -type UDIF` fix `e13129e`).
+- Removed the temporary `_OPTIONAL_UNTIL_INTEGRITY_SPLIT` bridge from `scripts/build.py` and registered `tests/test_e2e_cross_storage.py` (plus `exFAT` on `tests/test_cross_storage.py`) in `tests/AGENTS.md` (`Prep-C`, `c8d6493`).
+
+### Tests & Documentation
+- **Independent Test PR (`test -> dev`, Merge Commit `--no-ff`):** PR `#32` (`fb4f6d5`), expanding the suite to **`302` tests (`64` E2E, `26` framework self-tests, `0 skipped`)** with Linux and macOS 4-volume (`APFS`/`HFSX`/`FAT32`/`exFAT`) Playwright CI passing (`4/4` green on runs `52658567444` / `52658561045`).
+- **Release sync (`Release-A`):** Synchronized `VERSION`, `src/tfb/config.py`, and `src/tfb/http_handler.py` docstring to `2.3.0`; rebuilt `file_browser.py` (`521,967 B` / `509.7 KiB` disk, `11,535` lines, `150,957 B` / `147.4 KiB` `gzip -9` wire; cold shell `65,525 B` / `64.0 KiB` gzipped; plain shell `248,354 B` / `242.5 KiB`; SHA-256 `eb9021e3212e76fdd44e396bbeed8e7d8e51ed42b4bed8e0a3db3d36445d418a`); regenerated and visually verified all 4 `1280×800` screenshots in `docs/screenshots/`; updated `README.md`, `docs/README.md`, `docs/design.md`, `docs/architecture/*.md`, and `docs/upgrade-v2.3.0.md`.
+
 ## [2.2.5] - 2026-12-29
 
 ### Added / Hardened

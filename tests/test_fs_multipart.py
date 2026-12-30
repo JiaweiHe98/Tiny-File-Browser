@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -2398,4 +2399,587 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 ctx_eio.exception.retained_sources,
             )
 
+    def test_v230_integrity_coarse_timestamp_and_double_pass_policy(self) -> None:
+        import io
+        import time
+        import types
+
+        # Clean caches per synthetic device key via addCleanup.
+        orig_ts_cache = dict(BUNDLE._FS_COARSE_TS_CACHE)
+
+        def _restore_ts_cache() -> None:
+            with BUNDLE._FS_COARSE_TS_GUARD:
+                BUNDLE._FS_COARSE_TS_CACHE.clear()
+                BUNDLE._FS_COARSE_TS_CACHE.update(orig_ts_cache)
+
+        self.addCleanup(_restore_ts_cache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_dev = 987654321
+
+            def _mk_st(*, dev: int = fake_dev, mtime_ns: int, ctime_ns: int, size: int = 128, nlink: int = 1, ino: int = 42):
+                return types.SimpleNamespace(
+                    st_mode=0o100644,
+                    st_ino=ino,
+                    st_dev=dev,
+                    st_nlink=nlink,
+                    st_uid=0,
+                    st_gid=0,
+                    st_size=size,
+                    st_atime_ns=0,
+                    st_mtime_ns=mtime_ns,
+                    st_ctime_ns=ctime_ns,
+                )
+
+            # allow_probe=False MUST conservatively require BOTH mtime_ns and ctime_ns to have sub-ms components.
+            with BUNDLE._FS_COARSE_TS_GUARD:
+                BUNDLE._FS_COARSE_TS_CACHE.pop(fake_dev, None)
+            st_both_coarse = _mk_st(mtime_ns=1_700_000_000_000_000_000, ctime_ns=1_700_000_000_000_000_000)
+            st_only_ctime_fine = _mk_st(mtime_ns=1_700_000_000_000_000_000, ctime_ns=1_700_000_000_123_456_789)
+            st_only_mtime_fine = _mk_st(mtime_ns=1_700_000_000_123_456_789, ctime_ns=1_700_000_000_000_000_000)
+            st_both_fine = _mk_st(mtime_ns=1_700_000_000_123_456_789, ctime_ns=1_700_000_000_234_567_891)
+
+            for st_val, expected in (
+                (st_both_coarse, True),
+                (st_only_ctime_fine, True),
+                (st_only_mtime_fine, True),
+                (st_both_fine, False),
+            ):
+                with mock.patch.object(Path, "stat", return_value=st_val):
+                    res = BUNDLE._fs_is_coarse_timestamp_dev(root, allow_probe=False)
+                self.assertIs(res, expected, f"allow_probe=False mismatch for {st_val}")
+                with BUNDLE._FS_COARSE_TS_GUARD:
+                    self.assertNotIn(fake_dev, BUNDLE._FS_COARSE_TS_CACHE, "unprobed result must never be cached")
+
+            # should_double_pass_verify policy across coarse, <= 64 MiB, recent < 5s, and fine aged > 64 MiB.
+            now_ns = time.time_ns()
+            aged_ns = now_ns - (60 * 1_000_000_000)
+            big_size = 64 * 1024 * 1024 + 1
+            small_size = 64 * 1024 * 1024
+            st_aged_big = _mk_st(mtime_ns=aged_ns, ctime_ns=aged_ns, size=big_size)
+            st_aged_64m = _mk_st(mtime_ns=aged_ns, ctime_ns=aged_ns, size=small_size)
+            st_recent_big = _mk_st(mtime_ns=now_ns - 1_000_000_000, ctime_ns=aged_ns, size=big_size)
+            st_recent_ctime_big = _mk_st(mtime_ns=aged_ns, ctime_ns=now_ns - 1_000_000_000, size=big_size)
+
+            with mock.patch.object(BUNDLE, "_fs_is_coarse_timestamp_dev", return_value=True):
+                self.assertTrue(BUNDLE.should_double_pass_verify(st_aged_big, root, allow_probe=False))
+            with mock.patch.object(BUNDLE, "_fs_is_coarse_timestamp_dev", return_value=False):
+                self.assertTrue(BUNDLE.should_double_pass_verify(st_aged_64m, root, allow_probe=False))
+                self.assertTrue(BUNDLE.should_double_pass_verify(st_recent_big, root, allow_probe=False))
+                self.assertTrue(BUNDLE.should_double_pass_verify(st_recent_ctime_big, root, allow_probe=False))
+                self.assertFalse(BUNDLE.should_double_pass_verify(st_aged_big, root, allow_probe=False))
+
+            # verify_open_file_sha256 MUST invoke compute_open_file_sha256 twice and fail on pass-2 drift.
+            sample = root / "two_pass.bin"
+            sample.write_bytes(b"A" * 65536)
+            real_sha_fn = BUNDLE.compute_open_file_sha256
+            calls = {"n": 0}
+
+            def _flip_pass2(fobj, chunk_size=512 * 1024):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    return ("0" * 64, os.fstat(fobj.fileno()), True)
+                return real_sha_fn(fobj, chunk_size=chunk_size)
+
+            with sample.open("rb", buffering=0) as f:
+                with mock.patch.object(BUNDLE, "compute_open_file_sha256", side_effect=_flip_pass2):
+                    _dig, _st, ok = BUNDLE.verify_open_file_sha256(f, chunk_size=16384)
+            self.assertEqual(calls["n"], 2)
+            self.assertFalse(ok)
+
+            # Matching 2-pass succeeds and calls twice.
+            calls["n"] = 10
+            with sample.open("rb", buffering=0) as f:
+                with mock.patch.object(BUNDLE, "compute_open_file_sha256", side_effect=_flip_pass2):
+                    dig_ok, _st_ok, ok_match = BUNDLE.verify_open_file_sha256(f, chunk_size=16384)
+            self.assertTrue(ok_match)
+            self.assertEqual(dig_ok, hashlib.sha256(b"A" * 65536).hexdigest())
+
+            # verify_open_range_sha256 reads O(length) only on sparse 4 GiB + 20 B file.
+            sparse_p = root / "sparse_4g.bin"
+            offset_4g = 4 * 1024 * 1024 * 1024
+            tail_bytes = b"SPARSE-TAIL-4G-20B!!"
+            with sparse_p.open("wb") as sf:
+                sf.seek(offset_4g)
+                sf.write(tail_bytes)
+            st_sparse = sparse_p.stat()
+            self.assertEqual(st_sparse.st_size, offset_4g + 20)
+            tail_sha = hashlib.sha256(tail_bytes).hexdigest()
+
+            class _CountingReader:
+                def __init__(self, raw) -> None:
+                    self._raw = raw
+                    self.read_bytes = 0
+
+                def fileno(self) -> int:
+                    return self._raw.fileno()
+
+                def seek(self, off: int) -> int:
+                    return self._raw.seek(off)
+
+                def read(self, n: int = -1) -> bytes:
+                    data = self._raw.read(n)
+                    self.read_bytes += len(data)
+                    return data
+
+            with sparse_p.open("rb", buffering=0) as raw_f:
+                cr = _CountingReader(raw_f)
+                self.assertTrue(
+                    BUNDLE.verify_open_range_sha256(cr, offset_4g, 20, tail_sha, st_sparse, chunk_size=4096)
+                )
+                self.assertEqual(cr.read_bytes, 20)
+                self.assertFalse(
+                    BUNDLE.verify_open_range_sha256(cr, offset_4g, 20, "f" * 64, st_sparse, chunk_size=4096)
+                )
+                # Benign nlink decrement (1 -> 0) from atomic pathname replacement stays valid.
+                replaced_p = root / "replace_target.bin"
+                replaced_p.write_bytes(b"REPLACE-ME-12345")
+                st_rep = replaced_p.stat()
+                rep_sha = hashlib.sha256(b"REPLACE-ME-12345").hexdigest()
+                with replaced_p.open("rb", buffering=0) as rf:
+                    os.unlink(replaced_p)
+                    self.assertTrue(BUNDLE.verify_open_range_sha256(rf, 0, 16, rep_sha, st_rep, chunk_size=4096))
+            # Negative bounds checks.
+            self.assertFalse(BUNDLE.verify_open_range_sha256(io.BytesIO(b"x"), -1, 1, tail_sha, st_sparse))
+
+    def test_v230_integrity_staging_scope_0555_cleanup_and_orphan_isolation(self) -> None:
+        import shutil
+
+        orig_orphans = set(BUNDLE._INT_ORPHAN_STAGING_INODES)
+
+        def _restore_orphans() -> None:
+            with BUNDLE._FS_STAGING_LOCK:
+                BUNDLE._INT_ORPHAN_STAGING_INODES.clear()
+                BUNDLE._INT_ORPHAN_STAGING_INODES.update(orig_orphans)
+
+        self.addCleanup(_restore_orphans)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sub = root / "parent"
+            sub.mkdir()
+            user_tmp = sub / ".tfb-tmp-user-owned"
+            user_tmp.write_bytes(b"KEEP-USER-FILE")
+
+            # 1. File StagingScope with root=None vs explicit root, upload vs operation kind.
+            with BUNDLE.StagingScope(sub, root=None, kind="operation", is_dir=False) as sc_none:
+                fd = sc_none.open_file()
+                os.write(fd, b"staged")
+                os.close(fd)
+                self.assertEqual(BUNDLE.has_active_staging_in_dir(sub.stat()), "operation")
+                self.assertFalse(BUNDLE.has_active_upload_in_dir(sub.stat()))
+                self.assertTrue(BUNDLE.is_active_staging_path(sc_none.path))
+                self.assertTrue(sc_none.verify_parent_unchanged())
+            self.assertFalse(sc_none.path.exists())
+            self.assertIsNone(BUNDLE.has_active_staging_in_dir(sub.stat()))
+
+            with BUNDLE.StagingScope(sub, root=root, kind="upload", is_dir=False) as sc_up:
+                fd = sc_up.open_file()
+                os.close(fd)
+                self.assertEqual(BUNDLE.has_active_staging_in_dir(sub.stat()), "upload")
+                self.assertTrue(BUNDLE.has_active_upload_in_dir(sub.stat()))
+            self.assertIsNone(BUNDLE.has_active_staging_in_dir(sub.stat()))
+
+            # 2. Parent movement detection (external rename + recreate old parent).
+            moved_sub = root / "parent_moved"
+            with BUNDLE.StagingScope(sub, root=root, kind="operation", is_dir=True) as sc_dir:
+                nested_ro = sc_dir.path / "ro_sub"
+                nested_ro.mkdir(mode=0o755)
+                (nested_ro / "payload.bin").write_bytes(b"nested-payload")
+                os.chmod(nested_ro, 0o555)
+                os.chmod(sc_dir.path, 0o555)
+                self.assertTrue(sc_dir.verify_parent_unchanged())
+                os.rename(sub, moved_sub)
+                self.assertFalse(sc_dir.verify_parent_unchanged())
+                sub.mkdir()
+                self.assertFalse(sc_dir.verify_parent_unchanged())
+            # dir_fd-anchored rmtree_staging_by_dir_fd cleaned nested 0555 dir inside moved_sub!
+            self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in moved_sub.iterdir()))
+            self.assertFalse(sc_dir.cleanup_failed)
+            self.assertEqual((moved_sub / ".tfb-tmp-user-owned").read_bytes(), b"KEEP-USER-FILE")
+
+            # Restore parent dir name for subsequent checks.
+            shutil.rmtree(sub)
+            os.rename(moved_sub, sub)
+
+            # 3. Mismatched inode refusal in rmtree_staging_by_dir_fd.
+            victim = sub / ".tfb-tmp-victim"
+            victim.mkdir()
+            (victim / "keep.txt").write_bytes(b"SAFE")
+            pfd = BUNDLE.open_dir_fd(sub)
+            try:
+                self.assertFalse(BUNDLE.rmtree_staging_by_dir_fd(pfd, victim.name, (0, 999999999)))
+            finally:
+                BUNDLE.close_fd_quiet(pfd)
+            self.assertEqual((victim / "keep.txt").read_bytes(), b"SAFE")
+            shutil.rmtree(victim)
+
+            # 4. Orphan quarantine when cleanup fails.
+            with mock.patch.object(BUNDLE, "rmtree_staging_by_dir_fd", return_value=False):
+                with BUNDLE.StagingScope(sub, root=root, kind="operation", is_dir=True) as sc_orphan:
+                    orphan_path = sc_orphan.path
+                    orphan_ino = sc_orphan.ino_key
+                    self.assertIsNotNone(orphan_ino)
+            self.assertTrue(sc_orphan.cleanup_failed)
+            self.assertIn(orphan_ino, BUNDLE._INT_ORPHAN_STAGING_INODES)
+            self.assertTrue(BUNDLE.is_active_staging_path(orphan_path))
+            # Even after external rename of the orphan directory, inode stays permanently isolated.
+            renamed_orphan = root / "renamed_orphan_dir"
+            os.rename(orphan_path, renamed_orphan)
+            self.assertTrue(BUNDLE.is_active_staging_path(renamed_orphan))
+            shutil.rmtree(renamed_orphan)
+            self.assertEqual(user_tmp.read_bytes(), b"KEEP-USER-FILE")
+
+    def test_v230_integrity_uniform_dir_secondary_data_and_appledouble_classifier(self) -> None:
+        import inspect
+
+        # Check exact signatures preserved.
+        self.assertEqual(list(inspect.signature(BUNDLE.read_secondary_data).parameters), ["path"])
+        self.assertEqual(
+            list(inspect.signature(BUNDLE.write_and_verify_secondary_data).parameters),
+            ["dst", "secondary", "source_path"],
+        )
+
+        # Capabilities dict (5 keys) vs VolumeCapabilities record (6 fields).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            caps = BUNDLE.get_volume_capabilities(root)
+            self.assertEqual(
+                set(caps.keys()),
+                {"case_insensitive", "unicode_normalizing", "coarse_timestamps", "supports_hardlink", "supports_rename_noreplace"},
+            )
+            rec = BUNDLE.get_volume_capabilities_record(root)
+            self.assertIsInstance(rec, BUNDLE.VolumeCapabilities)
+            self.assertIsInstance(rec.uses_appledouble_xattrs, bool)
+
+            # OS-managed exclusion list.
+            for excluded in (
+                "com.apple.quarantine",
+                "com.apple.provenance",
+                "com.apple.macl",
+                "com.apple.decmpfs",
+                "com.apple.rootless",
+                "com.apple.lastuseddate#PS",
+                "com.apple.security.foo",
+                "com.apple.system.bar",
+                "com.apple.acl.baz",
+                "com.apple.genstore.qux",
+            ):
+                self.assertFalse(BUNDLE._fs_should_preserve_xattr(excluded), excluded)
+            self.assertTrue(BUNDLE._fs_should_preserve_xattr("user.tfb.test"))
+            if sys.platform == "darwin":
+                self.assertTrue(BUNDLE._fs_should_preserve_xattr("org.example.tfb.test"))
+                self.assertTrue(BUNDLE._fs_should_preserve_xattr("com.apple.metadata:_kMDItemUserTags"))
+            else:
+                self.assertFalse(BUNDLE._fs_should_preserve_xattr("org.example.tfb.test"))
+
+            # Uniform read/write on file, root/nested/empty/0555 dirs (Linux user.* xattrs when supported).
+            reg_f = root / "reg.txt"
+            reg_f.write_bytes(b"hello")
+            d_root = root / "d_root"
+            d_empty = d_root / "empty"
+            d_nested = d_root / "nested"
+            d_ro = d_root / "ro555"
+            for d in (d_root, d_empty, d_nested, d_ro):
+                d.mkdir(parents=True)
+            if hasattr(os, "setxattr"):
+                os.setxattr(reg_f, "user.tfb.kind", b"file-val")
+                for d, tag in ((d_root, b"root"), (d_empty, b"empty"), (d_nested, b"nested"), (d_ro, b"ro555")):
+                    os.setxattr(d, "user.tfb.kind", tag)
+                os.chmod(d_ro, 0o555)
+                try:
+                    self.assertEqual(BUNDLE.read_secondary_data(reg_f).get("user.tfb.kind"), b"file-val")
+                    self.assertEqual(BUNDLE.read_secondary_data(d_empty).get("user.tfb.kind"), b"empty")
+                    self.assertEqual(BUNDLE.read_secondary_data(d_ro).get("user.tfb.kind"), b"ro555")
+                    dst_empty = root / "dst_empty"
+                    dst_empty.mkdir()
+                    BUNDLE.write_and_verify_secondary_data(dst_empty, {"user.tfb.kind": b"empty"}, d_empty)
+                    self.assertEqual(BUNDLE.read_secondary_data(dst_empty).get("user.tfb.kind"), b"empty")
+                finally:
+                    os.chmod(d_ro, 0o755)
+
+            # SecondaryDataUnsupportedError carries failed_attrs and failed_paths.
+            with (
+                mock.patch.object(BUNDLE, "_fs_read_single_xattr", return_value=b"mismatch"),
+                mock.patch.object(BUNDLE, "_fs_darwin_getxattr", return_value=b"mismatch"),
+            ):
+                with self.assertRaises(BUNDLE.SecondaryDataUnsupportedError) as ctx:
+                    BUNDLE.write_and_verify_secondary_data(d_empty, {"user.tfb.test": b"expected"}, d_root)
+            self.assertEqual(ctx.exception.failed_attrs, ["user.tfb.test"])
+            self.assertEqual(ctx.exception.failed_paths, [str(d_root)])
+
+            # Directory with com.apple.ResourceFork MUST never read/write ..namedfork/rsrc.
+            with mock.patch.object(BUNDLE, "_fs_read_rsrc_fork", side_effect=AssertionError("must not read rsrc on dir")):
+                _ = BUNDLE.read_secondary_data(d_empty)
+            if sys.platform == "darwin":
+                with self.assertRaises(BUNDLE.SecondaryDataUnsupportedError) as rsrc_ctx:
+                    BUNDLE.write_and_verify_secondary_data(d_empty, {"com.apple.ResourceFork": b"fork"}, d_empty)
+                self.assertIn("com.apple.ResourceFork", rsrc_ctx.exception.failed_attrs)
+
+            # 3-condition AppleDouble classifier (file & subdir companions vs literal / orphan / symlink / uses_ad=False).
+            ad_magic = b"\x00\x05\x16\x07\x00\x02\x00\x00"
+            (root / "c.txt").write_bytes(b"data")
+            ad_file = root / "._c.txt"
+            ad_file.write_bytes(ad_magic + b"\x00" * 16)
+            sub_dir = root / "tagged_sub"
+            sub_dir.mkdir()
+            ad_dir = root / "._tagged_sub"
+            ad_dir.write_bytes(ad_magic + b"\x00" * 16)
+            orphan_ad = root / "._orphan"
+            orphan_ad.write_bytes(ad_magic + b"\x00" * 16)
+            literal_dot = root / "._notes"
+            literal_dot.write_bytes(b"user literal file")
+            (root / "notes").write_bytes(b"sibling exists but not magic")
+            ad_sym = root / "._c.sym"
+            (root / "c.sym").write_bytes(b"x")
+            os.symlink(str(ad_file), ad_sym)
+            sibs = {p.name for p in root.iterdir()}
+
+            self.assertTrue(BUNDLE.is_darwin_appledouble_sidecar(ad_file, root, sibs, True))
+            self.assertTrue(BUNDLE.is_darwin_appledouble_sidecar(ad_dir, root, sibs, True))
+            self.assertFalse(BUNDLE.is_darwin_appledouble_sidecar(ad_file, root, sibs, False))
+            self.assertFalse(BUNDLE.is_darwin_appledouble_sidecar(orphan_ad, root, sibs, True))
+            self.assertFalse(BUNDLE.is_darwin_appledouble_sidecar(literal_dot, root, sibs, True))
+            self.assertFalse(BUNDLE.is_darwin_appledouble_sidecar(ad_sym, root, sibs, True))
+
+    def test_v230_integrity_batch_inode_tracker_plan_hard_links_and_dest_verify(self) -> None:
+        import sys
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            a = root / "a.bin"
+            b = root / "b.bin"
+            c = root / "c.bin"
+            a.write_bytes(b"LINK-SHARED-DATA")
+            os.link(a, b)
+            c.write_bytes(b"SINGLETON")
+            st_a = a.lstat()
+            st_b = b.lstat()
+            st_c = c.lstat()
+            ino_ab = (st_a.st_dev, st_a.st_ino)
+            tracker = BUNDLE.BatchInodeTracker([(a, st_a), (b, st_b), (c, st_c)])
+            self.assertTrue(tracker.is_tracked_shared(st_a))
+            self.assertFalse(tracker.is_tracked_shared(st_c))
+
+            # Simulate self unlink of a -> nlink drops 2 -> 1, ctime_ns advances.
+            st_after_unlink = types.SimpleNamespace(
+                st_mode=st_b.st_mode,
+                st_ino=st_b.st_ino,
+                st_dev=st_b.st_dev,
+                st_nlink=st_b.st_nlink - 1,
+                st_uid=st_b.st_uid,
+                st_gid=st_b.st_gid,
+                st_size=st_b.st_size,
+                st_atime_ns=st_b.st_atime_ns,
+                st_mtime_ns=st_b.st_mtime_ns,
+                st_ctime_ns=st_b.st_ctime_ns + 1_000_000,
+            )
+            self.assertTrue(tracker.expected_after_self_unlink(st_b, st_after_unlink))
+            self.assertTrue(tracker.matches_tracked_stat(st_b, st_after_unlink))
+
+            # adjusted_expected_rev rewrites only ctime_ns field for 6/7/8-colon revs.
+            sha_hex = hashlib.sha256(b"LINK-SHARED-DATA").hexdigest()
+            rev_6 = BUNDLE._make_base_entry_rev(b, st_b)
+            rev_7 = BUNDLE.make_content_rev(st_b, sha_hex)
+            rev_8 = BUNDLE.make_coarse_entry_rev(st_b, sha_hex)
+            for orig_rev in (rev_6, rev_7, rev_8):
+                adj = tracker.adjusted_expected_rev(orig_rev, st_b, st_after_unlink)
+                self.assertIsNotNone(adj, orig_rev)
+                parts_old = orig_rev.split(":")
+                parts_new = adj.split(":")
+                self.assertEqual(parts_old[:6], parts_new[:6])
+                self.assertEqual(parts_old[7:], parts_new[7:])
+                self.assertEqual(parts_new[6], f"{st_after_unlink.st_ctime_ns:x}")
+
+            # External size/mtime/mode/nlink drift MUST be rejected.
+            st_size_drift = types.SimpleNamespace(
+                st_mode=st_b.st_mode,
+                st_ino=st_b.st_ino,
+                st_dev=st_b.st_dev,
+                st_nlink=st_b.st_nlink - 1,
+                st_uid=st_b.st_uid,
+                st_gid=st_b.st_gid,
+                st_size=st_b.st_size + 1,
+                st_atime_ns=st_b.st_atime_ns,
+                st_mtime_ns=st_b.st_mtime_ns,
+                st_ctime_ns=st_b.st_ctime_ns + 1_000_000,
+            )
+            self.assertFalse(tracker.matches_tracked_stat(st_b, st_size_drift))
+            self.assertIsNone(tracker.adjusted_expected_rev(rev_7, st_b, st_size_drift))
+
+            # Real record_self_mutation check (delta=-1 and delta=0).
+            d = root / "d.bin"
+            os.link(a, d)
+            st_a3 = a.lstat()
+            st_b3 = b.lstat()
+            tr2 = BUNDLE.BatchInodeTracker([(a, st_a3), (b, st_b3)])
+            a.unlink()
+            self.assertTrue(tr2.record_self_mutation(ino_ab, b, expected_nlink_delta=-1))
+            moved_b = root / "b_moved.bin"
+            os.rename(b, moved_b)
+            self.assertTrue(tr2.record_self_mutation(ino_ab, moved_b, expected_nlink_delta=0))
+            self.assertFalse(tr2.record_self_mutation(ino_ab, d, expected_nlink_delta=-1))
+
+            # plan_tree_hard_links detects flat & nested 2- and 3-link groups while ignoring singletons & symlinks & staging.
+            tree = root / "hl_tree"
+            nested = tree / "sub"
+            nested.mkdir(parents=True)
+            g1_a = tree / "g1_a.bin"
+            g1_b = nested / "g1_b.bin"
+            g1_c = nested / "g1_c.bin"
+            g1_a.write_bytes(b"GROUP1")
+            os.link(g1_a, g1_b)
+            os.link(g1_a, g1_c)
+            (tree / "solo.bin").write_bytes(b"SOLO")
+            os.symlink(str(g1_a), tree / "sym_g1")
+            stg = tree / ".tfb-tmp-stg"
+            stg2 = tree / ".tfb-tmp-stg2"
+            stg.write_bytes(b"STAGING-INODE")
+            os.link(stg, stg2)
+            BUNDLE.register_staging_path(stg)
+            try:
+                groups = BUNDLE.plan_tree_hard_links(tree)
+            finally:
+                BUNDLE.unregister_staging_path(stg)
+                stg.unlink()
+                stg2.unlink()
+            self.assertEqual(len(groups), 1)
+            found = sorted(p.relative_to(tree).as_posix() for p in next(iter(groups.values())))
+            self.assertEqual(found, ["g1_a.bin", "sub/g1_b.bin", "sub/g1_c.bin"])
+
+            # verify_published_dest_intact: benign os.link nlink/ctime bump OK, truncation/drift/swap rejected.
+            pub = root / "pub.bin"
+            pub.write_bytes(b"PUBLISHED-CONTENT-64")
+            pub_st = pub.lstat()
+            pub_sha = hashlib.sha256(b"PUBLISHED-CONTENT-64").hexdigest()
+            self.assertTrue(BUNDLE.verify_published_dest_intact(pub, pub_st, pub_sha, {}, is_dir=False))
+            pub_link = root / "pub_link.bin"
+            os.link(pub, pub_link)
+            self.assertTrue(BUNDLE.verify_published_dest_intact(pub, pub_st, pub_sha, {}, is_dir=False))
+            pub.write_bytes(b"TRUNC")
+            self.assertFalse(BUNDLE.verify_published_dest_intact(pub, pub_st, pub_sha, {}, is_dir=False))
+            pub_dir = root / "pub_dir"
+            pub_dir.mkdir()
+            if hasattr(os, "setxattr"):
+                os.setxattr(pub_dir, "user.tfb.tag", b"v1")
+                pd_st = pub_dir.lstat()
+                self.assertTrue(BUNDLE.verify_published_dest_intact(pub_dir, pd_st, None, {"user.tfb.tag": b"v1"}, is_dir=True))
+                os.setxattr(pub_dir, "user.tfb.tag", b"v2")
+                self.assertFalse(BUNDLE.verify_published_dest_intact(pub_dir, pd_st, None, {"user.tfb.tag": b"v1"}, is_dir=True))
+            else:
+                pd_st = pub_dir.lstat()
+                self.assertTrue(BUNDLE.verify_published_dest_intact(pub_dir, pd_st, None, {}, is_dir=True))
+                os.rename(pub_dir, root / "pub_dir_old")
+                pub_dir.mkdir()
+                self.assertFalse(BUNDLE.verify_published_dest_intact(pub_dir, pd_st, None, {}, is_dir=True))
+
+    def test_v230_dir_fd_compat_and_readonly_appledouble_probe(self) -> None:
+        # 1. Python <= 3.12.10 macOS compat: os.lstat absent from os.supports_dir_fd
+        # while os.stat/open/unlink/rmdir/mkdir remain supported.
+        orig_orphans = set(BUNDLE._INT_ORPHAN_STAGING_INODES)
+        orig_ad_cache = dict(BUNDLE._INT_APPLEDOUBLE_CACHE)
+
+        def _restore_globals() -> None:
+            with BUNDLE._FS_STAGING_LOCK:
+                BUNDLE._INT_ORPHAN_STAGING_INODES.clear()
+                BUNDLE._INT_ORPHAN_STAGING_INODES.update(orig_orphans)
+            with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                BUNDLE._INT_APPLEDOUBLE_CACHE.clear()
+                BUNDLE._INT_APPLEDOUBLE_CACHE.update(orig_ad_cache)
+
+        self.addCleanup(_restore_globals)
+
+        reduced_supports_dir_fd = frozenset(os.supports_dir_fd) - {os.lstat}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            parent = root / "parent"
+            moved_parent = root / "parent_moved"
+            parent.mkdir()
+
+            with mock.patch.object(os, "supports_dir_fd", reduced_supports_dir_fd):
+                with BUNDLE.StagingScope(parent, root=root, is_dir=True, kind="operation", prefix=".tfb-tmp-dir-") as scope:
+                    ro_sub = scope.path / "ro555"
+                    ro_sub.mkdir()
+                    (ro_sub / "inner.txt").write_bytes(b"cleanup-me")
+                    os.chmod(ro_sub, 0o555)
+                    # Rename parent externally before __exit__ to force strictly dir_fd cleanup.
+                    os.rename(parent, moved_parent)
+                self.assertFalse(scope.cleanup_failed)
+                self.assertEqual(list(moved_parent.iterdir()), [])
+                self.assertEqual(set(BUNDLE._INT_ORPHAN_STAGING_INODES), orig_orphans)
+
+            # Direct rmtree_staging_by_dir_fd call with reduced supports_dir_fd.
+            direct_stg = moved_parent / ".tfb-tmp-direct"
+            direct_ro = direct_stg / "ro555"
+            direct_ro.mkdir(parents=True)
+            (direct_ro / "f.bin").write_bytes(b"abc")
+            os.chmod(direct_ro, 0o555)
+            d_st = direct_stg.lstat()
+            pfd = BUNDLE.open_dir_fd(moved_parent)
+            self.assertGreaterEqual(pfd, 0)
+            try:
+                with mock.patch.object(os, "supports_dir_fd", reduced_supports_dir_fd):
+                    ok = BUNDLE.rmtree_staging_by_dir_fd(pfd, direct_stg.name, (d_st.st_dev, d_st.st_ino))
+            finally:
+                BUNDLE.close_fd_quiet(pfd)
+            self.assertTrue(ok)
+            self.assertFalse(direct_stg.exists())
+
+            # 2. Read-only uses_appledouble_xattrs(allow_probe=False) never writes to disk or mutates timestamps.
+            ad_magic = b"\x00\x05\x16\x07\x00\x02\x00\x00"
+            ro_ad = root / "ro_ad"
+            ro_ad.mkdir()
+            (ro_ad / "doc.txt").write_bytes(b"doc")
+            (ro_ad / "._doc.txt").write_bytes(ad_magic + b"\x00" * 16)
+            os.chmod(ro_ad, 0o555)
+            self.addCleanup(lambda: os.chmod(ro_ad, 0o755) if ro_ad.exists() else None)
+
+            orphan_only = root / "orphan_only"
+            orphan_only.mkdir()
+            (orphan_only / "._orphan").write_bytes(ad_magic + b"\x00" * 16)
+
+            literal_only = root / "literal_only"
+            literal_only.mkdir()
+            (literal_only / "notes").write_bytes(b"plain")
+            (literal_only / "._notes").write_bytes(b"user literal file")
+
+            st_before = ro_ad.lstat()
+            real_open = os.open
+
+            def _no_write_open(p, flags, *args, **kwargs):
+                if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                    raise AssertionError(f"unexpected write open during read-only check: {p}")
+                return real_open(p, flags, *args, **kwargs)
+
+            with mock.patch("os.open", side_effect=_no_write_open):
+                self.assertFalse(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+            st_after = ro_ad.lstat()
+            self.assertEqual((st_after.st_mtime_ns, st_after.st_ctime_ns), (st_before.st_mtime_ns, st_before.st_ctime_ns))
+
+            # Simulate Darwin native getattrlist capability True / False / None fallback.
+            dev = ro_ad.stat().st_dev
+            with mock.patch.object(sys, "platform", "darwin"):
+                with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                    BUNDLE._INT_APPLEDOUBLE_CACHE.pop(dev, None)
+                with mock.patch.object(BUNDLE, "_int_darwin_native_xattrs_capable", return_value=True):
+                    self.assertFalse(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+                self.assertIs(BUNDLE._INT_APPLEDOUBLE_CACHE.get(dev), False)
+
+                with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                    BUNDLE._INT_APPLEDOUBLE_CACHE.pop(dev, None)
+                with mock.patch.object(BUNDLE, "_int_darwin_native_xattrs_capable", return_value=False):
+                    self.assertTrue(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+                self.assertIs(BUNDLE._INT_APPLEDOUBLE_CACHE.get(dev), True)
+
+                with BUNDLE._INT_APPLEDOUBLE_GUARD:
+                    BUNDLE._INT_APPLEDOUBLE_CACHE.pop(dev, None)
+                with (
+                    mock.patch.object(BUNDLE, "_int_darwin_native_xattrs_capable", return_value=None),
+                    mock.patch("os.open", side_effect=_no_write_open),
+                ):
+                    self.assertTrue(BUNDLE.uses_appledouble_xattrs(ro_ad, allow_probe=False))
+                    self.assertFalse(BUNDLE.uses_appledouble_xattrs(orphan_only, allow_probe=False))
+                    self.assertFalse(BUNDLE.uses_appledouble_xattrs(literal_only, allow_probe=False))
 

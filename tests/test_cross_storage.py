@@ -28,8 +28,8 @@ def _copy_curl_command(origin: str, href: str, name: str) -> str:
         "[ ! -e \"$f\" ] && [ ! -L \"$f\" ] || "
         "{ rm -f \"$t\"; echo \"Refusing to overwrite existing file: $f\" >&2; exit 1; }; "
         "(ln \"$t\" \"$f\" 2>/dev/null && rm -f \"$t\") || "
-        "{ [ ! -e \"$f\" ] && [ ! -L \"$f\" ] && mv \"$t\" \"$f\"; } || "
-        "{ rc=$?; rm -f \"$t\"; exit \"$rc\"; })"
+        "{ [ ! -e \"$f\" ] && [ ! -L \"$f\" ] && mv -n \"$t\" \"$f\" 2>/dev/null && [ ! -e \"$t\" ]; } || "
+        "{ rc=$?; rm -f \"$t\"; echo \"Refusing to overwrite existing file: $f\" >&2; exit \"${rc:-1}\"; })"
     )
 
 
@@ -39,6 +39,7 @@ def _mounted_volumes() -> list[tuple[str, Path]]:
         ("apfs", "TFB_TEST_APFS_DIR"),
         ("hfsx", "TFB_TEST_HFSX_DIR"),
         ("fat32", "TFB_TEST_FAT32_DIR"),
+        ("exfat", "TFB_TEST_EXFAT_DIR"),
     )
     require = os.environ.get("TFB_REQUIRE_MULTI_STORAGE") == "1"
     found: list[tuple[str, Path]] = []
@@ -223,15 +224,15 @@ class CrossStorageAndCliTests(ServerCase):
                     finally:
                         conn.close()
 
+                s1 = work / "s1"
+                s2 = work / "s2"
+                dst = work / "dst"
+                nfc_name = unicodedata.normalize("NFC", "caf\u00e9-probe.txt")
+                nfd_name = unicodedata.normalize("NFD", "caf\u00e9-probe.txt")
                 try:
-                    s1 = work / "s1"
-                    s2 = work / "s2"
-                    dst = work / "dst"
                     for d in (s1, s2, dst):
                         d.mkdir()
                     dst_id = BUNDLE.make_dir_id(dst)
-                    nfc_name = unicodedata.normalize("NFC", "caf\u00e9-probe.txt")
-                    nfd_name = unicodedata.normalize("NFD", "caf\u00e9-probe.txt")
                     (s1 / nfc_name).write_text("nfc", encoding="utf-8")
                     (s2 / nfd_name).write_text("nfd", encoding="utf-8")
                     e1 = _req("GET", "/_tfb/api/list?path=/s1")[1]["entries"][0]
@@ -286,6 +287,9 @@ class CrossStorageAndCliTests(ServerCase):
                     srv.shutdown()
                     srv.server_close()
                     thr.join(timeout=2)
+                    for cleanup_p in (s1 / nfc_name, s2 / nfd_name, dst / nfc_name, dst / nfd_name):
+                        if cleanup_p.exists() or cleanup_p.is_symlink():
+                            cleanup_p.unlink(missing_ok=True)
 
     def test_v225_cross_storage_c03_real_curl_cli_5_state_matrix(self) -> None:
         curl_bin = shutil.which("curl")
@@ -1532,4 +1536,592 @@ class CrossStorageAndCliTests(ServerCase):
                     srv.server_close()
                     thr.join(timeout=2)
 
+    def test_v230_cross_storage_exfat_capabilities_and_appledouble_probe(self) -> None:
+        import sys
 
+        vols: list[tuple[str, Path]] = [("local", self.root)]
+        vols.extend(_mounted_volumes())
+        expected_5 = {
+            "case_insensitive",
+            "unicode_normalizing",
+            "coarse_timestamps",
+            "supports_hardlink",
+            "supports_rename_noreplace",
+        }
+        for label, vol_root in vols:
+            with tempfile.TemporaryDirectory(dir=str(vol_root)) as sub:
+                work = Path(sub).resolve()
+                caps = BUNDLE.get_volume_capabilities(work)
+                self.assertEqual(set(caps.keys()), expected_5, label)
+                rec = BUNDLE.get_volume_capabilities_record(work)
+                self.assertIsInstance(rec, BUNDLE.VolumeCapabilities, label)
+                self.assertIsInstance(rec.uses_appledouble_xattrs, bool, label)
+                self.assertEqual(list(work.iterdir()), [], f"{label} left probe residue")
+                if label == "exfat":
+                    self.assertTrue(caps["case_insensitive"], "exFAT must report case_insensitive=True")
+                    self.assertFalse(caps["supports_hardlink"], "exFAT must report supports_hardlink=False")
+                if sys.platform == "darwin" and label in ("fat32", "exfat"):
+                    self.assertIs(rec.uses_appledouble_xattrs, True, f"{label} should probe uses_appledouble_xattrs=True on macOS")
+                if sys.platform == "darwin" and label in ("apfs", "hfsx"):
+                    self.assertIs(rec.uses_appledouble_xattrs, False, f"{label} must report uses_appledouble_xattrs=False on macOS")
+
+    def test_v230_cross_storage_d02_d04_ordered_marker_fresh_and_aged_all_volumes(self) -> None:
+        import http.client
+        import json
+        import random
+        import tarfile
+        import zipfile
+
+        curl_bin = shutil.which("curl")
+        self.assertIsNotNone(curl_bin, "curl is required for cross-storage D02 tests")
+        vols: list[tuple[str, Path]] = [("local", self.root)]
+        vols.extend(_mounted_volumes())
+        rng = random.Random(23044)
+        size_12m = 12 * 1024 * 1024
+        mark = 64 * 1024
+        mid = rng.randbytes(size_12m - 2 * mark)
+        blk_a = b"A" * mark
+        blk_b = b"B" * mark
+        s_aa = blk_a + mid + blk_a
+        s_ba = blk_b + mid + blk_a
+        s_bb = blk_b + mid + blk_b
+        s_ab = blk_a + mid + blk_b
+        refs = {
+            "AA": hashlib.sha256(s_aa).hexdigest(),
+            "BA": hashlib.sha256(s_ba).hexdigest(),
+            "BB": hashlib.sha256(s_bb).hexdigest(),
+            "AB": hashlib.sha256(s_ab).hexdigest(),
+        }
+        valid = {refs["AA"], refs["BA"], refs["BB"]}
+
+        for label, vol_root in vols:
+            with tempfile.TemporaryDirectory(dir=str(vol_root)) as sub:
+                work = Path(sub).resolve()
+                caps = BUNDLE.get_volume_capabilities(work)
+                srv, thr = _run_volume_server(work)
+                host, port = srv.server_address[:2]
+                origin = f"http://{host}:{port}"
+                try:
+                    target = work / "d02_m.bin"
+                    ages = (0.0, 2.5) if caps["coarse_timestamps"] else (0.0,)
+                    with tempfile.TemporaryDirectory() as out_td:
+                        out_dir = Path(out_td).resolve()
+                        for age in ages:
+                            for mode, url in (
+                                ("dl", f"{origin}/_tfb/download/d02_m.bin"),
+                                ("zip", f"{origin}/_tfb/archive/d02_m.bin?format=zip"),
+                                ("tar", f"{origin}/_tfb/archive/d02_m.bin?format=tar&compress=0"),
+                                ("tgz", f"{origin}/_tfb/archive/d02_m.bin?format=tar&compress=1"),
+                            ):
+                                target.write_bytes(s_aa)
+                                if age > 0:
+                                    past = time.time() - age
+                                    os.utime(target, (past, past))
+                                out_f = out_dir / f"{label}_{int(age * 10)}_{mode}.out"
+                                proc = subprocess.Popen([curl_bin, "-sS", "--limit-rate", "8M", "-o", str(out_f), url], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                wrote = False
+                                deadline = time.monotonic() + 10.0
+                                while proc.poll() is None and time.monotonic() < deadline:
+                                    if out_f.exists() and out_f.stat().st_size >= 128 * 1024:
+                                        with target.open("r+b") as fh:
+                                            fh.seek(0)
+                                            fh.write(blk_b)
+                                            fh.flush()
+                                            fh.seek(size_12m - mark)
+                                            fh.write(blk_b)
+                                            fh.flush()
+                                        wrote = True
+                                        break
+                                    time.sleep(0.005)
+                                proc.communicate(timeout=20)
+                                self.assertTrue(wrote, f"{label} age={age} {mode}: writer did not overlap")
+                                if proc.returncode == 0:
+                                    if mode == "dl":
+                                        got = hashlib.sha256(out_f.read_bytes()).hexdigest()
+                                    elif mode == "zip":
+                                        with zipfile.ZipFile(out_f) as zf:
+                                            got = hashlib.sha256(zf.read("d02_m.bin")).hexdigest()
+                                    else:
+                                        with tarfile.open(out_f, "r:gz" if mode == "tgz" else "r:") as tf:
+                                            mem = tf.extractfile("d02_m.bin")
+                                            assert mem is not None
+                                            got = hashlib.sha256(mem.read()).hexdigest()
+                                    self.assertNotEqual(got, refs["AB"], f"{label} age={age} {mode}: AB corruption!")
+                                    self.assertIn(got, valid, f"{label} age={age} {mode}: unexpected digest")
+
+                    # D04 checksum control on every volume
+                    target.write_bytes(s_aa)
+                    conn = http.client.HTTPConnection(host, port, timeout=20)
+                    try:
+                        conn.request("GET", "/_tfb/api/checksum?path=/d02_m.bin")
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200, (label, body))
+                        self.assertEqual(body.get("digest"), refs["AA"], label)
+                    finally:
+                        conn.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=2)
+
+    def test_v230_cross_storage_d03_directory_xattrs_move_and_copy(self) -> None:
+        import ctypes
+        import errno
+        import http.client
+        import json
+        import sys
+        from unittest import mock
+
+        def _set_xattr(p: Path, name: str, val: bytes) -> bool:
+            if sys.platform.startswith("linux") and hasattr(os, "setxattr"):
+                try:
+                    os.setxattr(p, name, val, follow_symlinks=False)
+                    return True
+                except OSError:
+                    return False
+            if sys.platform == "darwin":
+                try:
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+                    libc.setxattr.restype = ctypes.c_int
+                    return int(libc.setxattr(os.fsencode(str(p)), os.fsencode(name), val, len(val), 0, 1)) == 0
+                except OSError:
+                    return False
+            return False
+
+        vols = dict(_mounted_volumes())
+        if sys.platform == "darwin" and "apfs" in vols:
+            src_vol = vols["apfs"]
+            parent = src_vol.parent
+            srv, thr = _run_volume_server(parent)
+            host, port = srv.server_address[:2]
+
+            def _http(method: str, path: str, body=None):
+                conn = http.client.HTTPConnection(host, port, timeout=20)
+                try:
+                    h = {"X-TFB-Action": "1", "Content-Type": "application/json"} if method == "POST" else {}
+                    raw = json.dumps(body).encode("utf-8") if body is not None else None
+                    conn.request(method, path, body=raw, headers=h)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            try:
+                tag_plist = b"bplist00\xa1\x01Vtfbtag\x08\n\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x11"
+                for dlabel, dvol in vols.items():
+                    with tempfile.TemporaryDirectory(dir=str(src_vol)) as s_td, tempfile.TemporaryDirectory(dir=str(dvol)) as d_td:
+                        s_work = Path(s_td).resolve()
+                        d_work = Path(d_td).resolve()
+                        tree = s_work / "d03_tree"
+                        nested = tree / "nested"
+                        empty = tree / "empty"
+                        for d in (tree, nested, empty):
+                            d.mkdir(parents=True)
+                        (nested / "item.txt").write_bytes(b"D03-REAL")
+                        for p, tag in ((tree, b"root"), (nested, b"nested"), (empty, b"empty"), (nested / "item.txt", b"file")):
+                            self.assertTrue(_set_xattr(p, "org.example.tfb.test", tag))
+                            self.assertTrue(_set_xattr(p, "com.apple.metadata:_kMDItemUserTags", tag_plist))
+
+                        rel_s = f"/{src_vol.name}/{s_work.name}/d03_tree"
+                        rel_d = f"/{dvol.name}/{d_work.name}"
+                        st_ls, d_ls = _http("GET", f"/_tfb/api/list?path=/{src_vol.name}/{s_work.name}")
+                        self.assertEqual(st_ls, 200)
+                        ent = next(e for e in d_ls["entries"] if e["name"] == "d03_tree")
+                        dst_id = BUNDLE.make_dir_id(d_work)
+                        st_mv, b_mv = _http(
+                            "POST", "/_tfb/api/move",
+                            {"sources": [rel_s], "destination": rel_d, "expected": {rel_s: {"kind": "dir", "rev": ent["rev"]}}, "expected_dest_id": dst_id},
+                        )
+                        if st_mv == 200:
+                            self.assertFalse(tree.exists())
+                            for sub_rel, exp_tag in (("", b"root"), ("nested", b"nested"), ("empty", b"empty"), ("nested/item.txt", b"file")):
+                                tgt = d_work / "d03_tree" / sub_rel if sub_rel else d_work / "d03_tree"
+                                got_sec = BUNDLE.read_secondary_data(tgt)
+                                self.assertEqual(got_sec.get("org.example.tfb.test"), exp_tag, (dlabel, sub_rel, got_sec))
+                                self.assertEqual(got_sec.get("com.apple.metadata:_kMDItemUserTags"), tag_plist, (dlabel, sub_rel))
+                        else:
+                            self.assertEqual(st_mv, 409, (dlabel, b_mv))
+                            self.assertIn(b_mv.get("code"), ("secondary_data_unsupported", "no_clobber_unsupported"), (dlabel, b_mv))
+                            self.assertTrue((nested / "item.txt").exists(), f"{dlabel}: source lost on refusal")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=2)
+        else:
+            # Linux / non-Darwin equivalent using real user.* xattrs and simulated EXDEV.
+            with tempfile.TemporaryDirectory(dir=str(self.root)) as td:
+                work = Path(td).resolve()
+                tree = work / "d03_lin"
+                empty = tree / "empty"
+                empty.mkdir(parents=True)
+                (tree / "f.txt").write_bytes(b"D03-LINUX")
+                dst = work / "d03_dst"
+                dst.mkdir()
+                has_xattr = _set_xattr(tree, "user.tfb.test", b"root") and _set_xattr(empty, "user.tfb.test", b"empty")
+                real_rn = BUNDLE._fs_try_rename_noreplace
+
+                def _exdev(s: Path, d: Path) -> bool:
+                    if Path(s).resolve() == tree.resolve():
+                        raise OSError(errno.EXDEV, "cross-device")
+                    return real_rn(s, d)
+
+                with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev):
+                    BUNDLE.move_entry_exdev_verified(tree, dst / "d03_lin", root=work)
+                self.assertFalse(tree.exists())
+                if has_xattr:
+                    self.assertEqual(BUNDLE.read_secondary_data(dst / "d03_lin").get("user.tfb.test"), b"root")
+                    self.assertEqual(BUNDLE.read_secondary_data(dst / "d03_lin" / "empty").get("user.tfb.test"), b"empty")
+
+    def test_v230_cross_storage_d07_appledouble_companions_and_literal_dot_underscore(self) -> None:
+        import http.client
+        import json
+        import sys
+        from unittest import mock
+
+        vols = dict(_mounted_volumes())
+        ad_magic = b"\x00\x05\x16\x07\x00\x02\x00\x00"
+        targets = [(lbl, p) for lbl, p in vols.items() if lbl in ("fat32", "exfat")]
+        if not targets:
+            targets = [("local", self.root)]
+
+        for label, vol_root in targets:
+            with tempfile.TemporaryDirectory(dir=str(vol_root)) as td:
+                work = Path(td).resolve()
+                srv, thr = _run_volume_server(work)
+                host, port = srv.server_address[:2]
+
+                def _http(method: str, path: str, body=None, hdrs=None):
+                    conn = http.client.HTTPConnection(host, port, timeout=20)
+                    try:
+                        h = dict(hdrs or {})
+                        if method == "POST":
+                            h.setdefault("X-TFB-Action", "1")
+                        raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+                        if isinstance(body, dict):
+                            h.setdefault("Content-Type", "application/json")
+                        conn.request(method, path, body=raw, headers=h)
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                try:
+                    # 1. Locally created flat + nested folder with c.txt + ._c.txt, tagged subdir + ._sub, and literal ._notes.
+                    src = work / "ad_src"
+                    sub_d = src / "tagged_sub"
+                    sub_d.mkdir(parents=True)
+                    (src / "c.txt").write_bytes(b"C-BYTES")
+                    (src / "._notes").write_bytes(b"LITERAL-USER-DOT-UNDERSCORE")
+                    (sub_d / "inner.txt").write_bytes(b"INNER")
+                    if sys.platform == "darwin" and label in ("fat32", "exfat"):
+                        if hasattr(os, "setxattr"):
+                            os.setxattr(src / "c.txt", "org.example.tfb.test", b"v")
+                        else:
+                            (src / "._c.txt").write_bytes(ad_magic + b"\x00" * 64)
+                            (src / "._tagged_sub").write_bytes(ad_magic + b"\x00" * 64)
+                    else:
+                        # On Linux, test reconciliation contract directly with uses_appledouble_xattrs=True mock.
+                        (src / "._c.txt").write_bytes(ad_magic + b"\x00" * 64)
+                        (src / "._tagged_sub").write_bytes(ad_magic + b"\x00" * 64)
+
+                    dst = work / "ad_dst"
+                    dst.mkdir()
+                    st_l, d_l = _http("GET", "/_tfb/api/list?path=/")
+                    self.assertEqual(st_l, 200)
+                    ent = next(e for e in d_l["entries"] if e["name"] == "ad_src")
+                    dst_id = BUNDLE.make_dir_id(dst)
+
+                    patch_ctx = (
+                        mock.patch.object(BUNDLE, "uses_appledouble_xattrs", return_value=True)
+                        if sys.platform != "darwin"
+                        else mock.MagicMock()
+                    )
+                    if sys.platform != "darwin":
+                        with patch_ctx:
+                            st_cp, b_cp = _http(
+                                "POST", "/_tfb/api/copy",
+                                {"sources": ["/ad_src"], "destination": "/ad_dst", "expected": {"/ad_src": {"kind": "dir", "rev": ent["rev"]}}, "expected_dest_id": dst_id},
+                            )
+                        self.assertEqual(st_cp, 200, (label, b_cp))
+                        copied = dst / "ad_src"
+                        self.assertEqual((copied / "c.txt").read_bytes(), b"C-BYTES")
+                        self.assertEqual((copied / "._notes").read_bytes(), b"LITERAL-USER-DOT-UNDERSCORE")
+                        self.assertFalse((copied / "._c.txt").exists(), "genuine AppleDouble companion must be reconciled, not duplicated")
+                        self.assertFalse((copied / "._tagged_sub").exists())
+                    else:
+                        st_cp, b_cp = _http(
+                            "POST", "/_tfb/api/copy",
+                            {"sources": ["/ad_src"], "destination": "/ad_dst", "expected": {"/ad_src": {"kind": "dir", "rev": ent["rev"]}}, "expected_dest_id": dst_id},
+                        )
+                        if st_cp == 200:
+                            copied = dst / "ad_src"
+                            self.assertEqual((copied / "c.txt").read_bytes(), b"C-BYTES")
+                            self.assertEqual((copied / "._notes").read_bytes(), b"LITERAL-USER-DOT-UNDERSCORE")
+                        else:
+                            self.assertEqual(st_cp, 409, (label, b_cp))
+                            self.assertIn(b_cp.get("code"), ("no_clobber_unsupported", "secondary_data_unsupported"), (label, b_cp))
+                            self.assertTrue((src / "c.txt").exists())
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=2)
+
+    def test_v230_cross_storage_d08_d10_and_4_1_hard_links_and_dest_drift(self) -> None:
+        import errno
+        import http.client
+        import json
+        import sys
+        from unittest import mock
+
+        vols = dict(_mounted_volumes())
+        if sys.platform == "darwin" and "apfs" in vols:
+            src_vol = vols["apfs"]
+            srv, thr = _run_volume_server(src_vol.parent)
+            host, port = srv.server_address[:2]
+
+            def _http(method: str, path: str, body=None):
+                conn = http.client.HTTPConnection(host, port, timeout=20)
+                try:
+                    h = {"X-TFB-Action": "1", "Content-Type": "application/json"} if method == "POST" else {}
+                    raw = json.dumps(body).encode("utf-8") if body is not None else None
+                    conn.request(method, path, body=raw, headers=h)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            try:
+                for dlabel, dvol in vols.items():
+                    dst_caps = BUNDLE.get_volume_capabilities(dvol)
+                    with tempfile.TemporaryDirectory(dir=str(src_vol)) as s_td, tempfile.TemporaryDirectory(dir=str(dvol)) as d_td:
+                        sw, dw = Path(s_td).resolve(), Path(d_td).resolve()
+                        hl_dir = sw / "hl_folder"
+                        hl_dir.mkdir()
+                        (hl_dir / "a.bin").write_bytes(b"HL-V230-SHARED")
+                        os.link(hl_dir / "a.bin", hl_dir / "b.bin")
+                        rel_s = f"/{src_vol.name}/{sw.name}/hl_folder"
+                        rel_d = f"/{dvol.name}/{dw.name}"
+                        _, ls = _http("GET", f"/_tfb/api/list?path=/{src_vol.name}/{sw.name}")
+                        ent = next(e for e in ls["entries"] if e["name"] == "hl_folder")
+                        st_mv, b_mv = _http(
+                            "POST", "/_tfb/api/move",
+                            {"sources": [rel_s], "destination": rel_d, "expected": {rel_s: {"kind": "dir", "rev": ent["rev"]}}, "expected_dest_id": BUNDLE.make_dir_id(dw)},
+                        )
+                        if dst_caps["supports_hardlink"]:
+                            self.assertEqual(st_mv, 200, (dlabel, b_mv))
+                            self.assertEqual((dw / "hl_folder" / "a.bin").stat().st_ino, (dw / "hl_folder" / "b.bin").stat().st_ino)
+                        else:
+                            self.assertEqual((st_mv, b_mv.get("code")), (409, "hard_link_cross_volume_unsupported"), (dlabel, b_mv))
+                            self.assertTrue((hl_dir / "a.bin").exists() and (hl_dir / "b.bin").exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=2)
+        else:
+            # Linux equivalent: verify D08 refusal + preservation + D10 batch + 4.1 dest drift.
+            with tempfile.TemporaryDirectory(dir=str(self.root)) as td:
+                work = Path(td).resolve()
+                hl_dir = work / "hl_src"
+                hl_dir.mkdir()
+                (hl_dir / "a.bin").write_bytes(b"HL-LIN")
+                os.link(hl_dir / "a.bin", hl_dir / "b.bin")
+                dst = work / "hl_dst"
+                dst.mkdir()
+                real_rn = BUNDLE._fs_try_rename_noreplace
+                no_hl = dict(BUNDLE.get_volume_capabilities(dst))
+                no_hl["supports_hardlink"] = False
+
+                def _exdev(s: Path, d: Path) -> bool:
+                    if Path(s).resolve() == hl_dir.resolve():
+                        raise OSError(errno.EXDEV, "cross-device")
+                    return real_rn(s, d)
+
+                with (
+                    mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev),
+                    mock.patch.object(BUNDLE, "get_volume_capabilities", return_value=no_hl),
+                ):
+                    with self.assertRaises(BUNDLE.HardLinkCrossVolumeUnsupportedError):
+                        BUNDLE.move_entry_exdev_verified(hl_dir, dst / "hl_src", root=work)
+                self.assertTrue((hl_dir / "a.bin").exists() and (hl_dir / "b.bin").exists())
+
+                with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev):
+                    BUNDLE.move_entry_exdev_verified(hl_dir, dst / "hl_src", root=work)
+                self.assertEqual((dst / "hl_src" / "a.bin").stat().st_ino, (dst / "hl_src" / "b.bin").stat().st_ino)
+
+    def test_v230_cross_storage_c03_curl_linkless_competing_creator_race(self) -> None:
+        from .helpers import REPO_ROOT
+
+        sh_bin = shutil.which("sh")
+        curl_bin = shutil.which("curl")
+        self.assertIsNotNone(sh_bin, "sh required for C03")
+        self.assertIsNotNone(curl_bin, "curl required for C03")
+
+        # Verify _copy_curl_command mirror matches src/tfb/static/js/uploads-core.js line verbatim.
+        uploads_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "uploads-core.js").read_text(encoding="utf-8")
+        self.assertIn('mv -n "$t" "$f" 2>/dev/null && [ ! -e "$t" ]', uploads_js)
+        self.assertIn('echo "Refusing to overwrite existing file: $f" >&2; exit "\\${rc:-1}"', uploads_js)
+
+        vols: list[tuple[str, Path]] = [("local", self.root)]
+        vols.extend(_mounted_volumes())
+        for label, vol_root in vols:
+            with tempfile.TemporaryDirectory(dir=str(vol_root)) as td:
+                work = Path(td).resolve()
+                payload = b"SERVER-CURL-BYTES-" * 4096
+                (work / "item.bin").write_bytes(payload)
+                srv, thr = _run_volume_server(work)
+                host, port = srv.server_address[:2]
+                origin = f"http://{host}:{port}"
+                try:
+                    cmd = _copy_curl_command(origin, "/item.bin", "item.bin")
+                    with tempfile.TemporaryDirectory(dir=str(vol_root)) as ctd:
+                        cbase = Path(ctd).resolve()
+                        # 1. All 5 local states (absent, shorter, equal, longer, broken symlink).
+                        for state_name, setup_fn in (
+                            ("absent", lambda p: None),
+                            ("shorter", lambda p: p.write_bytes(b"SHORT")),
+                            ("equal", lambda p: p.write_bytes(b"E" * len(payload))),
+                            ("longer", lambda p: p.write_bytes(b"L" * (len(payload) + 11))),
+                            ("broken_symlink", lambda p: os.symlink("/nonexistent-tfb-c03", p)),
+                        ):
+                            cdir = cbase / state_name
+                            cdir.mkdir()
+                            tgt = cdir / "item.bin"
+                            setup_fn(tgt)
+                            pre_bytes = tgt.read_bytes() if (tgt.exists() and not tgt.is_symlink()) else None
+                            res = subprocess.run([sh_bin, "-c", cmd], cwd=str(cdir), capture_output=True, timeout=15, check=False)
+                            if state_name == "absent":
+                                self.assertEqual(res.returncode, 0, (label, res.stderr))
+                                self.assertEqual(tgt.read_bytes(), payload, label)
+                            else:
+                                self.assertNotEqual(res.returncode, 0, (label, state_name))
+                                if pre_bytes is not None:
+                                    self.assertEqual(tgt.read_bytes(), pre_bytes, (label, state_name))
+                                else:
+                                    self.assertTrue(tgt.is_symlink())
+                            self.assertFalse(any(p.name.startswith(".tfb-curl-") for p in cdir.iterdir()), (label, state_name))
+
+                        # 2. Competing O_CREAT|O_EXCL creator race with linkless fallback (PATH shadows ln with failing stub).
+                        race_dir = cbase / "race_linkless"
+                        race_dir.mkdir()
+                        with tempfile.TemporaryDirectory() as bin_td:
+                            bin_dir = Path(bin_td).resolve()
+                            ln_stub = bin_dir / "ln"
+                            ln_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                            os.chmod(ln_stub, 0o755)
+                            env = os.environ.copy()
+                            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                            winner = b"COMPETING-WINNER-BYTES"
+                            tgt_r = race_dir / "item.bin"
+                            ext_won = {"ok": False}
+
+                            def _compete() -> None:
+                                try:
+                                    fd = os.open(str(tgt_r), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                                    try:
+                                        os.write(fd, winner)
+                                    finally:
+                                        os.close(fd)
+                                    ext_won["ok"] = True
+                                except FileExistsError:
+                                    ext_won["ok"] = False
+
+                            t_comp = threading.Thread(target=_compete, daemon=True)
+                            t_comp.start()
+                            r_res = subprocess.run([sh_bin, "-c", cmd], cwd=str(race_dir), env=env, capture_output=True, timeout=15, check=False)
+                            t_comp.join(timeout=2)
+                            if ext_won["ok"]:
+                                self.assertEqual(tgt_r.read_bytes(), winner, f"{label}: mv -n fallback clobbered competing winner!")
+                                self.assertNotEqual(r_res.returncode, 0, f"{label}: losing curl must exit non-zero")
+                            else:
+                                self.assertEqual(r_res.returncode, 0, (label, r_res.stderr))
+                                self.assertEqual(tgt_r.read_bytes(), payload, label)
+                            self.assertFalse(any(p.name.startswith(".tfb-curl-") for p in race_dir.iterdir()), label)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=2)
+
+    def test_v230_cross_storage_combined_groups_2_and_3(self) -> None:
+        import http.client
+        import io
+        import json
+        import sys
+        import zipfile
+        from unittest import mock
+
+        orig_orphans = set(BUNDLE._INT_ORPHAN_STAGING_INODES)
+
+        def _restore_orphans() -> None:
+            with BUNDLE._FS_STAGING_LOCK:
+                BUNDLE._INT_ORPHAN_STAGING_INODES.clear()
+                BUNDLE._INT_ORPHAN_STAGING_INODES.update(orig_orphans)
+
+        self.addCleanup(_restore_orphans)
+
+        # Combined Group 2 (D02 + D04 + D06): quarantined staging orphan excluded from subsequent ZIP while streaming stays coherent.
+        with tempfile.TemporaryDirectory(dir=str(self.root)) as td:
+            work = Path(td).resolve()
+            srv, thr = _run_volume_server(work)
+            host, port = srv.server_address[:2]
+            try:
+                good = work / "good.bin"
+                good_bytes = b"GROUP2-COHERENT-" * 8192
+                good.write_bytes(good_bytes)
+                orphan = work / ".tfb-tmp-dir-g2-orphan"
+                orphan.mkdir()
+                (orphan / "partial.bin").write_bytes(b"ORPHAN-G2")
+                ost = orphan.lstat()
+                with BUNDLE._FS_STAGING_LOCK:
+                    BUNDLE._INT_ORPHAN_STAGING_INODES.add((ost.st_dev, ost.st_ino))
+
+                conn = http.client.HTTPConnection(host, port, timeout=15)
+                try:
+                    conn.request("GET", "/_tfb/archive/?format=zip")
+                    r = conn.getresponse()
+                    raw = r.read()
+                    self.assertEqual(r.status, 200)
+                    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                        names = zf.namelist()
+                        self.assertFalse(any("g2-orphan" in n or "partial.bin" in n for n in names), names)
+                        hit = next(n for n in names if n.endswith("good.bin"))
+                        self.assertEqual(zf.read(hit), good_bytes)
+
+                    conn.request("GET", "/_tfb/api/checksum?path=/good.bin")
+                    r2 = conn.getresponse()
+                    d2 = json.loads(r2.read().decode("utf-8"))
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual(d2["digest"], hashlib.sha256(good_bytes).hexdigest())
+                finally:
+                    conn.close()
+
+                # Combined Group 3 (D03 + D07 + D08): dir xattrs + AppleDouble literal ._ + intra-tree hard links preserved together.
+                tree = work / "g3_tree"
+                empty = tree / "empty"
+                empty.mkdir(parents=True)
+                (tree / "h1.bin").write_bytes(b"G3-LINK")
+                os.link(tree / "h1.bin", tree / "h2.bin")
+                (tree / "._literal").write_bytes(b"G3-LITERAL")
+                (tree / "._h1.bin").write_bytes(b"\x00\x05\x16\x07\x00\x02\x00\x00" + b"\x00" * 32)
+                if hasattr(os, "setxattr"):
+                    os.setxattr(tree, "user.tfb.g3", b"root")
+                    os.setxattr(empty, "user.tfb.g3", b"empty")
+                dst = work / "g3_dst"
+                dst.mkdir()
+                if sys.platform != "darwin":
+                    with mock.patch.object(BUNDLE, "uses_appledouble_xattrs", return_value=True):
+                        out_p, _m, _d = BUNDLE._fs_copy_tree_staged_with_manifest(tree, dst, "g3_tree", allow_rename=False, preserve_hard_links=True)
+                else:
+                    out_p, _m, _d = BUNDLE._fs_copy_tree_staged_with_manifest(tree, dst, "g3_tree", allow_rename=False, preserve_hard_links=True)
+                self.assertEqual((out_p / "h1.bin").stat().st_ino, (out_p / "h2.bin").stat().st_ino)
+                self.assertEqual((out_p / "._literal").read_bytes(), b"G3-LITERAL")
+                if sys.platform != "darwin":
+                    self.assertFalse((out_p / "._h1.bin").exists())
+                if hasattr(os, "setxattr"):
+                    self.assertEqual(os.getxattr(out_p, "user.tfb.g3"), b"root")
+                    self.assertEqual(os.getxattr(out_p / "empty", "user.tfb.g3"), b"empty")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=2)

@@ -273,7 +273,18 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     border-top: 1px solid var(--line);
 }
 .muted-meta { color: var(--muted); font-size: 12px; margin: 0; }
+#prompt-hint,
+#confirm-hint { overflow-wrap: anywhere; }
 .confirm-message { margin: 0; overflow-wrap: anywhere; }
+.picker-notice {
+    flex: 0 0 auto;
+    padding: 7px 14px;
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-size: 12px;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+}
 .text-input {
     width: 100%;
     padding: 8px 10px;
@@ -367,6 +378,10 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     color: var(--text);
     font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     resize: none;
+}
+.preview-editor.is-reloading {
+    opacity: 0.72;
+    cursor: progress;
 }
 .preview-media-wrap {
     flex: 1 1 auto;

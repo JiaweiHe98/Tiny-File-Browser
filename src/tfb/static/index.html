@@ -85,7 +85,7 @@
                         </button>
                         <div class="dropdown-panel" id="conflict-panel" role="listbox" aria-label="Upload conflict policy" hidden>
                             <button class="menu-item is-selected" type="button" role="option" data-value="rename" aria-selected="true"><span>Rename</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                            <button class="menu-item" type="button" role="option" data-value="overwrite" aria-selected="false"><span>Overwrite</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                            <button class="menu-item is-overwrite-opt" type="button" role="option" data-value="overwrite" aria-selected="false" title="Replaces existing file contents and extended attributes / resource forks (keeps POSIX permissions)"><span class="menu-item-text"><span>Overwrite</span><span class="menu-item-meta">Replaces data &amp; xattrs/forks; keeps mode</span></span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
                             <button class="menu-item" type="button" role="option" data-value="skip" aria-selected="false"><span>Skip</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
                         </div>
                     </div>
@@ -270,6 +270,7 @@
             </div>
             <button class="icon-button" id="picker-cancel-x" type="button" aria-label="Close">&times;</button>
         </div>
+        <div id="picker-notice" class="picker-notice" hidden></div>
         <div class="picker-toolbar">
             <div class="address-bar picker-address-bar" id="picker-address-bar">
                 <button class="address-btn back-button" id="picker-up-btn" type="button" disabled title="Up one folder" aria-label="Up one folder">
