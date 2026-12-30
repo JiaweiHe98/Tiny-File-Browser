@@ -2374,8 +2374,150 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self.assertIn("on server: combo_ack.txt", page.locator("#upload-results li").first.text_content() or "")
         self.assertEqual(proxy.hook_errors, [])
 
+    def test_v230_d05_editor_fsm_locked_reload_delayed_proxy_and_combined_a06_a10(self) -> None:
+        root = self._make_temp_dir()
+        doc = root / "d05_doc.txt"
+        doc.write_text("v1-initial\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(404, 409, 500))
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
 
+        for delay_ms in (250, 800, 950):
+            proxy.clear_rules()
+            doc.write_text(f"base-{delay_ms}\n", encoding="utf-8")
+            page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+            self._wait_ready(page)
+            page.locator('tr[data-path="/d05_doc.txt"] .name-link').dblclick()
+            page.wait_for_selector("#preview-dialog[open]")
+            page.wait_for_selector("#preview-edit-btn:not([hidden])")
+            page.click("#preview-edit-btn")
+            ta = page.locator("#preview-editor-textarea")
+            ta.wait_for(state="visible")
+            ta.fill(f"draft-{delay_ms}\n")
+            doc.write_text(f"external-{delay_ms}\n", encoding="utf-8")
 
+            with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+                page.click("#preview-save-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
 
+            save_requests: list[str] = []
+            on_save = lambda req: save_requests.append(req.url) if "/_tfb/api/save" in req.url else None
+            page.on("request", on_save)
+            try:
+                proxy.add_rule("GET", "/_tfb/api/text", delay=delay_ms / 1000.0)
+                with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 200):
+                    page.click("#confirm-alt-btn")
+                    page.wait_for_selector('#preview-editor-textarea[readonly][aria-busy="true"].is-reloading', timeout=2000)
+                    self.assertTrue(page.locator("#preview-save-btn").is_disabled())
+                    self.assertTrue(page.locator("#preview-cancel-edit-btn").is_disabled())
+                    # Attempting keyboard input or Ctrl+S while reloading must NOT mutate draft or save.
+                    ta.focus()
+                    page.keyboard.type("SHOULD-NOT-APPEAR")
+                    page.keyboard.press("Control+s")
+                    cur_val = ta.input_value()
+                    self.assertEqual(cur_val, f"draft-{delay_ms}\n")
+                page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
+                self.assertEqual(save_requests, [], f"unexpected save emitted during reload at delay={delay_ms}ms")
+            finally:
+                page.remove_listener("request", on_save)
+            self.assertIn(f"external-{delay_ms}", page.locator("#preview-body").text_content() or "")
+            self.assertEqual(doc.read_text(encoding="utf-8"), f"external-{delay_ms}\n")
+            page.click("#preview-close-btn")
+            page.wait_for_selector("#preview-dialog", state="hidden")
 
+        # Defense-in-depth: programmatic draft mutation mid-reload triggers "Draft changed during reload" re-prompt.
+        proxy.clear_rules()
+        doc.write_text("epoch-base\n", encoding="utf-8")
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.locator('tr[data-path="/d05_doc.txt"] .name-link').dblclick()
+        page.wait_for_selector("#preview-dialog[open]")
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        ta = page.locator("#preview-editor-textarea")
+        ta.wait_for(state="visible")
+        ta.fill("epoch-draft\n")
+        doc.write_text("epoch-ext\n", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        proxy.add_rule("GET", "/_tfb/api/text", delay=0.4)
+        with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 200):
+            page.click("#confirm-alt-btn")
+            page.wait_for_selector('#preview-editor-textarea[readonly][aria-busy="true"].is-reloading', timeout=2000)
+            page.evaluate("() => { const el = document.querySelector('#preview-editor-textarea'); if (el) el.value = 'mutated-mid-reload'; }")
+        page.wait_for_selector('#confirm-dialog[open]:has-text("Draft changed during reload")', timeout=3000)
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        page.wait_for_function(
+            "() => { const el = document.querySelector('#preview-editor-textarea'); return Boolean(el && !el.readOnly && el.getAttribute('aria-busy') === 'false'); }",
+            timeout=5000,
+        )
+        self.assertEqual(ta.input_value(), "mutated-mid-reload")
+
+        # Failed reload (500 and 404) restores editable state with draft intact and reparents toast into #preview-dialog (.in-modal).
+        proxy.clear_rules()
+        ta.fill("keep-my-draft\n")
+        doc.write_text("a10-ext\n", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        proxy.add_rule(
+            "GET",
+            "/_tfb/api/text",
+            delay=0.15,
+            hook=lambda m, t, rb, st, rbody: {"action": "replace", "status": 500, "body": b'{"ok": false, "error": "boom"}', "content_type": "application/json"},
+        )
+        with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 500):
+            page.click("#confirm-alt-btn")
+        page.wait_for_function(
+            "() => { const el = document.querySelector('#preview-editor-textarea'); return Boolean(el && !el.readOnly && el.getAttribute('aria-busy') === 'false'); }",
+            timeout=5000,
+        )
+        page.wait_for_selector("#preview-dialog #toast-container.in-modal .toast", timeout=5000)
+        self.assertEqual(ta.input_value(), "keep-my-draft\n")
+        self.assertFalse(page.locator("#preview-save-btn").is_disabled())
+
+        proxy.clear_rules()
+        aside = self._make_temp_dir()
+        doc.rename(aside / "d05_moved.txt")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 404):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        with page.expect_response(lambda r: "/_tfb/api/text" in r.url and r.status == 404):
+            page.click("#confirm-alt-btn")
+        page.wait_for_function(
+            "() => { const el = document.querySelector('#preview-editor-textarea'); return Boolean(el && !el.readOnly && el.getAttribute('aria-busy') === 'false'); }",
+            timeout=5000,
+        )
+        page.wait_for_selector("#preview-dialog #toast-container.in-modal .toast", timeout=5000)
+        self.assertEqual(ta.input_value(), "keep-my-draft\n")
+        (aside / "d05_moved.txt").rename(doc)
+
+        # Reload-in-progress close guard opens confirm modal ("Reload in progress").
+        proxy.clear_rules()
+        proxy.add_rule("GET", "/_tfb/api/text", delay=0.6)
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector('#preview-editor-textarea[readonly][aria-busy="true"]', timeout=2000)
+        page.click("#preview-close-btn")
+        page.wait_for_selector('#confirm-dialog[open]:has-text("Reload in progress")', timeout=2000)
+        page.click("#confirm-submit-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+        self.assertEqual(proxy.hook_errors, [])
+
+        # 360px Dark mobile with reduced motion while editor is open: zero horizontal overflow.
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('tr[data-path="/d05_doc.txt"] .name-link').dblclick()
+        mob.wait_for_selector("#preview-dialog[open]")
+        mob.wait_for_selector("#preview-edit-btn:not([hidden])")
+        mob.click("#preview-edit-btn")
+        mob.wait_for_selector("#preview-editor-textarea", state="visible")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
 

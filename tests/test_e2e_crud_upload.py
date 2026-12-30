@@ -1836,3 +1836,128 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertIn("Explicit dir rejection", rows5[0]["status"], rows5)
         self.assertEqual(proxy.hook_errors, [])
 
+    def test_v230_d10_hard_link_batch_ui_c03_curl_and_section_4_2_overwrite_disclosure(self) -> None:
+        root = self._make_temp_dir()
+        dst = root / "dst"
+        dst.mkdir()
+        link_a = root / "hl_a.txt"
+        link_b = root / "hl_b.txt"
+        ext_d = root / "hl_ext_d.txt"
+        indep_c = root / "indep_c.txt"
+        link_a.write_bytes(b"SHARED-E2E-D10")
+        os.link(link_a, link_b)
+        os.link(link_a, ext_d)
+        indep_c.write_bytes(b"INDEP-E2E-C")
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
+        page.add_init_script(
+            """(() => {
+                window.__copiedCurl = null;
+                Object.defineProperty(navigator, 'clipboard', {
+                    configurable: true,
+                    value: { writeText: async (t) => { window.__copiedCurl = String(t); } },
+                });
+            })();"""
+        )
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Section 4.2 Upload Overwrite UI disclosure (dropdown option sublabel + is-overwrite class + warn toast).
+        page.click("#conflict-trigger")
+        page.wait_for_selector("#conflict-panel:not([hidden])")
+        ow_opt = page.locator('#conflict-panel [data-value="overwrite"]')
+        self.assertIn("xattrs/forks", ow_opt.text_content() or "")
+        self.assertIn("keeps mode", ow_opt.text_content() or "")
+        ow_opt.click()
+        self.assertIn("is-overwrite", page.locator("#conflict-dropdown").get_attribute("class") or "")
+        page.wait_for_selector('#toast-container .toast:has-text("Overwrite replaces existing file data")', timeout=5000)
+
+        # Verify zero overflow on 360px Dark mobile with Overwrite active and in --read-only.
+        mob_page = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
+        mob_page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob_page)
+        mob_page.click("#conflict-trigger")
+        mob_page.locator('#conflict-panel [data-value="overwrite"]').click()
+        self._wait_raf(mob_page)
+        self.assertFalse(mob_page.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth"))
+
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self.assertTrue(ro_page.locator("#conflict-dropdown").is_hidden() or ro_page.locator("#conflict-trigger").is_hidden())
+
+        # 2. D10: Batch Move individually selected hard links A, B + C via Chrome Picker -> 200 OK, external D stays linked.
+        page.locator('tr[data-path="/hl_a.txt"] input[type="checkbox"]').check()
+        page.locator('tr[data-path="/hl_b.txt"] input[type="checkbox"]').check()
+        page.locator('tr[data-path="/indep_c.txt"] input[type="checkbox"]').check()
+        page.click("#bulk-move-btn")
+        page.wait_for_selector("#picker-dialog[open]")
+        page.wait_for_selector('.picker-row[data-path="/dst"]')
+        page.locator('.picker-row[data-path="/dst"]').click()
+        with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as mv_resp:
+            page.click("#picker-submit-btn")
+        self.assertEqual(mv_resp.value.status, 200)
+        page.wait_for_selector("#picker-dialog", state="hidden")
+        self.assertEqual((dst / "hl_a.txt").stat().st_ino, (dst / "hl_b.txt").stat().st_ino)
+        self.assertEqual((dst / "hl_a.txt").stat().st_ino, ext_d.stat().st_ino)
+
+        # 3. C03 copyCurlCommand() emits hardened mv -n fallback.
+        page.evaluate("() => { window.__copiedCurl = null; }")
+        page.locator('tr[data-path="/hl_ext_d.txt"] .row-btn[aria-haspopup="menu"]').click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Copy curl command")').click()
+        page.wait_for_function("() => window.__copiedCurl !== null", timeout=5000)
+        copied_cmd = page.evaluate("() => window.__copiedCurl")
+        self.assertIn('mv -n "$t" "$f" 2>/dev/null && [ ! -e "$t" ]', copied_cmd)
+        self.assertNotIn("-C -", copied_cmd)
+
+        # 4. Real UI toast rendering for all 4 v2.3.0 refusal payloads via proxy-injected 409 JSON responses.
+        error_cases = [
+            (
+                {"ok": False, "error": "op busy", "code": "active_operation_in_parent"},
+                ["op busy"],
+            ),
+            (
+                {"ok": False, "error": "xattr fail", "code": "secondary_data_unsupported", "failed_paths": ["/dir/empty"], "failed_attrs": ["org.example.tfb.test"]},
+                ["xattr fail", "/dir/empty", "org.example.tfb.test"],
+            ),
+            (
+                {"ok": False, "error": "hl unsup", "code": "hard_link_cross_volume_unsupported", "groups": [["a", "b"]], "hint": "Use Copy."},
+                ["hl unsup", "linked groups:", "Use Copy."],
+            ),
+            (
+                {"ok": False, "error": "partial", "code": "partial_source_retained", "retained_sources": ["/src/a"], "hint": "Compare first."},
+                ["partial", "/src/a", "Compare first."],
+            ),
+        ]
+        for idx, (payload_obj, expected_tokens) in enumerate(error_cases):
+            raw_body = json.dumps(payload_obj).encode("utf-8")
+
+            def _make_err_route(_raw=raw_body):
+                def _handle(route) -> None:
+                    route.fulfill(status=409, content_type="application/json; charset=utf-8", body=_raw)
+                return _handle
+
+            err_handler = _make_err_route()
+            page.route("**/_tfb/api/rename*", err_handler)
+            try:
+                page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
+                page.locator('tr[data-path="/hl_ext_d.txt"] .row-btn[aria-haspopup="menu"]').click()
+                page.wait_for_selector("#row-menu:not([hidden])")
+                page.locator('#row-menu button:has-text("Rename")').click()
+                page.wait_for_selector("#prompt-dialog[open]")
+                page.fill("#prompt-input", f"hl_ext_d_try_{idx}.txt")
+                with page.expect_response(lambda r: "/_tfb/api/rename" in r.url and r.status == 409):
+                    page.click("#prompt-submit-btn")
+                page.wait_for_selector("#toast-container .toast.error", timeout=5000)
+                toast_text = page.locator("#toast-container .toast.error").last.text_content() or ""
+                for tok in expected_tokens:
+                    self.assertIn(tok, toast_text, (payload_obj, toast_text))
+            finally:
+                page.unroute("**/_tfb/api/rename*", err_handler)
+        self.assertEqual(proxy.hook_errors, [])
+
+

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+from pathlib import Path
 import socket
 import tarfile
 import threading
@@ -2947,4 +2948,842 @@ class TransferAndArchiveTests(ServerCase):
                     self.assertEqual(dummy.wfile.getvalue(), payload_16, label)
                 else:
                     self.assertEqual(dummy.wfile.getvalue(), payload_16[:15], label)
+
+    def test_v230_d02_d04_unmodified_bundle_ordered_marker_curl_and_checksum(self) -> None:
+        import hashlib
+        import http.client
+        import json
+        import random
+        import shutil
+        import subprocess
+        import sys
+        import tarfile
+        import tempfile
+        import zipfile
+        from .helpers import REPO_ROOT
+
+        curl_bin = shutil.which("curl")
+        self.assertIsNotNone(curl_bin, "curl is required for unmodified-bundle D02 verification")
+
+        def _spawn_bundle(root: Path):
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(REPO_ROOT / "file_browser.py"), "--root", str(root), "--bind", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            port = 0
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if "Listening:" in line:
+                    port = int(line.strip().rsplit(":", 1)[1])
+                    break
+            self.assertGreater(port, 0, "file_browser.py failed to start")
+
+            def _stop() -> None:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+            self.addCleanup(_stop)
+            return port
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            port = _spawn_bundle(root)
+            origin = f"http://127.0.0.1:{port}"
+            rng = random.Random(23002)
+            size_12m = 12 * 1024 * 1024
+            mark = 64 * 1024
+            mid = rng.randbytes(size_12m - 2 * mark)
+            blk_a = b"A" * mark
+            blk_b = b"B" * mark
+            state_aa = blk_a + mid + blk_a
+            state_ba = blk_b + mid + blk_a
+            state_bb = blk_b + mid + blk_b
+            state_ab = blk_a + mid + blk_b
+            refs = {
+                "AA": hashlib.sha256(state_aa).hexdigest(),
+                "BA": hashlib.sha256(state_ba).hexdigest(),
+                "BB": hashlib.sha256(state_bb).hexdigest(),
+                "AB": hashlib.sha256(state_ab).hexdigest(),
+            }
+            valid_shas = {refs["AA"], refs["BA"], refs["BB"]}
+
+            target = root / "marker12.bin"
+            out_dir = root / "_out"
+            out_dir.mkdir()
+
+            def _run_curl_overlap(mode: str, url: str, post_json: dict | None = None, extra_headers: list[str] | None = None) -> tuple[int, Path, bool]:
+                target.write_bytes(state_aa)
+                out_file = out_dir / f"{mode}.out"
+                out_file.unlink(missing_ok=True)
+                cmd = [curl_bin, "-sS", "--limit-rate", "8M", "-o", str(out_file)]
+                for h in extra_headers or []:
+                    cmd.extend(["-H", h])
+                if post_json is not None:
+                    cmd.extend(["-X", "POST", "-H", "Content-Type: application/json", "-H", "X-TFB-Action: 1", "-d", json.dumps(post_json)])
+                cmd.append(url)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                wrote = False
+                deadline = time.monotonic() + 8.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    if out_file.exists() and out_file.stat().st_size >= 128 * 1024:
+                        with target.open("r+b") as fh:
+                            fh.seek(0)
+                            fh.write(blk_b)
+                            fh.flush()
+                            fh.seek(size_12m - mark)
+                            fh.write(blk_b)
+                            fh.flush()
+                        wrote = True
+                        break
+                    time.sleep(0.005)
+                proc.communicate(timeout=15)
+                return proc.returncode, out_file, wrote
+
+            def _extract_member_sha(mode: str, out_file: Path) -> str | None:
+                if mode in ("dl", "range"):
+                    return hashlib.sha256(out_file.read_bytes()).hexdigest()
+                if mode in ("zip_get", "zip_post"):
+                    try:
+                        with zipfile.ZipFile(out_file) as zf:
+                            data = zf.read("marker12.bin")
+                        return hashlib.sha256(data).hexdigest()
+                    except (zipfile.BadZipFile, OSError, KeyError, ValueError):
+                        return None
+                if mode in ("tar", "tgz"):
+                    try:
+                        with tarfile.open(out_file, "r:gz" if mode == "tgz" else "r:") as tf:
+                            member = tf.extractfile("marker12.bin")
+                            if member is None:
+                                return None
+                            data = member.read()
+                        return hashlib.sha256(data).hexdigest()
+                    except (tarfile.TarError, OSError, EOFError, ValueError):
+                        return None
+                return None
+
+            # 1. Overlapped in-place AA -> BA -> BB across download, Range, GET/POST ZIP, TAR, TAR.GZ MUST NEVER complete with AB!
+            cases = [
+                ("dl", f"{origin}/_tfb/download/marker12.bin", None, []),
+                ("range", f"{origin}/_tfb/download/marker12.bin", None, ["Range: bytes=0-"]),
+                ("zip_get", f"{origin}/_tfb/archive/marker12.bin?format=zip", None, []),
+                ("zip_post", f"{origin}/_tfb/api/archive", {"paths": ["/marker12.bin"], "format": "zip"}, []),
+                ("tar", f"{origin}/_tfb/archive/marker12.bin?format=tar&compress=0", None, []),
+                ("tgz", f"{origin}/_tfb/archive/marker12.bin?format=tar&compress=1", None, []),
+            ]
+            for mode, url, pjson, eh in cases:
+                rc, out_f, wrote = _run_curl_overlap(mode, url, pjson, eh)
+                self.assertTrue(wrote, f"{mode}: overlap writer never triggered")
+                if rc == 0:
+                    got_sha = _extract_member_sha(mode, out_f)
+                    self.assertIsNotNone(got_sha, f"{mode}: exit 0 produced unreadable archive")
+                    self.assertNotEqual(got_sha, refs["AB"], f"{mode}: completed with impossible AB mixture!")
+                    self.assertIn(got_sha, valid_shas, f"{mode}: unexpected digest {got_sha}")
+
+            # 2. Positive controls: stable download/ZIP/TAR/TAR.GZ return exit 0 + AA; atomic pathname replacement returns exit 0 + AA.
+            target.write_bytes(state_aa)
+            for mode, url, pjson in (
+                ("stable_dl", f"{origin}/_tfb/download/marker12.bin", None),
+                ("stable_zip", f"{origin}/_tfb/archive/marker12.bin?format=zip", None),
+                ("stable_tar", f"{origin}/_tfb/archive/marker12.bin?format=tar&compress=0", None),
+                ("stable_tgz", f"{origin}/_tfb/archive/marker12.bin?format=tar&compress=1", None),
+            ):
+                out_f = out_dir / f"{mode}.out"
+                cmd = [curl_bin, "-sfS", "-o", str(out_f), url]
+                res = subprocess.run(cmd, check=False, capture_output=True)
+                self.assertEqual(res.returncode, 0, f"{mode}: {res.stderr}")
+                map_mode = "dl" if mode == "stable_dl" else ("zip_get" if mode == "stable_zip" else ("tar" if mode == "stable_tar" else "tgz"))
+                self.assertEqual(_extract_member_sha(map_mode, out_f), refs["AA"], mode)
+
+            # Benign atomic pathname replacement during download keeps AA delivery (curl exit 0).
+            rep_tmp = root / "marker12_rep.tmp"
+            rep_tmp.write_bytes(state_bb)
+            out_rep = out_dir / "atomic_rep.out"
+            proc_rep = subprocess.Popen([curl_bin, "-sS", "--limit-rate", "8M", "-o", str(out_rep), f"{origin}/_tfb/download/marker12.bin"])
+            while proc_rep.poll() is None:
+                if out_rep.exists() and out_rep.stat().st_size >= 128 * 1024:
+                    os.replace(rep_tmp, target)
+                    break
+                time.sleep(0.005)
+            proc_rep.wait(timeout=15)
+            self.assertEqual(proc_rep.returncode, 0)
+            self.assertEqual(hashlib.sha256(out_rep.read_bytes()).hexdigest(), refs["AA"])
+
+            # Weak ETag > 2 MiB with If-Match returns 412; sparse 4 GiB + 20 B Range at 0x100000000 returns exact 20 B.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request("HEAD", "/_tfb/download/marker12.bin")
+                r_head = conn.getresponse()
+                r_head.read()
+                weak_etag = r_head.getheader("ETag") or ""
+                self.assertTrue(weak_etag.startswith('W/"'), weak_etag)
+                conn.request("GET", "/_tfb/download/marker12.bin", headers={"If-Match": weak_etag})
+                r_412 = conn.getresponse()
+                r_412.read()
+                self.assertEqual(r_412.status, 412)
+            finally:
+                conn.close()
+
+            sparse = root / "sparse_4g20.bin"
+            off_4g = 4 * 1024 * 1024 * 1024
+            tail_20 = b"TFB-V230-4G-TAIL-20!"
+            with sparse.open("wb") as sf:
+                sf.seek(off_4g)
+                sf.write(tail_20)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request("GET", "/_tfb/download/sparse_4g20.bin", headers={"Range": f"bytes={off_4g}-"})
+                r_sp = conn.getresponse()
+                body_sp = r_sp.read()
+                self.assertEqual(r_sp.status, 206)
+                self.assertEqual(body_sp, tail_20)
+            finally:
+                conn.close()
+
+            # 3. D04 48 MiB ordered-marker checksum witness (3/7/12/18 ms delays + no-writer control).
+            size_48m = 48 * 1024 * 1024
+            mid_48 = rng.randbytes(size_48m - 2 * mark)
+            s48_aa = blk_a + mid_48 + blk_a
+            s48_ba = blk_b + mid_48 + blk_a
+            s48_bb = blk_b + mid_48 + blk_b
+            s48_ab = blk_a + mid_48 + blk_b
+            r48 = {
+                "AA": hashlib.sha256(s48_aa).hexdigest(),
+                "BA": hashlib.sha256(s48_ba).hexdigest(),
+                "BB": hashlib.sha256(s48_bb).hexdigest(),
+                "AB": hashlib.sha256(s48_ab).hexdigest(),
+            }
+            chk_f = root / "marker48.bin"
+            for delay_ms in (None, 3, 7, 12, 18):
+                chk_f.write_bytes(s48_aa)
+                res_box: dict[str, object] = {}
+
+                def _fetch_chk() -> None:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                    try:
+                        c.request("GET", "/_tfb/api/checksum?path=/marker48.bin")
+                        resp = c.getresponse()
+                        res_box["status"] = resp.status
+                        res_box["body"] = json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        c.close()
+
+                t_req = threading.Thread(target=_fetch_chk, daemon=True)
+                t_req.start()
+                if delay_ms is not None:
+                    time.sleep(delay_ms / 1000.0)
+                    with chk_f.open("r+b") as fh:
+                        fh.seek(0)
+                        fh.write(blk_b)
+                        fh.flush()
+                        fh.seek(size_48m - mark)
+                        fh.write(blk_b)
+                        fh.flush()
+                t_req.join(timeout=30)
+                st_c = int(res_box["status"])
+                body_c = dict(res_box["body"])  # type: ignore[arg-type]
+                if delay_ms is None:
+                    self.assertEqual(st_c, 200, body_c)
+                    self.assertEqual(body_c.get("digest"), r48["AA"])
+                elif st_c == 200:
+                    self.assertNotEqual(body_c.get("digest"), r48["AB"], f"D04 delay={delay_ms}ms returned impossible AB digest!")
+                    self.assertIn(body_c.get("digest"), {r48["AA"], r48["BA"], r48["BB"]}, body_c)
+                else:
+                    self.assertEqual((st_c, body_c.get("code")), (409, "file_changed"), body_c)
+
+    def test_v230_d06_unmodified_bundle_concurrent_parent_rename_copy_and_zip(self) -> None:
+        import http.client
+        import io
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        import zipfile
+        from .helpers import REPO_ROOT
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(REPO_ROOT / "file_browser.py"), "--root", str(root), "--bind", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                assert proc.stdout is not None
+                port = 0
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if "Listening:" in line:
+                        port = int(line.strip().rsplit(":", 1)[1])
+                        break
+                self.assertGreater(port, 0)
+
+                def _api(method: str, path: str, body: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                    try:
+                        hdrs = {"X-TFB-Action": "1"} if method == "POST" else {}
+                        raw = None
+                        if body is not None:
+                            raw = json.dumps(body).encode("utf-8")
+                            hdrs["Content-Type"] = "application/json"
+                        conn.request(method, path, body=raw, headers=hdrs)
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        ct = resp.getheader("Content-Type") or ""
+                        parsed = json.loads(data.decode("utf-8")) if "json" in ct else data
+                        return resp.status, parsed
+                    finally:
+                        conn.close()
+
+                # Source tree with 3 x 16 MiB files + nested 0555 subdir.
+                src = root / "big_src"
+                ro_sub = src / "ro_sub"
+                ro_sub.mkdir(parents=True)
+                chunk_16m = os.urandom(1024 * 1024)
+                for idx in range(3):
+                    with (src / f"f{idx}.bin").open("wb") as fh:
+                        for _ in range(16):
+                            fh.write(chunk_16m)
+                (ro_sub / "tiny.txt").write_bytes(b"RO-CHILD")
+                os.chmod(ro_sub, 0o555)
+                self.addCleanup(lambda: os.chmod(ro_sub, 0o755) if ro_sub.exists() else None)
+
+                st_l, d_l = _api("GET", "/_tfb/api/list?path=/")
+                self.assertEqual(st_l, 200)
+                src_ent = next(e for e in d_l["entries"] if e["name"] == "big_src")
+                src_spec = {"kind": src_ent["kind"], "rev": src_ent["rev"]}
+
+                def _run_case(mode: str) -> None:
+                    dest_p = root / f"dst_{mode}"
+                    moved_p = root / f"dst_{mode}_moved"
+                    dest_p.mkdir()
+                    st_dl, d_dl = _api("GET", "/_tfb/api/list?path=/")
+                    self.assertEqual(st_dl, 200)
+                    fresh_src_ent = next(e for e in d_dl["entries"] if e["name"] == "big_src")
+                    case_src_spec = {"kind": fresh_src_ent["kind"], "rev": fresh_src_ent["rev"]}
+                    dp_ent = next(e for e in d_dl["entries"] if e["name"] == f"dst_{mode}")
+                    dest_id = str(dp_ent["dir_id"])
+                    dp_spec = {"kind": "dir", "rev": str(dp_ent["rev"])}
+                    copy_res: dict[str, object] = {}
+
+                    def _do_copy() -> None:
+                        st, b = _api(
+                            "POST",
+                            "/_tfb/api/copy",
+                            {
+                                "sources": ["/big_src"],
+                                "destination": f"/dst_{mode}",
+                                "expected": {"/big_src": case_src_spec},
+                                "expected_dest_id": dest_id,
+                            },
+                        )
+                        copy_res["status"] = st
+                        copy_res["body"] = b
+
+                    t_copy = threading.Thread(target=_do_copy, daemon=True)
+                    t_copy.start()
+                    if mode != "stationary":
+                        # Poll until staging directory is visible with >= 1 MiB written.
+                        poll_end = time.monotonic() + 10.0
+                        seen_stg = False
+                        while time.monotonic() < poll_end and t_copy.is_alive():
+                            if dest_p.exists():
+                                for cand in dest_p.iterdir():
+                                    if cand.name.startswith(".tfb-tmp-dir-"):
+                                        total_b = sum(
+                                            f.stat().st_size for f in cand.rglob("*") if f.is_file()
+                                        )
+                                        if total_b >= 1024 * 1024:
+                                            seen_stg = True
+                                            break
+                            if seen_stg:
+                                break
+                            time.sleep(0.002)
+                        if mode == "ext_rename" and dest_p.exists():
+                            os.rename(dest_p, moved_p)
+                        elif mode == "ext_rename_recreate" and dest_p.exists():
+                            os.rename(dest_p, moved_p)
+                            dest_p.mkdir()
+                        elif mode == "tfb_rename":
+                            if seen_stg and t_copy.is_alive():
+                                st_rl, d_rl = _api("GET", "/_tfb/api/list?path=/")
+                                if st_rl == 200:
+                                    live_dp = next((e for e in d_rl["entries"] if e["name"] == f"dst_{mode}"), None)
+                                    if live_dp is not None:
+                                        dp_spec = {"kind": "dir", "rev": str(live_dp["rev"])}
+                            st_rn, b_rn = _api(
+                                "POST",
+                                "/_tfb/api/rename",
+                                {
+                                    "path": f"/dst_{mode}",
+                                    "new_name": f"dst_{mode}_api_renamed",
+                                    "expected_kind": "dir",
+                                    "expected_rev": dp_spec["rev"],
+                                },
+                            )
+                            if seen_stg and t_copy.is_alive():
+                                self.assertEqual((st_rn, b_rn.get("code")), (409, "active_operation_in_parent"), b_rn)
+                    t_copy.join(timeout=30)
+                    st_c = int(copy_res["status"])
+                    b_c = dict(copy_res["body"])  # type: ignore[arg-type]
+
+                    if mode == "stationary":
+                        self.assertEqual(st_c, 200, b_c)
+                        os.chmod(dest_p / "big_src" / "ro_sub", 0o755)
+                        self.assertTrue((dest_p / "big_src" / "f2.bin").exists())
+                    elif mode == "tfb_rename":
+                        # Either blocked while active (copy 200) or renamed after copy completed.
+                        self.assertEqual(st_c, 200, b_c)
+                        base_dir = dest_p if dest_p.exists() else (root / f"dst_{mode}_api_renamed")
+                        os.chmod(base_dir / "big_src" / "ro_sub", 0o755)
+                        self.assertTrue((base_dir / "big_src" / "f2.bin").exists())
+                    else:
+                        if st_c == 409:
+                            self.assertEqual(b_c.get("code"), "dest_changed", b_c)
+                        # Regardless of race winner, moved parent & recreated parent MUST have zero staging residue in listing & ZIP.
+                        for check_dir in (moved_p, dest_p):
+                            if not check_dir.exists():
+                                continue
+                            st_cl, d_cl = _api("GET", f"/_tfb/api/list?path=/{check_dir.name}")
+                            self.assertEqual(st_cl, 200)
+                            self.assertFalse(any("tfb-tmp" in e["name"] for e in d_cl["entries"]), d_cl)
+                            st_az, raw_az = _api("GET", f"/_tfb/archive/{check_dir.name}?format=zip")
+                            self.assertEqual(st_az, 200)
+                            with zipfile.ZipFile(io.BytesIO(raw_az)) as zf:
+                                self.assertFalse(any("tfb-tmp" in n for n in zf.namelist()), zf.namelist())
+                            if mode == "ext_rename_recreate" and check_dir == dest_p:
+                                self.assertEqual(d_cl["entries"], [])
+
+                for m in ("stationary", "tfb_rename", "ext_rename", "ext_rename_recreate"):
+                    _run_case(m)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_v230_defect_copy_must_not_mutate_source_dir_via_probe(self) -> None:
+        # DEF-v2.3.0-01: copy_file_verified() probes src.parent with allow_probe=True,
+        # mutating the source directory's mtime_ns/ctime_ns and breaking pinned v1:dir revisions.
+        import http.client
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        from .helpers import REPO_ROOT
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src_dir = root / "src_dir"
+            src_dir.mkdir()
+            (src_dir / "f0.bin").write_bytes(b"P" * 4096)
+            (src_dir / "note.txt").write_text("readonly-note\n", encoding="utf-8")
+            dst1 = root / "dst1"
+            dst2 = root / "dst2"
+            dst3 = root / "dst3"
+            dst1.mkdir()
+            dst2.mkdir()
+            dst3.mkdir()
+            ro_src = root / "ro_src"
+            ro_src.mkdir()
+            ro_doc = ro_src / "doc.txt"
+            ro_doc.write_bytes(b"READONLY-SRC-DOC")
+            if sys.platform == "darwin" and BUNDLE.uses_appledouble_xattrs(root):
+                BUNDLE.write_and_verify_secondary_data(ro_doc, {"org.example.tfb.ro": b"tag"}, ro_doc)
+            os.chmod(ro_src, 0o555)
+            self.addCleanup(lambda: os.chmod(ro_src, 0o755) if ro_src.exists() else None)
+            ro_dst = root / "ro_dst"
+            ro_dst.mkdir()
+
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(REPO_ROOT / "file_browser.py"), "--root", str(root), "--bind", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                assert proc.stdout is not None
+                port = 0
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if "Listening:" in line:
+                        port = int(line.strip().rsplit(":", 1)[1])
+                        break
+                self.assertGreater(port, 0)
+
+                def _api(method: str, path: str, body: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                    try:
+                        hdrs = {"X-TFB-Action": "1"} if method == "POST" else {}
+                        raw = None
+                        if body is not None:
+                            raw = json.dumps(body).encode("utf-8")
+                            hdrs["Content-Type"] = "application/json"
+                        conn.request(method, path, body=raw, headers=hdrs)
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                st0 = src_dir.lstat()
+                st_l, d_l = _api("GET", "/_tfb/api/list?path=/")
+                self.assertEqual(st_l, 200)
+                by_name = {e["name"]: e for e in d_l["entries"]}
+                src_spec = {"kind": by_name["src_dir"]["kind"], "rev": by_name["src_dir"]["rev"]}
+                ro_spec = {"kind": by_name["ro_src"]["kind"], "rev": by_name["ro_src"]["rev"]}
+                dst1_id = str(by_name["dst1"]["dir_id"])
+                dst2_id = str(by_name["dst2"]["dir_id"])
+                dst3_id = str(by_name["dst3"]["dir_id"])
+                ro_dst_id = str(by_name["ro_dst"]["dir_id"])
+
+                # Read endpoints on /src_dir must never probe or mutate src_dir timestamps.
+                st_ls, d_ls = _api("GET", "/_tfb/api/list?path=/src_dir")
+                self.assertEqual(st_ls, 200)
+                note_ent = next(e for e in d_ls["entries"] if e["name"] == "note.txt")
+                st_sr, _d_sr = _api("GET", "/_tfb/api/search?path=/src_dir&q=f0")
+                self.assertEqual(st_sr, 200)
+                st_tx, _d_tx = _api("GET", "/_tfb/api/text?path=/src_dir/note.txt")
+                self.assertEqual(st_tx, 200)
+                st_read = src_dir.lstat()
+                self.assertEqual(
+                    (st_read.st_mtime_ns, st_read.st_ctime_ns),
+                    (st0.st_mtime_ns, st0.st_ctime_ns),
+                    f"read endpoints mutated source dir timestamps: before=({st0.st_mtime_ns}, {st0.st_ctime_ns}) after=({st_read.st_mtime_ns}, {st_read.st_ctime_ns})",
+                )
+
+                # Single-file Copy from /src_dir/note.txt must never mutate /src_dir timestamps.
+                st_sf, b_sf = _api(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {
+                        "sources": ["/src_dir/note.txt"],
+                        "destination": "/dst3",
+                        "expected": {"/src_dir/note.txt": {"kind": note_ent["kind"], "rev": note_ent["rev"]}},
+                        "expected_dest_id": dst3_id,
+                    },
+                )
+                self.assertEqual(st_sf, 200, b_sf)
+                st_after_sf = src_dir.lstat()
+                self.assertEqual(
+                    (st_after_sf.st_mtime_ns, st_after_sf.st_ctime_ns),
+                    (st0.st_mtime_ns, st0.st_ctime_ns),
+                    f"single-file copy mutated source dir timestamps: before=({st0.st_mtime_ns}, {st0.st_ctime_ns}) after=({st_after_sf.st_mtime_ns}, {st_after_sf.st_ctime_ns})",
+                )
+
+                st_c1, b_c1 = _api(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {"sources": ["/src_dir"], "destination": "/dst1", "expected": {"/src_dir": src_spec}, "expected_dest_id": dst1_id},
+                )
+                self.assertEqual(st_c1, 200, b_c1)
+                st1 = src_dir.lstat()
+                self.assertEqual(
+                    (st1.st_mtime_ns, st1.st_ctime_ns),
+                    (st0.st_mtime_ns, st0.st_ctime_ns),
+                    f"copy mutated source dir timestamps via probe: before=({st0.st_mtime_ns}, {st0.st_ctime_ns}) after=({st1.st_mtime_ns}, {st1.st_ctime_ns})",
+                )
+
+                st_c2, b_c2 = _api(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {"sources": ["/src_dir"], "destination": "/dst2", "expected": {"/src_dir": src_spec}, "expected_dest_id": dst2_id},
+                )
+                self.assertEqual(st_c2, 200, f"second copy with pinned src_spec failed after first copy: {b_c2}")
+
+                st_ro, b_ro = _api(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {"sources": ["/ro_src"], "destination": "/ro_dst", "expected": {"/ro_src": ro_spec}, "expected_dest_id": ro_dst_id},
+                )
+                self.assertEqual(st_ro, 200, b_ro)
+                copied_ro = ro_dst / "ro_src"
+                try:
+                    if sys.platform == "darwin" and BUNDLE.uses_appledouble_xattrs(root):
+                        self.assertFalse((copied_ro / "._doc.txt").exists(), "AppleDouble sidecar leaked from 0o555 source dir")
+                finally:
+                    os.chmod(copied_ro, 0o755)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_v230_defect_02_staging_inode_renumbering_cleanup_and_orphan_isolation(self) -> None:
+        """DEF-v2.3.0-02: FSKit exFAT 0-byte placeholder st_ino renumbering must not strand .tfb-tmp-* or leak inodes."""
+        import errno
+        import json
+        import stat
+        import types
+        from unittest import mock
+
+        real_fstat = os.fstat
+        placeholder_base = 0xFFFFFFFFFFFF0001
+        next_idx = [0]
+        placeholder_by_real: dict[tuple[int, int], int] = {}
+        injected_placeholders: set[tuple[int, int]] = set()
+        preexisting_inos: set[tuple[int, int]] = set()
+
+        def _snapshot_inos() -> set[tuple[int, int]]:
+            inos: set[tuple[int, int]] = set()
+            for dirpath, dirnames, filenames in os.walk(self.root):
+                for entry_name in dirnames + filenames:
+                    try:
+                        est = (Path(dirpath) / entry_name).lstat()
+                        inos.add((est.st_dev, est.st_ino))
+                    except FileNotFoundError:
+                        continue
+            return inos
+
+        def _cleanup_staging_state() -> None:
+            with BUNDLE._FS_STAGING_LOCK:
+                for pkey in injected_placeholders:
+                    BUNDLE._FS_ACTIVE_STAGING_INODES.discard(pkey)
+                    BUNDLE._INT_ORPHAN_STAGING_INODES.discard(pkey)
+                stale_paths = [
+                    k for k, v in BUNDLE._FS_STAGING_PATH_INODES.items() if v in injected_placeholders
+                ]
+                for sp in stale_paths:
+                    BUNDLE._FS_STAGING_PATH_INODES.pop(sp, None)
+                    BUNDLE._FS_ACTIVE_STAGING.discard(sp)
+            if self.root.exists():
+                for leftover in list(self.root.iterdir()):
+                    if leftover.name.startswith(".tfb-tmp-") and (leftover.is_file() or leftover.is_symlink()):
+                        leftover.unlink(missing_ok=True)
+
+        self.addCleanup(_cleanup_staging_state)
+
+        def _proxy_stat(st: os.stat_result, fake_ino: int) -> types.SimpleNamespace:
+            data = {
+                "st_mode": st.st_mode,
+                "st_ino": fake_ino,
+                "st_dev": st.st_dev,
+                "st_nlink": st.st_nlink,
+                "st_uid": st.st_uid,
+                "st_gid": st.st_gid,
+                "st_size": st.st_size,
+                "st_atime": st.st_atime,
+                "st_mtime": st.st_mtime,
+                "st_ctime": st.st_ctime,
+                "st_atime_ns": st.st_atime_ns,
+                "st_mtime_ns": st.st_mtime_ns,
+                "st_ctime_ns": st.st_ctime_ns,
+            }
+            for opt in ("st_rdev", "st_blksize", "st_blocks"):
+                if hasattr(st, opt):
+                    data[opt] = getattr(st, opt)
+            return types.SimpleNamespace(**data)
+
+        def _renumbering_fstat(fd: int):
+            st = real_fstat(fd)
+            key = (st.st_dev, st.st_ino)
+            if stat.S_ISREG(st.st_mode) and st.st_size == 0 and key not in preexisting_inos:
+                fake_ino = placeholder_by_real.get(key)
+                if fake_ino is None:
+                    fake_ino = placeholder_base + next_idx[0]
+                    next_idx[0] += 1
+                    placeholder_by_real[key] = fake_ino
+                    injected_placeholders.add((st.st_dev, fake_ino))
+                return _proxy_stat(st, fake_ino)
+            return st
+
+        def _unlink_leftovers() -> list[str]:
+            leftovers = sorted(p.name for p in self.root.iterdir() if p.name.startswith(".tfb-tmp-"))
+            for name in leftovers:
+                p = self.root / name
+                if p.is_file() or p.is_symlink():
+                    p.unlink(missing_ok=True)
+            return leftovers
+
+        def _leaked_placeholders(before: set[tuple[int, int]]) -> list[tuple[int, int]]:
+            created = injected_placeholders - before
+            with BUNDLE._FS_STAGING_LOCK:
+                return sorted(
+                    pkey
+                    for pkey in created
+                    if pkey in BUNDLE._FS_ACTIVE_STAGING_INODES or pkey in BUNDLE._INT_ORPHAN_STAGING_INODES
+                )
+
+        def _raise_enotsup(*_args, **_kwargs):
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+
+        # 1. Raw single-file upload on linkless storage -> 409 no_clobber_unsupported, no residue/leak.
+        with self.subTest(case="raw_upload"):
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            hdrs = self._upload_headers(
+                "/",
+                {
+                    "Content-Type": "application/octet-stream",
+                    "X-TFB-Filename": "exfat_raw.bin",
+                },
+            )
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch("os.link", side_effect=_raise_enotsup),
+            ):
+                status, _rh, body = self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/&conflict=rename",
+                    body=b"RAW-EXFAT-PAYLOAD" * 64,
+                    headers=hdrs,
+                )
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get("code"), "no_clobber_unsupported", body)
+            self.assertEqual(leftovers, [], f"raw upload left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"raw upload leaked placeholder inode(s): {leaked}")
+
+        # 2. Multipart upload on linkless storage -> 409 no_clobber_unsupported, no residue/leak.
+        with self.subTest(case="multipart_upload"):
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            boundary = "----tfb-def02-boundary"
+            mp_body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="files"; filename="exfat_mp.bin"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("utf-8") + (b"MP-EXFAT-PAYLOAD" * 64) + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            hdrs = self._upload_headers(
+                "/",
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
+                mock.patch("os.link", side_effect=_raise_enotsup),
+            ):
+                status, _rh, body = self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/&conflict=rename",
+                    body=mp_body,
+                    headers=hdrs,
+                )
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get("code"), "no_clobber_unsupported", body)
+            self.assertEqual(leftovers, [], f"multipart upload left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"multipart upload leaked placeholder inode(s): {leaked}")
+
+        # 3. api_save_text aborted on secondary_data_unsupported -> no residue/leak, original intact.
+        with self.subTest(case="api_save_text"):
+            save_path = self.root / "save_exfat.txt"
+            save_path.write_text("original-content\n", encoding="utf-8")
+            edit_rev = self._edit_rev("/save_exfat.txt")
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(
+                    BUNDLE,
+                    "write_and_verify_secondary_data",
+                    side_effect=BUNDLE.SecondaryDataUnsupportedError(save_path, ["user.tfb.test"]),
+                ),
+            ):
+                status, _rh, body = self.json_request(
+                    "POST",
+                    "/_tfb/api/save",
+                    body={"path": "/save_exfat.txt", "content": "updated-content\n", "expected_rev": edit_rev},
+                    headers={"X-TFB-Action": "1"},
+                )
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body.get("code"), "secondary_data_unsupported", body)
+            self.assertEqual(save_path.read_text(encoding="utf-8"), "original-content\n")
+            self.assertEqual(leftovers, [], f"api_save_text left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"api_save_text leaked placeholder inode(s): {leaked}")
+
+        # 4. copy_file_verified aborted on CopyCoherenceError -> no residue/leak.
+        with self.subTest(case="copy_file_verified"):
+            src_file = self.root / "copy_src.bin"
+            src_file.write_bytes(b"COPY-SRC-DATA" * 64)
+            stg_dst = self.root / ".tfb-tmp-def02-copy"
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before = set(injected_placeholders)
+            pfd = BUNDLE.open_dir_fd(self.root)
+            try:
+                fake_sha = "0" * 64
+                src_st = src_file.lstat()
+                with (
+                    mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                    mock.patch.object(BUNDLE, "compute_open_file_sha256", return_value=(fake_sha, src_st, False)),
+                ):
+                    with self.assertRaises(BUNDLE.CopyCoherenceError):
+                        BUNDLE.copy_file_verified(
+                            src_file,
+                            stg_dst,
+                            register_staging=True,
+                            parent_fd=pfd,
+                            staged_name=stg_dst.name,
+                            manage_staging=True,
+                        )
+            finally:
+                BUNDLE.close_fd_quiet(pfd)
+            exists_after = stg_dst.exists() or stg_dst.is_symlink()
+            leftovers = _unlink_leftovers()
+            leaked = _leaked_placeholders(before)
+            self.assertFalse(exists_after, f"copy_file_verified left staging file: {stg_dst.name}")
+            self.assertEqual(leftovers, [], f"copy_file_verified left staging residue: {leftovers}")
+            self.assertEqual(leaked, [], f"copy_file_verified leaked placeholder inode(s): {leaked}")
+
+        # 5. register_staging_inode re-binding must evict the superseded placeholder inode.
+        with self.subTest(case="register_staging_inode_eviction"):
+            tmp_p = self.root / ".tfb-tmp-def02-evict"
+            tmp_p.write_bytes(b"evict-test")
+            real_st = tmp_p.lstat()
+            fake_key = (real_st.st_dev, placeholder_base + 0x99)
+            injected_placeholders.add(fake_key)
+            placeholder_st = _proxy_stat(real_st, fake_key[1])
+            BUNDLE.register_staging_inode(tmp_p, placeholder_st)
+            BUNDLE.register_staging_inode(tmp_p, real_st)
+            BUNDLE.unregister_staging_path(tmp_p, (real_st.st_dev, real_st.st_ino))
+            with BUNDLE._FS_STAGING_LOCK:
+                still_active = fake_key in BUNDLE._FS_ACTIVE_STAGING_INODES
+            tmp_p.unlink(missing_ok=True)
+            self.assertFalse(still_active, f"superseded placeholder inode remained active: {fake_key}")
 

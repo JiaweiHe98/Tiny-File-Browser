@@ -825,6 +825,147 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in r.iterdir()), ["a.txt", "blocker", "dst"])
                 self.assertEqual(list((r / "dst").iterdir()), [])
 
+    def test_v230_dev_vs_bundle_integrity_kernel_parity(self) -> None:
+        import errno
+        import http.client
+        import inspect
+        from urllib.parse import quote
+        from tfb import config as tfb_config
+        from tfb import fs as tfb_fs
+        from tfb import http_handler as tfb_http_handler
+        from tfb import integrity as tfb_integrity
+        from tfb import server as tfb_server
+
+        # 1. Symbol & signature parity between src/tfb/integrity.py and bundled file_browser.py.
+        for name in (
+            "NoClobberUnsupportedError",
+            "SecondaryDataUnsupportedError",
+            "HardLinkCrossVolumeUnsupportedError",
+            "CopyCoherenceError",
+            "CrossDevicePartialMoveError",
+            "VolumeCapabilities",
+            "StagingScope",
+            "BatchInodeTracker",
+            "get_volume_capabilities",
+            "get_volume_capabilities_record",
+            "uses_appledouble_xattrs",
+            "should_double_pass_verify",
+            "compute_open_file_sha256",
+            "verify_open_file_sha256",
+            "verify_open_range_sha256",
+            "rmtree_staging_by_dir_fd",
+            "is_active_staging_path",
+            "has_active_staging_in_dir",
+            "read_secondary_data",
+            "write_and_verify_secondary_data",
+            "is_darwin_appledouble_sidecar",
+            "plan_tree_hard_links",
+            "verify_published_dest_intact",
+        ):
+            self.assertTrue(hasattr(tfb_integrity, name), f"integrity.py missing {name}")
+            self.assertTrue(hasattr(BUNDLE, name), f"BUNDLE missing {name}")
+            if callable(getattr(tfb_integrity, name)) and not isinstance(getattr(tfb_integrity, name), type):
+                self.assertEqual(
+                    inspect.signature(getattr(tfb_integrity, name)),
+                    inspect.signature(getattr(BUNDLE, name)),
+                    f"signature mismatch for {name}",
+                )
+
+        def _spawn(mod_cfg, mod_srv, mod_handler, root: Path) -> tuple[str, int]:
+            cfg = mod_cfg.ServerConfig(root=root, bind="127.0.0.1", port=0, ws_ping_interval=0.0)
+            srv = mod_srv.ReusableTCPServer(("127.0.0.1", 0), mod_handler.FileBrowserHandler, config=cfg)
+            host, port = srv.server_address[:2]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            def _stop() -> None:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            self.addCleanup(_stop)
+            return host, port
+
+        def _req(hp: tuple[str, int], method: str, path: str, body: dict | None = None):
+            conn = http.client.HTTPConnection(hp[0], hp[1], timeout=10)
+            try:
+                hdrs = {"X-TFB-Action": "1"} if method == "POST" else {}
+                raw = None
+                if body is not None:
+                    raw = json.dumps(body).encode("utf-8")
+                    hdrs["Content-Type"] = "application/json"
+                conn.request(method, path, body=raw, headers=hdrs)
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as d_dev, tempfile.TemporaryDirectory() as d_bun:
+            rd = Path(d_dev).resolve()
+            rb = Path(d_bun).resolve()
+            for r in (rd, rb):
+                (r / "note.txt").write_text("hello-v230\n", encoding="utf-8")
+                (r / "hl_a.txt").write_bytes(b"SHARED-HL")
+                os.link(r / "hl_a.txt", r / "hl_b.txt")
+                (r / "solo.txt").write_bytes(b"SOLO-HL")
+                (r / "dst").mkdir()
+                hdir = r / "hl_dir"
+                hdir.mkdir()
+                (hdir / "l1").write_bytes(b"PAIR")
+                os.link(hdir / "l1", hdir / "l2")
+
+            dhp = _spawn(tfb_config, tfb_server, tfb_http_handler, rd)
+            bhp = _spawn(BUNDLE, BUNDLE, BUNDLE, rb)
+
+            def _exercise(hp: tuple[str, int], root_p: Path, mod_fs, mod_int, mod_w) -> list[tuple]:
+                _s, ls = _req(hp, "GET", "/_tfb/api/list?path=/")
+                by_n = {e["name"]: e for e in ls["entries"]}
+                note_rev = str(by_n["note.txt"]["rev"])
+                dst_id = str(by_n["dst"]["dir_id"])
+                out = []
+
+                # /checksum?expected_rev=... stationary & stale
+                st_c1, b_c1 = _req(hp, "GET", f"/_tfb/api/checksum?path=/note.txt&expected_rev={quote(note_rev, safe='')}&expected_kind=file")
+                st_c2, b_c2 = _req(hp, "GET", "/_tfb/api/checksum?path=/note.txt&expected_rev=v1:file:0:0:0:0:0&expected_kind=file")
+                out.append(("chk_ok", st_c1, b_c1.get("ok"), b_c1.get("digest")))
+                out.append(("chk_stale", st_c2, b_c2.get("code")))
+
+                # A16 Save with 6-colon listing rev
+                st_sv, b_sv = _req(hp, "POST", "/_tfb/api/save", {"path": "/note.txt", "content": "x", "expected_rev": note_rev})
+                out.append(("save_a16", st_sv, b_sv.get("code"), b_sv.get("reason")))
+
+                # D10 batch Move of hard links + solo
+                srcs = ["/hl_a.txt", "/hl_b.txt", "/solo.txt"]
+                exp = {s: {"kind": by_n[s.lstrip("/")]["kind"], "rev": by_n[s.lstrip("/")]["rev"]} for s in srcs}
+                st_d10, b_d10 = _req(hp, "POST", "/_tfb/api/move", {"sources": srcs, "destination": "/dst", "expected": exp, "expected_dest_id": dst_id})
+                out.append(("d10_move", st_d10, b_d10.get("ok")))
+
+                # D08 EXDEV Move onto linkless volume refusal
+                real_rn = mod_fs._fs_try_rename_noreplace
+                no_hl = dict(mod_int.get_volume_capabilities(root_p / "dst"))
+                no_hl["supports_hardlink"] = False
+
+                def _exdev(s: Path, d: Path) -> bool:
+                    if Path(s).resolve() == (root_p / "hl_dir").resolve():
+                        raise OSError(errno.EXDEV, "cross-device")
+                    return real_rn(s, d)
+
+                with (
+                    mock.patch.object(mod_fs, "_fs_try_rename_noreplace", side_effect=_exdev),
+                    mock.patch.object(mod_fs, "get_volume_capabilities", return_value=no_hl),
+                ):
+                    st_d08, b_d08 = _req(
+                        hp, "POST", "/_tfb/api/move",
+                        {"sources": ["/hl_dir"], "destination": "/dst", "expected": {"/hl_dir": {"kind": "dir", "rev": by_n["hl_dir"]["rev"]}}, "expected_dest_id": dst_id},
+                    )
+                out.append(("d08_refuse", st_d08, b_d08.get("code"), bool(b_d08.get("hard_link_groups"))))
+                return out
+
+            from tfb import http_api_write as tfb_write
+            res_dev = _exercise(dhp, rd, tfb_fs, tfb_integrity, tfb_write)
+            res_bun = _exercise(bhp, rb, BUNDLE, BUNDLE, BUNDLE)
+            self.assertEqual(res_dev, res_bun)
+
 
 class ApiErrorAndEdgeCaseTests(ServerCase):
     def test_get_head_direct_file_empty_file_and_errors(self) -> None:

@@ -1573,3 +1573,46 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 if proc.stderr is not None:
                     proc.stderr.close()
 
+    def test_v230_checksum_continuity_and_staging_security_guards(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            f = root / "sec_chk.txt"
+            f.write_bytes(b"SECRET-CHECKSUM-OK")
+            outside_f = Path(td).resolve().parent / f"tfb_out_{os.getpid()}.txt"
+            outside_f.write_bytes(b"OUTSIDE-ROOT")
+            self.addCleanup(lambda: outside_f.unlink(missing_ok=True))
+            escape_sym = root / "escape.txt"
+            os.symlink(str(outside_f), escape_sym)
+
+            ro_host, ro_port = self._start_matrix_server(root, token="v230-sec-tok", read_only=True)
+            auth_h = {"Authorization": "Bearer v230-sec-tok"}
+            same = {"Host": f"{ro_host}:{ro_port}", "Origin": f"http://{ro_host}:{ro_port}", "Sec-Fetch-Site": "same-origin"}
+
+            st_list, _h, raw_list = self._req(ro_host, ro_port, "GET", "/_tfb/api/list?path=/", headers={**auth_h, **same})
+            self.assertEqual(st_list, 200)
+            ent = next(e for e in json.loads(raw_list.decode("utf-8"))["entries"] if e["name"] == "sec_chk.txt")
+            qs_ok = f"/_tfb/api/checksum?path=/sec_chk.txt&expected_rev={ent['rev']}&expected_kind=file"
+            qs_esc = "/_tfb/api/checksum?path=/escape.txt&expected_rev=v1:file:0:0:0:0:0&expected_kind=file"
+
+            # Auth enforced before continuity check.
+            st_401, _h, _b = self._req(ro_host, ro_port, "GET", qs_ok, headers=same)
+            self.assertEqual(st_401, 401)
+            # Symlink escape blocked even with expected_rev/expected_kind.
+            st_403, _h, _b = self._req(ro_host, ro_port, "GET", qs_esc, headers={**auth_h, **same})
+            self.assertIn(st_403, (403, 409), st_403)
+            # Read-only permits continuity checksum (200) and conflict rejection (409).
+            st_200, _h, b_200 = self._req(ro_host, ro_port, "GET", qs_ok, headers={**auth_h, **same})
+            self.assertEqual(st_200, 200, b_200)
+            qs_stale = "/_tfb/api/checksum?path=/sec_chk.txt&expected_rev=v1:file:0:0:0:0:0&expected_kind=file"
+            st_409, _h, b_409 = self._req(ro_host, ro_port, "GET", qs_stale, headers={**auth_h, **same})
+            self.assertEqual(st_409, 409, b_409)
+            self.assertEqual(json.loads(b_409.decode("utf-8")).get("code"), "conflict")
+            # POST /_tfb/api/archive remains read-only-safe under --token + --read-only.
+            arc_body = json.dumps({"paths": ["/sec_chk.txt"], "format": "zip"}).encode("utf-8")
+            st_arc, _h, _b_arc = self._req(
+                ro_host, ro_port, "POST", "/_tfb/api/archive",
+                body=arc_body, headers={"Content-Type": "application/json", **auth_h, **same},
+            )
+            self.assertEqual(st_arc, 200)
