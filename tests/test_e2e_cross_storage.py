@@ -87,7 +87,7 @@ class E2ECrossStorageTests(E2EBaseCase):
                 (work / "g1_small.txt").rename(aside / "g1_small_orig.txt")
                 (work / "g1_small.txt").write_bytes(b"G1-SWAP!-17-BYTE!")
                 with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
-                    page.keyboard.press("r")
+                    page.click("#refresh-btn")
                 page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
                 self.assertFalse(page.locator('tr[data-path="/g1_small.txt"] input[type="checkbox"]').is_checked(), label)
 
