@@ -410,6 +410,28 @@ def _archive_open_check(src: object, fp: Path, arc: str, sigs: dict[str, tuple[i
     return st, sig, should_double_pass_verify(st, fp.parent, allow_probe=False)
 
 
+class _ArchiveBestEffortReader:
+    """Single-pass bounded reader for TAR members: caps at opened size and zero-pads on early EOF."""
+
+    def __init__(self, src: object, expected_size: int) -> None:
+        self._src = src
+        self._rem = max(0, int(expected_size))
+
+    def read(self, size: int = -1) -> bytes:
+        if self._rem <= 0:
+            return b""
+        want = self._rem if size is None or size < 0 else min(size, self._rem)
+        out = bytearray()
+        while len(out) < want:
+            blk = self._src.read(want - len(out))  # type: ignore[attr-defined]
+            if not blk:
+                out.extend(b"\x00" * (want - len(out)))
+                break
+            out.extend(blk)
+        self._rem -= want
+        return bytes(out)
+
+
 def stream_zip_archive(
     wfile: object,
     root: Path,
@@ -419,11 +441,10 @@ def stream_zip_archive(
     chunk_size: int = 512 * 1024,
     items: list[tuple[Path, str, bool]] | None = None,
 ) -> None:
-    """Stream a ZIP archive directly to wfile; abort without CD or chunk 0 on any read error."""
+    """Stream a ZIP archive directly to wfile in a single best-effort pass per member."""
     comp = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
     chunked = ChunkedStreamWriter(wfile)
     ai = items if items is not None else _iter_archive_items(root, targets, follow_symlinks=follow_symlinks)
-    sigs = getattr(ai, "stat_sigs", {})
     zf = zipfile.ZipFile(chunked, mode="w", compression=comp, allowZip64=True)
     ok = False
     try:
@@ -434,30 +455,20 @@ def stream_zip_archive(
                 zf.writestr(info, b"")
             else:
                 with fp.open("rb", buffering=0) as src:
-                    st, sig, coarse = _archive_open_check(src, fp, arc, sigs)
-                    exp, h, fin, n = st.st_size, (hashlib.sha256() if coarse else None), False, 0
+                    st = os.fstat(src.fileno())
+                    if not _stat.S_ISREG(st.st_mode):
+                        raise OSError(f"not a regular file: {arc}")
+                    rem = max(0, st.st_size)
                     info = zipfile.ZipInfo(arc, date_time=max(time.localtime(st.st_mtime)[:6], (1980, 1, 1, 0, 0, 0)))
                     info.compress_type = comp
                     info.external_attr = (st.st_mode & 0xFFFF) << 16
-                    dst = zf.open(info, mode="w", force_zip64=exp >= 2**31)
-                    while True:
-                        blk = src.read(chunk_size)
+                    dst = zf.open(info, mode="w", force_zip64=rem >= 2**31)
+                    while rem > 0:
+                        blk = src.read(min(chunk_size, rem))
                         if not blk:
                             break
-                        n += len(blk)
-                        if n > exp:
-                            raise OSError(f"archive member grew: {arc}")
-                        if _archive_stat_sig(os.fstat(src.fileno())) != sig:
-                            raise OSError(f"archive member modified: {arc}")
-                        if h is not None:
-                            h.update(blk)
-                        if n == exp and not fin:
-                            _archive_verify_member(src, fp, sig, arc, h, coarse)
-                            fin = True
                         dst.write(blk)
-                    if n != exp:
-                        raise OSError(f"archive member size changed: {arc}")
-                    _archive_verify_member(src, fp, sig, arc, None if fin else h, False if fin else coarse)
+                        rem -= len(blk)
                     dst.close()
         zf.close()
         ok = True
@@ -477,10 +488,9 @@ def stream_tar_archive(
     chunk_size: int = 512 * 1024,
     items: list[tuple[Path, str, bool]] | None = None,
 ) -> None:
-    """Stream a TAR (or TAR.GZ) archive; abort without EOF blocks or chunk 0 on any read error."""
+    """Stream a TAR (or TAR.GZ) archive in a single best-effort pass per member."""
     chunked = ChunkedStreamWriter(wfile)
     ai = items if items is not None else _iter_archive_items(root, targets, follow_symlinks=follow_symlinks)
-    sigs = getattr(ai, "stat_sigs", {})
     tf = tarfile.open(fileobj=chunked, mode="w|gz" if compress else "w|")
     ok = False
     try:
@@ -492,12 +502,13 @@ def stream_tar_archive(
                 tf.addfile(ti)
             else:
                 with fp.open("rb", buffering=0) as src:
-                    st, sig, coarse = _archive_open_check(src, fp, arc, sigs)
+                    st = os.fstat(src.fileno())
+                    if not _stat.S_ISREG(st.st_mode):
+                        raise OSError(f"not a regular file: {arc}")
                     ti = tarfile.TarInfo(name=arc.rstrip("/"))
                     ti.mtime, ti.mode, ti.type, ti.size = int(st.st_mtime), st.st_mode & 0o777, tarfile.REGTYPE, st.st_size
-                    rdr = _ArchiveExactReader(src, st.st_size, arc, fp, sig, coarse=coarse)
+                    rdr = _ArchiveBestEffortReader(src, st.st_size)
                     tf.addfile(ti, fileobj=rdr)  # type: ignore[arg-type]
-                    rdr.verify_complete()
         tf.close()
         ok = True
         chunked.finish()

@@ -1159,13 +1159,18 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.click("#preview-close-btn")
         page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
-        # Witness 38: File replaced by directory after Delete dialog opened -> 409 preserves directory & child
+        # Witness 38: File replaced by directory after Delete dialog opened -> 409 opens Force Delete dialog,
+        # and even Force Delete still rejects 409 (replaced on disk) preserving directory & child.
         page.click('button[aria-label="Actions for victim"]')
         page.locator('#row-menu .menu-item:has-text("Delete")').click()
         page.wait_for_selector("#confirm-dialog[open]")
         victim.unlink()
         victim.mkdir()
         (victim / "precious.txt").write_text("keep", encoding="utf-8")
+        page.click("#confirm-submit-btn")
+        page.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
         page.click("#confirm-submit-btn")
         page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
         page.wait_for_selector("#toast-container .toast:has-text('changed on disk')")

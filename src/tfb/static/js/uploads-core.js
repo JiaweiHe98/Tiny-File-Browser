@@ -23,34 +23,23 @@ async function _verifyCoarseFileContinuity(pinnedItem) {
         return { rev: "", digest: "", verifiedCoarse: false, name: "" };
     }
     const name = pinnedItem.name || (String(pinnedItem.path).split("/").pop() || pinnedItem.path);
-    const needsVerify = Boolean(
-        pinnedItem.coarse_timestamp &&
-        pinnedItem.kind === "file" &&
-        typeof pinnedItem.size === "number" &&
-        pinnedItem.size > 2097152 &&
-        !_isContentRev(pinnedItem.rev)
-    );
-    if (!needsVerify) {
-        return { rev: pinnedItem.rev || "", digest: "", verifiedCoarse: false, name };
-    }
-    const basePrefix = _revMetadataPrefix(pinnedItem.rev);
-    if (!basePrefix) {
-        const err = new Error(`Missing baseline revision for "${name}" on coarse-timestamp storage; refresh and reselect.`);
-        err.status = 409;
-        throw err;
-    }
-    const qs = "/_tfb/api/checksum?path=" + encodeURIComponent(pinnedItem.path)
-        + "&expected_rev=" + encodeURIComponent(pinnedItem.rev)
-        + "&expected_kind=" + encodeURIComponent(pinnedItem.kind || "file");
-    const chk = await apiGet(qs);
-    const validDigest = Boolean(chk && typeof chk.digest === "string" && /^[0-9a-f]{64}$/i.test(chk.digest));
-    const validRev = Boolean(chk && _isContentRev(chk.rev) && _revMetadataPrefix(chk.rev) === basePrefix);
-    if (!validDigest || !validRev) {
-        const err = new Error(`File "${name}" changed during coarse-timestamp verification; refresh and reselect.`);
-        err.status = 409;
-        throw err;
-    }
-    return { rev: chk.rev, digest: chk.digest, verifiedCoarse: true, name };
+    return { rev: pinnedItem.rev || "", digest: "", verifiedCoarse: false, name };
+}
+
+function _isForceableConflict(err) {
+    if (!err || err.status !== 409 || !err.data || err.data.code !== "conflict") return false;
+    const msg = String(err.data.error || err.message || "").toLowerCase();
+    return msg.includes("changed on disk") || msg.includes("changed during validation");
+}
+
+async function _confirmForceAction(verb, danger = false) {
+    return openConfirm({
+        title: "File Changed on Disk",
+        message: `Target changed on disk (for example, an actively written log). Force ${verb.toLowerCase()} anyway?`,
+        hint: "Tiny File Browser still verifies the same file inode is targeted and will reject replaced files.",
+        confirmText: `Force ${verb}`,
+        danger,
+    });
 }
 
 function formatCoarseVerificationNotice(verifiedList) {
@@ -103,16 +92,34 @@ async function renameEntry(entry) {
         confirmText: "Rename",
     });
     if (!newName || newName === pinned.name) return;
+    const reqBody = {
+        path: pinned.path,
+        new_name: newName,
+        expected_rev: verified.rev,
+        expected_kind: pinned.kind || "",
+    };
     try {
-        await apiPost("/_tfb/api/rename", {
-            path: pinned.path,
-            new_name: newName,
-            expected_rev: verified.rev,
-            expected_kind: pinned.kind || "",
-        });
+        await apiPost("/_tfb/api/rename", reqBody);
         toast("Renamed to " + newName, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
+        if (_isForceableConflict(err)) {
+            const forceOk = await _confirmForceAction("Rename", false);
+            if (forceOk) {
+                try {
+                    await apiPost("/_tfb/api/rename", { ...reqBody, force: true });
+                    toast("Renamed to " + newName, "ok");
+                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                    return;
+                } catch (forceErr) {
+                    toast(formatApiError(forceErr, "Rename failed"), "error");
+                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                    return;
+                }
+            }
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+            return;
+        }
         toast(formatApiError(err, "Rename failed"), "error");
         if (err && err.status === 409) {
             await loadDirectory(state.currentPath, { preserveScroll: true });
@@ -233,6 +240,42 @@ async function deleteEntries(paths, entryOrLabel) {
     } catch (err) {
         const resList = err && err.data && err.data.results;
         const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+        if (_isForceableConflict(err)) {
+            const doneSet = new Set((summary ? summary.completed : []).map((r) => r.source));
+            const remPaths = paths.filter((p) => !doneSet.has(p));
+            if (remPaths.length) {
+                const forceOk = await _confirmForceAction("Delete", true);
+                if (forceOk) {
+                    const remExpected = {};
+                    for (const p of remPaths) {
+                        if (expected[p]) remExpected[p] = expected[p];
+                    }
+                    try {
+                        const fres = await apiPost("/_tfb/api/delete", { paths: remPaths, expected: remExpected, force: true });
+                        if (Array.isArray(fres.results)) applyBatchResults(fres.results);
+                        else {
+                            for (const p of remPaths) deselectPath(p);
+                            syncSelectionDom();
+                        }
+                        const totalDeleted = (summary ? summary.completed.length : 0) + (fres.deleted || 0);
+                        toast(`Deleted ${totalDeleted} item${totalDeleted === 1 ? "" : "s"}`, "ok");
+                        await loadDirectory(state.currentPath, { preserveScroll: true });
+                        return;
+                    } catch (forceErr) {
+                        const fList = forceErr && forceErr.data && forceErr.data.results;
+                        const fSummary = Array.isArray(fList) ? applyBatchResults(fList) : null;
+                        const totalDeleted = (summary ? summary.completed.length : 0) + (fSummary ? fSummary.completed.length : 0);
+                        if (totalDeleted > 0) {
+                            toast(`${totalDeleted} deleted, ${formatApiError(forceErr, "delete stopped")}`, "error");
+                        } else {
+                            toast(formatApiError(forceErr, "Delete failed"), "error");
+                        }
+                        await loadDirectory(state.currentPath, { preserveScroll: true });
+                        return;
+                    }
+                }
+            }
+        }
         const errMsg = formatApiError(err, "delete stopped");
         if (summary && summary.completed.length) {
             toast(`${summary.completed.length} deleted, ${errMsg}`, "error");

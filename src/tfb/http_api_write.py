@@ -128,6 +128,17 @@ def _http_active_staging_conflict(st: os.stat_result, verb: str, name: str) -> t
     return None
 
 
+def _http_extract_rev_identity(exp_rev: str) -> tuple[str, int, int] | None:
+    """Extract (kind, st_dev, st_ino) from a v1 revision token, or None if unparseable."""
+    parts = exp_rev.split(":")
+    if len(parts) < 4 or parts[0] != "v1" or parts[1] not in ("file", "dir", "symlink"):
+        return None
+    try:
+        return (parts[1], int(parts[2], 16), int(parts[3], 16))
+    except ValueError:
+        return None
+
+
 def _http_verify_entry_precondition(
     entry: Path,
     cur_lstat: os.stat_result,
@@ -138,10 +149,13 @@ def _http_verify_entry_precondition(
     tracker: BatchInodeTracker | None = None,
     orig_st: os.stat_result | None = None,
     allow_probe: bool = False,
+    force: bool = False,
 ) -> tuple[str, str, str, str] | None:
-    """Verify (exp_kind, exp_rev) against cur_lstat and two-pass content on coarse-timestamp volumes.
+    """Verify (exp_kind, exp_rev) against cur_lstat.
 
-    Returns None when valid, or (code, message, current_kind, current_rev) on conflict/refusal.
+    When force=True, still verifies identical (kind, st_dev, st_ino) to block
+    swapped/replaced entries while permitting size/mtime/ctime drift on actively
+    written files (such as live logs).
     """
     cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
     if exp_rev and _http_is_quoted_etag(exp_rev):
@@ -165,6 +179,17 @@ def _http_verify_entry_precondition(
             cur_kind,
             make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
         )
+
+    if force and exp_rev:
+        ident = _http_extract_rev_identity(exp_rev)
+        if ident is None or ident != (cur_kind, cur_lstat.st_dev, cur_lstat.st_ino):
+            return (
+                "conflict",
+                f"'{entry.name}' was replaced on disk; please refresh",
+                cur_kind,
+                make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
+            )
+        return None
 
     eff_exp_rev = exp_rev
     if tracker is not None and orig_st is not None and cur_kind == "file" and exp_rev:
@@ -227,12 +252,7 @@ def _http_verify_entry_precondition(
                             cur_kind,
                             make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                         )
-                    return (
-                        "coarse_timestamp_unverifiable",
-                        f"cannot verify unchanged content for '{entry.name}' (> 2 MiB) on coarse-timestamp storage using metadata alone; supply a content revision from /_tfb/api/checksum",
-                        cur_kind,
-                        make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
-                    )
+                    return None
             else:
                 fd = -1
                 try:
@@ -628,6 +648,7 @@ class _HttpWriteApiMixin:
         new_name = str(payload.get("new_name", payload.get("name", "")))
         exp_rev = str(payload.get("expected_rev") or "").strip() or self.headers.get("If-Match", "").strip()
         exp_kind = str(payload.get("expected_kind") or "").strip()
+        force = bool(payload.get("force", False))
         entry = resolve_entry_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks, encoded=False)
         if entry is None:
             self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN)
@@ -635,7 +656,7 @@ class _HttpWriteApiMixin:
         if not entry.exists() and not entry.is_symlink():
             self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND)
             return
-        self._perform_rename(entry, new_name, expected_rev=exp_rev, expected_kind=exp_kind)
+        self._perform_rename(entry, new_name, expected_rev=exp_rev, expected_kind=exp_kind, force=force)
 
     def _perform_rename(
         self,
@@ -643,6 +664,7 @@ class _HttpWriteApiMixin:
         new_name: str,
         expected_rev: str = "",
         expected_kind: str = "",
+        force: bool = False,
     ) -> None:
         if entry == self.root:
             self.send_json({"ok": False, "error": "cannot rename the browse root"}, HTTPStatus.BAD_REQUEST)
@@ -665,7 +687,7 @@ class _HttpWriteApiMixin:
                     self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN)
                     return
                 pre_err = _http_verify_entry_precondition(
-                    entry, cur_lstat, expected_kind, expected_rev, self.cfg.chunk_size
+                    entry, cur_lstat, expected_kind, expected_rev, self.cfg.chunk_size, force=force
                 )
                 if pre_err is not None:
                     self._send_precondition_conflict(pre_err)
@@ -790,6 +812,7 @@ class _HttpWriteApiMixin:
         dest_raw = str(payload.get("destination", ""))
         expected_map = payload.get("expected")
         expected_dest_id = str(payload.get("expected_dest_id") or "").strip()
+        force = bool(payload.get("force", False))
         if not isinstance(sources_raw, list) or not sources_raw:
             self.send_json({"ok": False, "error": "sources must be a non-empty list"}, HTTPStatus.BAD_REQUEST)
             return
@@ -850,7 +873,7 @@ class _HttpWriteApiMixin:
             except FileNotFoundError:
                 self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
                 return
-            pre_err = _http_verify_entry_precondition(entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size)
+            pre_err = _http_verify_entry_precondition(entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size, force=force)
             if pre_err is not None:
                 self._send_precondition_conflict(pre_err)
                 return
@@ -926,7 +949,7 @@ class _HttpWriteApiMixin:
                         except FileNotFoundError:
                             _fail_move(HTTPStatus.CONFLICT, "conflict", f"'{entry.name}' no longer exists")
                             break
-                        if (
+                        if not force and (
                             (_stat.S_ISREG(cur_lstat.st_mode) and (cur_lstat.st_dev, cur_lstat.st_ino) in tainted_inodes)
                             or (_stat.S_ISREG(orig_lstat.st_mode) and (orig_lstat.st_dev, orig_lstat.st_ino) in tainted_inodes)
                         ):
@@ -946,6 +969,7 @@ class _HttpWriteApiMixin:
                             self.cfg.chunk_size,
                             tracker=tracker,
                             orig_st=orig_lstat,
+                            force=force,
                         )
                         if pre_err is not None:
                             ec, em, ck, cr = pre_err
@@ -1314,6 +1338,7 @@ class _HttpWriteApiMixin:
             return
         paths_raw = payload.get("paths")
         expected_map = payload.get("expected")
+        force = bool(payload.get("force", False))
         if not isinstance(paths_raw, list) or not paths_raw:
             self.send_json({"ok": False, "error": "paths must be a non-empty list"}, HTTPStatus.BAD_REQUEST)
             return
@@ -1333,13 +1358,14 @@ class _HttpWriteApiMixin:
             exp_kind, exp_rev, matched_key = _http_lookup_expected(expected_map, display_path_for(self.root, entry), raw_str)
             expected_specs.append((exp_kind, exp_rev))
             typed_str_flags.append(_http_is_typed_rev_str(expected_map, matched_key, exp_rev))
-        self._perform_delete(entries, expected_specs=expected_specs, typed_string_kinds=typed_str_flags)
+        self._perform_delete(entries, expected_specs=expected_specs, typed_string_kinds=typed_str_flags, force=force)
 
     def _perform_delete(
         self,
         entries: list[Path],
         expected_specs: list[tuple[str, str]] | None = None,
         typed_string_kinds: list[bool] | None = None,
+        force: bool = False,
     ) -> None:
         specs = expected_specs if (expected_specs is not None and len(expected_specs) == len(entries)) else [("", "")] * len(entries)
         typed_flags = typed_string_kinds if (typed_string_kinds is not None and len(typed_string_kinds) == len(entries)) else [False] * len(entries)
@@ -1360,7 +1386,7 @@ class _HttpWriteApiMixin:
             except FileNotFoundError:
                 self.send_json({"ok": False, "code": "conflict", "error": f"'{entry.name}' no longer exists"}, HTTPStatus.CONFLICT)
                 return
-            pre_err = _http_verify_entry_precondition(entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size)
+            pre_err = _http_verify_entry_precondition(entry, cur_lstat, exp_kind, exp_rev, self.cfg.chunk_size, force=force)
             if pre_err is not None:
                 self._send_precondition_conflict(pre_err)
                 return
@@ -1407,7 +1433,7 @@ class _HttpWriteApiMixin:
                     with get_dir_lock(entry.parent):
                         cur_lstat = entry.lstat()
                         orig_st = orig_stats[idx]
-                        if (
+                        if not force and (
                             (_stat.S_ISREG(cur_lstat.st_mode) and (cur_lstat.st_dev, cur_lstat.st_ino) in tainted_inodes)
                             or (_stat.S_ISREG(orig_st.st_mode) and (orig_st.st_dev, orig_st.st_ino) in tainted_inodes)
                         ):
@@ -1427,6 +1453,7 @@ class _HttpWriteApiMixin:
                             self.cfg.chunk_size,
                             tracker=tracker,
                             orig_st=orig_st,
+                            force=force,
                         )
                         if pre_err is not None:
                             ec, em, ck, cr = pre_err

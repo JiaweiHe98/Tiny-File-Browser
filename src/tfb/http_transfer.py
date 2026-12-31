@@ -198,9 +198,19 @@ class _HttpTransferMixin:
             file_obj.close()
             return
 
+        strict_coherence = bool(if_match or if_range)
         self._begin_transfer()
         try:
-            if snap is not None:
+            if not strict_coherence:
+                self._stream_open_file(
+                    file_obj,
+                    start,
+                    send_len,
+                    expected_st=None,
+                    expected_sha=None,
+                    double_pass=False,
+                )
+            elif snap is not None:
                 step = self.cfg.chunk_size
                 for pos in range(start, end + 1, step):
                     self.wfile.write(snap[pos : min(end + 1, pos + step)])

@@ -663,7 +663,8 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.wait_for_function("() => !document.querySelector('.name-link[title=\"to_del.txt\"]')")
         self.assertFalse((root / "to_del.txt").exists())
 
-        # Witness 38 on Desktop: file replaced by directory before confirm submit -> 409 preserves directory & child
+        # Witness 38 on Desktop: file replaced by directory before confirm submit -> 409 opens Force Delete dialog,
+        # and even Force Delete still rejects 409 (replaced on disk) preserving directory & child.
         page.click('button[aria-label="Actions for w38_desk"]')
         page.locator('#row-menu .menu-item:has-text("Delete")').click()
         page.wait_for_selector("#confirm-dialog[open]")
@@ -671,11 +672,17 @@ class E2ECrudUploadTests(E2EBaseCase):
         w38_desk.mkdir()
         (w38_desk / "precious.txt").write_text("keep-desk", encoding="utf-8")
         page.click("#confirm-submit-btn")
+        page.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
+        page.click("#confirm-submit-btn")
         page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
         page.wait_for_selector("#toast-container .toast:has-text('changed on disk')")
         self.assertEqual((w38_desk / "precious.txt").read_text(encoding="utf-8"), "keep-desk")
 
-        # Rename conflict on Desktop: file replaced by directory before prompt submit -> 409 preserves directory & child
+        # Rename conflict on Desktop: file replaced by directory before prompt submit -> 409 opens Force Rename dialog,
+        # and Force Rename still rejects 409 preserving directory & child.
+        page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
         page.click('button[aria-label="Actions for ren_victim"]')
         page.locator('#row-menu .menu-item:has-text("Rename")').click()
         page.wait_for_selector("#prompt-dialog[open]")
@@ -685,6 +692,11 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.fill("#prompt-input", "ren_after.txt")
         page.click("#prompt-submit-btn")
         page.wait_for_function("() => !document.getElementById('prompt-dialog').open")
+        page.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
+        page.click("#confirm-submit-btn")
+        page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
         page.wait_for_selector("#toast-container .toast:has-text('changed on disk')")
         self.assertEqual((ren_victim / "keep.txt").read_text(encoding="utf-8"), "keep-ren")
         self.assertFalse((root / "ren_after.txt").exists())
@@ -708,7 +720,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertFalse((root / "bad\\name.txt").exists())
         page.unroute("**/_tfb/api/upload*", _capture_upload)
 
-        # 2. Mobile (360x640, Dark, reduced_motion="reduce"): Witness 38 + zero horizontal overflow
+        # 2. Mobile (360x640, Dark, reduced_motion="reduce"): Witness 38 + Force dialog zero horizontal overflow
         mob = self._open_page(
             viewport=(360, 640),
             color_scheme="dark",
@@ -723,6 +735,14 @@ class E2ECrudUploadTests(E2EBaseCase):
         w38_mob.unlink()
         w38_mob.mkdir()
         (w38_mob / "mob_keep.txt").write_text("keep-mob", encoding="utf-8")
+        mob.click("#confirm-submit-btn")
+        mob.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
+        self.assertLessEqual(
+            mob.evaluate("() => { const d = document.getElementById('confirm-dialog'); return d.scrollWidth - d.clientWidth; }"),
+            1,
+        )
         mob.click("#confirm-submit-btn")
         mob.wait_for_function("() => !document.getElementById('confirm-dialog').open")
         mob.wait_for_selector("#toast-container .toast:has-text('changed on disk')")
@@ -786,8 +806,12 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.click("#bulk-delete-btn")
         page.wait_for_selector("#confirm-dialog[open]")
         page.click("#confirm-submit-btn")
+        page.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
+        page.click("#confirm-cancel-btn")
         page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
-        page.wait_for_selector("#toast-container .toast:has-text('1 deleted')")
+        page.wait_for_selector("#toast-container .toast:has-text('1 deleted')", timeout=5000)
         page.wait_for_function("() => !document.querySelector('.name-link[title=\"del_ok.txt\"]')")
         self.assertTrue(page.locator('input[aria-label="Select del_stale.txt"]').is_checked())
         self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")

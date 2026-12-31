@@ -5,6 +5,32 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-30
+
+### Changed / Improved
+- **Dedicated File Semantics & Explicit Non-Goals Contract (`docs/architecture/file-semantics.md`):**
+  - Published a concise single-source-of-truth behavioral contract separating **Hard Guarantees** (path confinement, atomic temp-file writes, default `no-clobber`, strict Edit Mode `/save` + `?mode=edit`, explicit `If-Match`/`If-Range`), **Best-Effort Defaults & Escape Hatches**, and **Explicit Non-Goals** (no database-style snapshot isolation / POSIX ACID transactions, no forced multi-pass SHA-256 pre-hashing on large `> 2 MiB` files).
+  - Archived `docs/upgrade-v2.3.0.md` to `docs/archive/upgrade-v2.3.0.md` and published focused single-pass plans `docs/upgrade-v2.3.1.md` and `docs/upgrade-v2.3.2.md`.
+- **Active-file escape hatch & removal of forced large-file pre-hashing (`src/tfb/http_api_write.py`, `uploads-core.js`, `picker.js`, `dnd.js`):**
+  - Added `force: true` support on `/_tfb/api/delete`, `/_tfb/api/rename`, and `/_tfb/api/move`: still verifies identical `(kind, st_dev, st_ino)` (blocking swapped/replaced files with `409`) while permitting `size`/`mtime`/`ctime` drift on actively written files such as live logs.
+  - Added a themed `<dialog>` **Force** prompt on `409 conflict` across Delete, Rename, Picker Move, and Drag & Drop Move, preserving partial-batch completion accounting on Force cancel or failure.
+  - Stopped returning `409 coarse_timestamp_unverifiable` or forcing pre-action 2-pass `/checksum` SHA-256 hashing on `> 2 MiB` coarse-timestamp files when metadata `(dev, ino, size, mtime, ctime)` matches.
+- **Best-effort default downloads, ZIP/TAR archives & read-only previews (`http_transfer.py`, `archive.py`, `http_api_read.py`):**
+  - Switched unconditional downloads and `Range` requests (without `If-Match`/`If-Range`), ZIP/TAR streaming archives (`_ArchiveBestEffortReader`), and read-only previews (`mode=preview`) to single-pass best-effort streaming (`os.sendfile()` enabled where supported), eliminating mid-stream aborts and `409 file_changed` refusals on actively appended logs.
+  - Preserved strict coherence when `If-Match`/`If-Range` is supplied and kept Edit Mode (`mode=edit` + `/save`) strictly enforced.
+- **Inode-stable directory selection (`src/tfb/static/js/state-selection.js`):**
+  - Updated `reconcileSelection()` to keep items selected across directory refreshes when the same `(kind, dev, ino)` merely updates `size`/`mtime` (silently refreshing `selectedMeta`), auto-deselecting only on removal, kind change, or inode replacement.
+
+### Fixed
+- Resolved Wave 1b QA defects (`1533399`): `DEF-v2.3.1-01` (loop-read and zero-pad short reads in `_ArchiveBestEffortReader.read()` on mid-stream TAR member truncation) and `DEF-v2.3.1-02` (preserve and report cumulative partial-batch completion counts when Force Delete/Move is canceled or fails).
+
+### Governance & CI
+- Optimized `.github/workflows/ci.yml` (`f393fbd`): added `workflow_dispatch`, non-`main` `concurrency` cancellation, and gated `macos-storage` to `pull_request`, `main`, and manual runs so routine `dev`/`test` pushes complete quickly.
+
+### Tests & Documentation
+- **Independent Test PR (`test -> dev`, Merge Commit `--no-ff`):** PR `#34` (`338bbb7`), updating legacy `v2.3.0` strict-refusal assertions in-place to the `v2.3.1` contract and adding live-log Force Delete/Rename/Move, best-effort Download/Archive/Preview, and inode-stable selection coverage (**`305` tests, `65` E2E, `26` framework self-tests, `0 skipped`**; Linux + macOS 4-volume `APFS`/`HFSX`/`FAT32`/`exFAT` Playwright CI green).
+- **Release sync (`Release-A`):** Synchronized `VERSION`, `src/tfb/config.py`, and `src/tfb/http_handler.py` docstring to `2.3.1`; rebuilt `file_browser.py` (`523,219 B` / `511.0 KiB` disk, `11,567` lines, `151,882 B` / `148.3 KiB` `gzip -9` wire; cold shell `66,437 B` / `64.9 KiB` gzipped; plain shell `251,589 B` / `245.7 KiB`; SHA-256 `7c56533eda02102c39bb2927f594344552647ff20b59b70cf15c696174955f3c`); regenerated all 4 `1280×800` screenshots in `docs/screenshots/`; updated `README.md`, `docs/design.md`, `docs/architecture/overview.md`, and `docs/upgrade-v2.3.1.md`.
+
 ## [2.3.0] - 2026-12-30
 
 ### Added / Hardened

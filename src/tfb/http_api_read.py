@@ -487,39 +487,16 @@ class _HttpReadApiMixin:
                 if truncated and tail_mode and not snippet_mode:
                     read_start = max(0, total_size - limit)
                     f.seek(read_start)
-                    expected_len = min(limit, total_size - read_start)
                     raw = _http_read_bounded(f, limit)
                 else:
-                    read_start = 0
-                    expected_len = limit if truncated else total_size
-                    raw = _http_read_bounded(f, limit if truncated else (limit + 1))
-                st_after = os.fstat(f.fileno())
-                stable = len(raw) == expected_len and _fs_stat_sig(st_before) == _fs_stat_sig(st_after)
-                if stable:
-                    win_sha = hashlib.sha256(raw).hexdigest()
-                    stable = verify_open_range_sha256(
-                        f,
-                        read_start,
-                        len(raw),
-                        win_sha,
-                        st_before,
-                        chunk_size=self.cfg.chunk_size,
-                    )
+                    raw = _http_read_bounded(f, limit + 1)
+                    if len(raw) > limit:
+                        raw = raw[:limit]
+                        truncated = True
+                st = os.fstat(f.fileno())
         except OSError as exc:
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
             return
-        try:
-            st_path = target.stat()
-        except OSError:
-            st_path = None
-        if not stable or st_path is None or _fs_stat_sig(st_path) != _fs_stat_sig(st_before):
-            self.send_json(
-                {"ok": False, "code": "file_changed", "error": "file changed while loading preview; please retry"},
-                HTTPStatus.CONFLICT,
-                head_only=head_only,
-            )
-            return
-        st = st_after
 
         check_raw = raw
         if truncated and tail_mode and not snippet_mode:

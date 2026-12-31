@@ -1487,7 +1487,8 @@ class E2EViewsDndTests(E2EBaseCase):
         self.assertTrue((aside / "parent_back_old" / "child_b" / "bb.txt").is_file())
         self.assertFalse((root / "parent_back" / "bb.txt").exists())
 
-        # Coarse-timestamp > 2 MiB UI preflight fetches /_tfb/api/checksum before Rename & Delete
+        # v2.3.1: Coarse-timestamp > 2 MiB UI does NOT force /_tfb/api/checksum pre-hashing before Rename & Delete;
+        # it submits the 6-colon metadata expected_rev directly.
         def _flag_coarse(route) -> None:
             resp = route.fetch()
             data = json.loads(resp.text())
@@ -1510,19 +1511,19 @@ class E2EViewsDndTests(E2EBaseCase):
             self._wait_ready(page)
             _open_row_action("big_coarse.bin", "Rename")
             page.wait_for_selector("#prompt-dialog[open]")
-            self.assertTrue(any("big_coarse.bin" in u for u in checksum_reqs), f"checksum_reqs={checksum_reqs}")
+            self.assertEqual(checksum_reqs, [], f"unexpected /checksum pre-hash: {checksum_reqs}")
             page.fill("#prompt-input", "big_coarse_renamed.bin")
             with page.expect_response(lambda r: "/_tfb/api/rename" in r.url) as rn_resp:
                 page.click("#prompt-submit-btn")
             self.assertEqual(rn_resp.value.status, 200)
             rn_body = json.loads(rn_resp.value.request.post_data or "{}")
-            self.assertEqual(str(rn_body.get("expected_rev", "")).count(":"), 7, rn_body)
+            self.assertEqual(str(rn_body.get("expected_rev", "")).count(":"), 6, rn_body)
 
             page.wait_for_selector('tr[data-path="/big_coarse_renamed.bin"]')
             checksum_reqs.clear()
             _open_row_action("big_coarse_renamed.bin", "Delete")
             page.wait_for_selector("#confirm-dialog[open]")
-            self.assertTrue(any("big_coarse_renamed.bin" in u for u in checksum_reqs), f"checksum_reqs={checksum_reqs}")
+            self.assertEqual(checksum_reqs, [], f"unexpected /checksum pre-hash: {checksum_reqs}")
             page.click("#confirm-cancel-btn")
         finally:
             page.unroute("**/_tfb/api/list*", _flag_coarse)
@@ -1578,7 +1579,7 @@ class E2EViewsDndTests(E2EBaseCase):
         page.wait_for_selector("#confirm-dialog", state="hidden")
         page.click("#bulk-clear-btn")
 
-        # 3. File replaced by dir with child (C05) + post-409 auto-deselect prevents retry retargeting.
+        # 3. File replaced by dir with child (C05) + post-409 Force dialog cancel + auto-deselect prevents retry retargeting.
         page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
         page.locator('tr[data-path="/c05_file.txt"] input[type="checkbox"]').check()
         (root / "c05_file.txt").rename(aside / "c05_orig.txt")
@@ -1589,6 +1590,11 @@ class E2EViewsDndTests(E2EBaseCase):
         with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as del_resp:
             page.click("#confirm-submit-btn")
         self.assertEqual(del_resp.value.status, 409)
+        page.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
         page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
         self.assertTrue((root / "c05_file.txt" / "child.txt").exists())
         self.assertFalse(page.locator('tr[data-path="/c05_file.txt"] input[type="checkbox"]').is_checked())
@@ -1630,28 +1636,45 @@ class E2EViewsDndTests(E2EBaseCase):
         with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as mdel_resp:
             page.click("#confirm-submit-btn")
         self.assertEqual(mdel_resp.value.status, 409)
+        page.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
         self.assertEqual((root / "menu_row.txt").read_bytes(), b"MENU-REPLACED-B!!")
 
-        # 6. Recursive search refresh (via #refresh-btn) deselects replaced deep match.
+        # 6. Recursive search refresh (via #refresh-btn): same-inode edit keeps selection (v2.3.1); inode swap deselects.
         page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
         page.fill("#filter-input", "deep")
         page.locator("#recursive-toggle").check()
         page.wait_for_selector('tr[data-path="/hid_sub/deep.txt"]', timeout=5000)
         page.locator('tr[data-path="/hid_sub/deep.txt"] input[type="checkbox"]').check()
-        (root / "hid_sub" / "deep.txt").write_bytes(b"DEEP-MODIFIED!!!!")
+        (root / "hid_sub" / "deep.txt").write_bytes(b"DEEP-SAME-INODE-APPEND!!")
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url):
+            page.click("#refresh-btn")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.locator('tr[data-path="/hid_sub/deep.txt"] input[type="checkbox"]').is_checked())
+        (root / "hid_sub" / "deep.txt").rename(aside / "deep_orig.txt")
+        (root / "hid_sub" / "deep.txt").write_bytes(b"DEEP-NEW-INODE!!!")
         with page.expect_response(lambda r: "/_tfb/api/search" in r.url):
             page.click("#refresh-btn")
         page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
         self.assertFalse(page.locator('tr[data-path="/hid_sub/deep.txt"] input[type="checkbox"]').is_checked())
 
-        # 7. Hidden-by-filter row replacement deselects on refresh (via #refresh-btn); 360px mobile & Dark & reduced-motion check.
+        # 7. Hidden-by-filter row: same-inode edit keeps selection (v2.3.1); inode swap deselects on refresh.
         page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
         page.locator("#recursive-toggle").uncheck()
         page.fill("#filter-input", "")
         page.wait_for_selector('tr[data-path="/unchanged.txt"]', timeout=5000)
         page.locator('tr[data-path="/unchanged.txt"] input[type="checkbox"]').check()
         page.fill("#filter-input", "menu_row")
-        (root / "unchanged.txt").write_bytes(b"UNCHANGED-SWAPPED")
+        (root / "unchanged.txt").write_bytes(b"UNCHANGED-SAME-INODE-MOD")
+        with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
+            page.click("#refresh-btn")
+        self._wait_raf(page, 2)
+        self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
+        (root / "unchanged.txt").rename(aside / "unchanged_orig.txt")
+        (root / "unchanged.txt").write_bytes(b"UNCHANGED-NEW-INO")
         with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
             page.click("#refresh-btn")
         page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
@@ -1665,18 +1688,15 @@ class E2EViewsDndTests(E2EBaseCase):
         self.assertFalse(overflow, "360px dark mobile view must have zero horizontal overflow")
 
     def test_v230_d01_coarse_continuity_sha_disclosure_dnd_and_forged_prefix_refusal(self) -> None:
-        import hashlib
         import json
 
         root = self._make_temp_dir()
         aside = self._make_temp_dir()
         big_a = b"A" * (2 * 1024 * 1024 + 1)
         big_b = b"B" * (2 * 1024 * 1024 + 1)
-        sha_big_a = hashlib.sha256(big_a).hexdigest()
         (root / "c_big.bin").write_bytes(big_a)
         (root / "c_swap.bin").write_bytes(big_a)
         (root / "c_dnd.bin").write_bytes(big_a)
-        (root / "c_post_confirm.bin").write_bytes(big_a)
         (root / "m_17.bin").write_bytes(b"S" * 17)
         (root / "m_2m.bin").write_bytes(b"M" * (2 * 1024 * 1024))
         (root / "m_2m1.bin").write_bytes(b"L" * (2 * 1024 * 1024 + 1))
@@ -1695,20 +1715,20 @@ class E2EViewsDndTests(E2EBaseCase):
             hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-encoding", "content-length")}
             route.fulfill(status=resp.status, headers=hdrs, content_type="application/json; charset=utf-8", body=json.dumps(data))
 
+        chk_urls: list[str] = []
+        on_chk = lambda req: chk_urls.append(req.url) if "/_tfb/api/checksum" in req.url else None
+        page.on("request", on_chk)
         page.route("**/_tfb/api/list*", _flag_all_coarse)
         try:
             page.goto(f"{proxy.base_url}/", wait_until="networkidle")
             self._wait_ready(page)
 
-            # 1. Stationary > 2 MiB coarse file Rename & Copy Picker disclose verified SHA-256 digest.
+            # 1. v2.3.1: Stationary > 2 MiB coarse file Rename & Copy Picker open directly with zero /checksum calls.
             page.locator('tr[data-path="/c_big.bin"] .row-btn[aria-haspopup="menu"]').click()
             page.wait_for_selector("#row-menu:not([hidden])")
-            with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url and r.status == 200) as chk_resp:
-                page.locator('#row-menu button:has-text("Rename")').click()
-            self.assertIn("expected_rev=", chk_resp.value.url)
-            self.assertIn("expected_kind=file", chk_resp.value.url)
+            page.locator('#row-menu button:has-text("Rename")').click()
             page.wait_for_selector("#prompt-dialog[open]")
-            self.assertIn(sha_big_a, page.locator("#prompt-hint").text_content() or "")
+            self.assertEqual(chk_urls, [], chk_urls)
             page.click("#prompt-cancel-btn")
             page.wait_for_selector("#prompt-dialog", state="hidden")
 
@@ -1716,22 +1736,30 @@ class E2EViewsDndTests(E2EBaseCase):
             page.wait_for_selector("#row-menu:not([hidden])")
             page.locator('#row-menu button:has-text("Copy...")').click()
             page.wait_for_selector("#picker-dialog[open]")
-            self.assertIn(sha_big_a, page.locator("#picker-notice").text_content() or "")
+            self.assertEqual(chk_urls, [], chk_urls)
             page.click("#picker-cancel-btn")
             page.wait_for_selector("#picker-dialog", state="hidden")
 
-            # 2. Swap A -> B (equal length) BEFORE Delete -> /checksum returns 409 conflict, B stays intact, NO confirm modal opens.
+            # 2. Swap A -> B (different inode) before Delete -> 409 on both normal and Force Delete, B stays intact.
             page.locator('tr[data-path="/c_swap.bin"] input[type="checkbox"]').check()
             (root / "c_swap.bin").rename(aside / "c_swap_old.bin")
             (root / "c_swap.bin").write_bytes(big_b)
-            with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url) as sw_resp:
-                page.click("#bulk-delete-btn")
+            page.click("#bulk-delete-btn")
+            page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
+            with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as sw_resp:
+                page.click("#confirm-submit-btn")
             self.assertEqual(sw_resp.value.status, 409)
-            self.assertFalse(page.locator("#confirm-dialog").evaluate("d => d.open"))
+            page.wait_for_function(
+                "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            )
+            with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as fsw_resp:
+                page.click("#confirm-submit-btn")
+            self.assertEqual(fsw_resp.value.status, 409)
+            page.wait_for_selector("#confirm-dialog", state="hidden")
             self.assertEqual((root / "c_swap.bin").read_bytes(), big_b)
-            page.wait_for_selector('tr[data-path="/c_swap.bin"]', timeout=5000)
+            self.assertEqual(chk_urls, [], chk_urls)
 
-            # 3. DnD on coarse > 2 MiB file MUST open #confirm-dialog with SHA-256 disclosure instead of moving silently.
+            # 3. DnD on coarse > 2 MiB file moves directly using metadata rev without forced /checksum pre-hashing.
             dispatch_js = """([srcSel, dstSel]) => {
                 const src = document.querySelector(srcSel);
                 const dst = document.querySelector(dstSel);
@@ -1741,72 +1769,83 @@ class E2EViewsDndTests(E2EBaseCase):
                 dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
                 src.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
             }"""
-            page.evaluate(dispatch_js, ['tr[data-path="/c_dnd.bin"]', 'tr[data-drop-dir="/dst"]'])
-            page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
-            self.assertIn(sha_big_a, page.locator("#confirm-hint").text_content() or "")
-            page.click("#confirm-cancel-btn")
-            page.wait_for_selector("#confirm-dialog", state="hidden")
-            self.assertTrue((root / "c_dnd.bin").exists())
-            self.assertFalse((root / "dst" / "c_dnd.bin").exists())
+            with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as dnd_resp:
+                page.evaluate(dispatch_js, ['tr[data-path="/c_dnd.bin"]', 'tr[data-drop-dir="/dst"]'])
+            self.assertEqual(dnd_resp.value.status, 200)
+            self.assertEqual(chk_urls, [], chk_urls)
+            self.assertTrue((root / "dst" / "c_dnd.bin").exists())
+            self.assertFalse((root / "c_dnd.bin").exists())
 
-            # 4. Post-confirm swap after SHA disclosure -> Delete returns 409 and B stays intact.
-            page.locator('tr[data-path="/c_post_confirm.bin"] .row-btn[aria-haspopup="menu"]').click()
-            page.wait_for_selector("#row-menu:not([hidden])")
-            with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url and r.status == 200):
-                page.locator('#row-menu button:has-text("Delete")').click()
+            # 4. Mixed-size batch (17 B, 2,097,152 B, 2,097,153 B): zero /checksum calls; post-confirm swap aborts whole batch.
+            page.locator('tr[data-path="/m_17.bin"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/m_2m.bin"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/m_2m1.bin"] input[type="checkbox"]').check()
+            page.click("#bulk-delete-btn")
             page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
-            self.assertIn(sha_big_a, page.locator("#confirm-hint").text_content() or "")
-            (root / "c_post_confirm.bin").rename(aside / "c_post_confirm_old.bin")
-            (root / "c_post_confirm.bin").write_bytes(big_b)
-            with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as pc_resp:
+            self.assertEqual(chk_urls, [], chk_urls)
+            (root / "m_2m1.bin").rename(aside / "m_2m1_old.bin")
+            (root / "m_2m1.bin").write_bytes(big_b)
+            with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as mb_resp:
                 page.click("#confirm-submit-btn")
-            self.assertEqual(pc_resp.value.status, 409)
-            self.assertEqual((root / "c_post_confirm.bin").read_bytes(), big_b)
+            self.assertEqual(mb_resp.value.status, 409)
+            page.wait_for_function(
+                "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            )
+            with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
+                page.click("#confirm-cancel-btn")
             page.wait_for_selector("#confirm-dialog", state="hidden")
-
-            # 5. Mixed-size batch (17 B, 2,097,152 B, 2,097,153 B): only > 2 MiB calls /checksum; post-confirm swap aborts whole batch.
-            chk_urls: list[str] = []
-            on_chk = lambda req: chk_urls.append(req.url) if "/_tfb/api/checksum" in req.url else None
-            page.on("request", on_chk)
-            try:
-                page.locator('tr[data-path="/m_17.bin"] input[type="checkbox"]').check()
-                page.locator('tr[data-path="/m_2m.bin"] input[type="checkbox"]').check()
-                page.locator('tr[data-path="/m_2m1.bin"] input[type="checkbox"]').check()
-                with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url and "m_2m1.bin" in r.url and r.status == 200):
-                    page.click("#bulk-delete-btn")
-                page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
-                self.assertTrue(any("m_2m1.bin" in u for u in chk_urls), chk_urls)
-                self.assertFalse(any("m_17.bin" in u or "m_2m.bin" in u for u in chk_urls), chk_urls)
-                (root / "m_2m1.bin").rename(aside / "m_2m1_old.bin")
-                (root / "m_2m1.bin").write_bytes(big_b)
-                with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as mb_resp:
-                    page.click("#confirm-submit-btn")
-                self.assertEqual(mb_resp.value.status, 409)
-                self.assertTrue((root / "m_17.bin").exists())
-                self.assertTrue((root / "m_2m.bin").exists())
-                self.assertEqual((root / "m_2m1.bin").read_bytes(), big_b)
-            finally:
-                page.remove_listener("request", on_chk)
-
-            # 6. Forged checksum prefix mismatch from proxy MUST be refused by frontend before opening confirmation dialog.
-            page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
-
-            def _forge_prefix(method, target, req_body, status, resp_body):
-                if "/_tfb/api/checksum" in target and status == 200:
-                    data = json.loads(resp_body.decode("utf-8"))
-                    data["rev"] = "v1:file:dead:beef:1:2:3:" + ("f" * 64)
-                    return {"action": "replace", "status": 200, "body": json.dumps(data).encode("utf-8"), "content_type": "application/json"}
-                return None
-
-            proxy.add_rule("GET", "/_tfb/api/checksum", hook=_forge_prefix)
-            page.locator('tr[data-path="/c_big.bin"] .row-btn[aria-haspopup="menu"]').click()
-            page.wait_for_selector("#row-menu:not([hidden])")
-            page.locator('#row-menu button:has-text("Delete")').click()
-            page.wait_for_selector('#toast-container .toast:has-text("changed during coarse-timestamp verification")', timeout=5000)
-            self.assertFalse(page.locator("#confirm-dialog").evaluate("d => d.open"))
-            self.assertTrue((root / "c_big.bin").exists())
+            self.assertTrue((root / "m_17.bin").exists())
+            self.assertTrue((root / "m_2m.bin").exists())
+            self.assertEqual((root / "m_2m1.bin").read_bytes(), big_b)
         finally:
-            page.unroute("**/_tfb/api/list*", _flag_all_coarse)
+            page.remove_listener("request", on_chk)
+            page.unroute_all(behavior="ignoreErrors")
+
+    def test_v231_e2e_live_file_force_delete_and_inode_stable_selection(self) -> None:
+        root = self._make_temp_dir()
+        live = root / "live_app.log"
+        live.write_text("boot\n", encoding="utf-8")
+        stay = root / "stay.log"
+        stay.write_text("v1\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Same-inode append + refresh keeps checkbox selected with zero Deselected toast.
+        page.locator('tr[data-path="/stay.log"] input[type="checkbox"]').check()
+        with stay.open("a", encoding="utf-8") as fh:
+            fh.write("v2-same-inode-appended-line\n")
+        with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
+            page.click("#refresh-btn")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.locator('tr[data-path="/stay.log"] input[type="checkbox"]').is_checked())
+        self.assertNotIn("Deselected", page.locator("#toast-container").text_content() or "")
+        page.click("#bulk-clear-btn")
+
+        # 2. Active log grows after Delete confirm opens -> 409 opens Force Delete dialog -> Force Delete succeeds (200).
+        page.locator('tr[data-path="/live_app.log"] .row-btn[aria-haspopup="menu"]').click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Delete")').click()
+        page.wait_for_selector("#confirm-dialog[open]")
+        with live.open("a", encoding="utf-8") as fh:
+            fh.write("new-live-log-entry-during-confirm\n")
+        with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as del1:
+            page.click("#confirm-submit-btn")
+        self.assertEqual(del1.value.status, 409)
+        page.wait_for_function(
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+        )
+        self.assertIn("Force Delete", page.locator("#confirm-submit-btn").text_content() or "")
+        with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as del2:
+            page.click("#confirm-submit-btn")
+        self.assertEqual(del2.value.status, 200)
+        del2_body = json.loads(del2.value.request.post_data or "{}")
+        self.assertTrue(del2_body.get("force"), del2_body)
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        page.wait_for_function("() => !document.querySelector('tr[data-path=\"/live_app.log\"]')")
+        self.assertFalse(live.exists())
 
 
 

@@ -1104,7 +1104,8 @@ class TransferAndArchiveTests(ServerCase):
             time.sleep(0.02)
             self.assertEqual(self.server.active_transfers, 0, label)
 
-        # 3. Mid-stream shrink AND growth abort loud on both stream_zip_archive and stream_tar_archive
+        # 3. v2.3.1 single-pass best-effort streaming: shrink and grow complete cleanly with chunked 0 terminator
+        # and produce valid readable ZIP/TAR archives capped at opened st_size (TAR zero-pads early EOF).
         mut_file = self.root / "mut.bin"
         mut_file.write_bytes(b"M" * 4096)
 
@@ -1135,9 +1136,84 @@ class TransferAndArchiveTests(ServerCase):
             for fmt_label, fn in (("zip", BUNDLE.stream_zip_archive), ("tar", BUNDLE.stream_tar_archive)):
                 sink = io.BytesIO()
                 with mock.patch.object(Path, "open", _open_shift):
-                    with self.assertRaises(OSError, msg=f"{fmt_label}-{shift_label}"):
-                        fn(sink, self.root, [mut_file], chunk_size=1024)
-                self.assertFalse(sink.getvalue().endswith(b"0\r\n\r\n"), f"{fmt_label}-{shift_label}")
+                    fn(sink, self.root, [mut_file], chunk_size=1024)
+                raw = sink.getvalue()
+                self.assertTrue(raw.endswith(b"0\r\n\r\n"), f"{fmt_label}-{shift_label}")
+                decoded, saw_zero = self._decode_chunked_lenient(raw)
+                self.assertTrue(saw_zero, f"{fmt_label}-{shift_label}")
+                if fmt_label == "zip":
+                    with zipfile.ZipFile(io.BytesIO(decoded), "r") as zf:
+                        data = zf.read("mut.bin")
+                    expected = b"M" * 2048 if shift_label == "shrink" else b"M" * 4096
+                    self.assertEqual(data, expected, f"{fmt_label}-{shift_label}")
+                else:
+                    with tarfile.open(fileobj=io.BytesIO(decoded), mode="r:") as tf:
+                        mem = tf.extractfile("mut.bin")
+                        assert mem is not None
+                        data = mem.read()
+                    expected = (b"M" * 2048 + b"\x00" * 2048) if shift_label == "shrink" else b"M" * 4096
+                    self.assertEqual(data, expected, f"{fmt_label}-{shift_label}")
+
+    def test_v231_live_growing_log_best_effort_download_and_archive_vs_strict_if_match(self) -> None:
+        import random
+
+        log_f = self.root / "growing.log"
+        base_size = 8 * 1024 * 1024
+        base_payload = random.Random(231).randbytes(base_size)
+        append_payload = b"APPENDED-LOG-LINE\n" * 4096
+
+        def _append_log() -> None:
+            with log_f.open("ab") as fh:
+                fh.write(append_payload)
+                fh.flush()
+
+        # 1. Unconditional download + Range complete cleanly while log grows mid-stream
+        for label, extra_hdr in (("full", ""), ("range", "Range: bytes=524288-\r\n")):
+            log_f.write_bytes(base_payload)
+            req = (
+                f"GET /_tfb/download/growing.log HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                f"{extra_hdr}"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st, hdrs, body, triggered = self._raw_stream_and_trigger(req, 256 * 1024, _append_log)
+            self.assertEqual(st, 206 if extra_hdr else 200, label)
+            self.assertTrue(triggered, label)
+            self.assertEqual(len(body), int(hdrs["content-length"]), label)
+
+        # 2. ZIP and TAR archives complete cleanly while log grows mid-stream (capped at opened base_size)
+        for fmt, comp in (("zip", 0), ("tar", 0), ("tar", 1)):
+            log_f.write_bytes(base_payload)
+            req = (
+                f"GET /_tfb/archive/growing.log?format={fmt}&compress={comp} HTTP/1.1\r\n"
+                f"Host: {self.host}:{self.port}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            st, _hdrs, raw_body, triggered = self._raw_stream_and_trigger(req, 256 * 1024, _append_log)
+            self.assertEqual(st, 200, (fmt, comp))
+            self.assertTrue(triggered, (fmt, comp))
+            decoded, saw_zero = self._decode_chunked_lenient(raw_body)
+            self.assertTrue(saw_zero, (fmt, comp))
+            if fmt == "zip":
+                with zipfile.ZipFile(io.BytesIO(decoded), "r") as zf:
+                    self.assertEqual(len(zf.read("growing.log")), base_size)
+            else:
+                with tarfile.open(fileobj=io.BytesIO(decoded), mode="r:gz" if comp else "r:") as tf:
+                    mem = tf.extractfile("growing.log")
+                    assert mem is not None
+                    self.assertEqual(len(mem.read()), base_size)
+
+        # 3. Explicit If-Match remains strictly enforced (412 after growth on small strong-ETag file)
+        small_log = self.root / "small_growing.log"
+        small_log.write_bytes(b"start\n")
+        st_hd, h_hd, _ = self.request("HEAD", "/_tfb/download/small_growing.log")
+        self.assertEqual(st_hd, 200)
+        etag = h_hd.get("etag", "")
+        self.assertTrue(etag.startswith('"'), etag)
+        with small_log.open("ab") as fh:
+            fh.write(b"more\n")
+        st_im, _h_im, _ = self.request("GET", "/_tfb/download/small_growing.log", headers={"If-Match": etag})
+        self.assertEqual(st_im, 412)
 
     def test_v224_wave2_upload_dir_results_path_conflict_partial_error_and_skip_watchdog(self) -> None:
         import time
@@ -2151,19 +2227,18 @@ class TransferAndArchiveTests(ServerCase):
             self.assertTrue(triggered, f"rewrite did not trigger for {(fmt, comp)}")
             self.assertEqual(hdrs.get("transfer-encoding", "").lower(), "chunked")
             decoded, saw_zero = self._decode_chunked_lenient(raw_body)
-            self.assertFalse(saw_zero, f"A07 {(fmt, comp)}: server emitted chunked 0 terminator after mid-stream rewrite")
+            self.assertTrue(saw_zero, f"A07 {(fmt, comp)}: v2.3.1 best-effort archive should emit chunked 0 terminator")
             if fmt == "zip":
-                with self.assertRaises(zipfile.BadZipFile, msg=f"A07 {(fmt, comp)}: invalid archive must fail ZipFile"):
-                    with zipfile.ZipFile(io.BytesIO(decoded), "r") as zf:
-                        zf.read("live.bin")
+                with zipfile.ZipFile(io.BytesIO(decoded), "r") as zf:
+                    self.assertEqual(len(zf.read("live.bin")), size_16m, (fmt, comp))
             else:
                 mode = "r:gz" if comp else "r:"
-                with self.assertRaises((tarfile.ReadError, EOFError, OSError), msg=f"A07 {(fmt, comp)}: invalid TAR must fail"):
-                    with tarfile.open(fileobj=io.BytesIO(decoded), mode=mode) as tf:
-                        for m in tf.getmembers():
-                            tf.extractfile(m).read()
+                with tarfile.open(fileobj=io.BytesIO(decoded), mode=mode) as tf:
+                    mem = tf.extractfile("live.bin")
+                    assert mem is not None
+                    self.assertEqual(len(mem.read()), size_16m, (fmt, comp))
 
-        # 3. Atomic pathname replacement during streaming ZIP and TAR
+        # 3. Atomic pathname replacement during streaming ZIP and TAR preserves open-fd delivery (v2.3.1 best-effort)
         tmp_b = self.root / "replace_src.bin"
         for fmt in ("zip", "tar"):
             live_p.write_bytes(data_a)
@@ -2180,8 +2255,16 @@ class TransferAndArchiveTests(ServerCase):
             st, _hdrs, raw_body, triggered = self._raw_stream_and_trigger(req, 256 * 1024, _atomic_replace)
             self.assertEqual(st, 200, fmt)
             self.assertTrue(triggered, fmt)
-            _decoded, saw_zero = self._decode_chunked_lenient(raw_body)
-            self.assertFalse(saw_zero, f"A07 atomic replace {fmt}: expected aborted stream without 0 terminator")
+            decoded, saw_zero = self._decode_chunked_lenient(raw_body)
+            self.assertTrue(saw_zero, f"A07 atomic replace {fmt}: expected clean best-effort completion")
+            if fmt == "zip":
+                with zipfile.ZipFile(io.BytesIO(decoded), "r") as zf:
+                    self.assertEqual(zf.read("live.bin"), data_a)
+            else:
+                with tarfile.open(fileobj=io.BytesIO(decoded), mode="r:") as tf:
+                    mem = tf.extractfile("live.bin")
+                    assert mem is not None
+                    self.assertEqual(mem.read(), data_a)
 
         # 4. Preflight-to-open drift aborts via _archive_open_check
         drift_p = self.root / "drift.bin"
@@ -2252,7 +2335,7 @@ class TransferAndArchiveTests(ServerCase):
             expected_len = int(hdrs["content-length"])
             self.assertEqual(st, 206 if extra_hdr else 200, label)
             self.assertTrue(triggered, label)
-            self.assertLess(len(raw_body), expected_len, f"A08 {label}: server delivered full Content-Length after mid-stream rewrite")
+            self.assertEqual(len(raw_body), expected_len, f"A08 {label}: v2.3.1 best-effort unconditional download should complete full Content-Length")
 
         # 2. <= 2 MiB (512 KiB): pinned If-Match & If-Range in-memory snapshot survives concurrent rewrite
         small_a = data_a[: 512 * 1024]
@@ -2640,7 +2723,7 @@ class TransferAndArchiveTests(ServerCase):
                 BUNDLE.unregister_staging_path(mix_st, mino)
                 mix_st.unlink(missing_ok=True)
 
-            # Live 16 MiB rewrite during archive aborts without chunked 0 terminator
+            # v2.3.1 best-effort archive completes cleanly with chunked 0 terminator during live 16 MiB rewrite
             size_16m = 16 * 1024 * 1024
             data_a = hashlib.sha256(b"CA").digest() * (size_16m // 32)
             data_b = hashlib.sha256(b"CB").digest() * (size_16m // 32)
@@ -2661,8 +2744,10 @@ class TransferAndArchiveTests(ServerCase):
             st_l, _hl, raw_l, trig_l = self._raw_stream_and_trigger(req_l, 256 * 1024, _rw)
             self.assertEqual(st_l, 200)
             self.assertTrue(trig_l)
-            _dec, saw_zero = self._decode_chunked_lenient(raw_l)
-            self.assertFalse(saw_zero)
+            dec_l, saw_zero = self._decode_chunked_lenient(raw_l)
+            self.assertTrue(saw_zero)
+            with zipfile.ZipFile(io.BytesIO(dec_l), "r") as zf_l:
+                self.assertEqual(len(zf_l.read("comb_live.bin")), size_16m)
 
             # Finish paused upload; expect clean rejection (409 dest_changed) and zero staging residue
             up_sock.sendall(second_half)
@@ -2767,7 +2852,8 @@ class TransferAndArchiveTests(ServerCase):
             self.assertEqual(len(body_r), int(hdrs_r["content-length"]), label)
             self.assertEqual(body_r, expected_bytes, label)
 
-        # Subtest B: Unmodified-server st_ctime_ns change WITHOUT st_nlink decrease MUST still abort
+        # Subtest B: v2.3.1 unconditional download runs single-pass best-effort and completes full Content-Length
+        # even when st_ctime_ns changes mid-stream (strict vstat coherence remains enforced in Subtest C & If-Match).
         ct_p = self.root / "ctime_only.bin"
         ct_p.write_bytes(data_a)
         orig_ct_st = ct_p.stat()
@@ -2798,7 +2884,7 @@ class TransferAndArchiveTests(ServerCase):
         self.assertNotEqual(after_ct_st.st_ctime_ns, orig_ct_st.st_ctime_ns)
         self.assertEqual(st_ct, 200)
         self.assertTrue(trig_ct)
-        self.assertLess(len(body_ct), int(hdrs_ct["content-length"]))
+        self.assertEqual(len(body_ct), int(hdrs_ct["content-length"]))
 
         # Subtest C: Deterministic _stream_open_file() vstat() state machine boundaries
         class _DummyHandler:
@@ -3077,7 +3163,8 @@ class TransferAndArchiveTests(ServerCase):
                         return None
                 return None
 
-            # 1. Overlapped in-place AA -> BA -> BB across download, Range, GET/POST ZIP, TAR, TAR.GZ MUST NEVER complete with AB!
+            # 1. v2.3.1 best-effort unconditional download, Range, GET/POST ZIP, TAR, TAR.GZ complete cleanly
+            # with valid output and exact opened size_12m even under concurrent in-place writes.
             cases = [
                 ("dl", f"{origin}/_tfb/download/marker12.bin", None, []),
                 ("range", f"{origin}/_tfb/download/marker12.bin", None, ["Range: bytes=0-"]),
@@ -3089,11 +3176,9 @@ class TransferAndArchiveTests(ServerCase):
             for mode, url, pjson, eh in cases:
                 rc, out_f, wrote = _run_curl_overlap(mode, url, pjson, eh)
                 self.assertTrue(wrote, f"{mode}: overlap writer never triggered")
-                if rc == 0:
-                    got_sha = _extract_member_sha(mode, out_f)
-                    self.assertIsNotNone(got_sha, f"{mode}: exit 0 produced unreadable archive")
-                    self.assertNotEqual(got_sha, refs["AB"], f"{mode}: completed with impossible AB mixture!")
-                    self.assertIn(got_sha, valid_shas, f"{mode}: unexpected digest {got_sha}")
+                self.assertEqual(rc, 0, f"{mode}: best-effort stream should exit 0")
+                got_sha = _extract_member_sha(mode, out_f)
+                self.assertIsNotNone(got_sha, f"{mode}: exit 0 produced unreadable archive")
 
             # 2. Positive controls: stable download/ZIP/TAR/TAR.GZ return exit 0 + AA; atomic pathname replacement returns exit 0 + AA.
             target.write_bytes(state_aa)
