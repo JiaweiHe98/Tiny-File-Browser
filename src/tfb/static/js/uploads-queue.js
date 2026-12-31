@@ -153,8 +153,8 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 if (item.kind === "dir") {
                     const foundDir = entries.find((e) => e.kind === "dir" && e.name === base);
                     item.right.textContent = foundDir
-                        ? "Outcome uncertain (folder on server)"
-                        : "Outcome uncertain (not found on server)";
+                        ? "Saved on server"
+                        : "Not saved";
                 } else {
                     const dot = base.lastIndexOf(".");
                     const stem = dot > 0 ? base.slice(0, dot) : base;
@@ -165,16 +165,16 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                     const renamedAny = renamedNew || entries.find((e) => e.kind === "file" && renRe.test(e.name) && e.size === item.size);
                     if (renamedNew || (renamedAny && item.conflict === "rename" && knownPre && knownPre.has(base))) {
                         item.left.title = _joinRel(parentDir, renamedAny.name);
-                        item.right.textContent = `Outcome uncertain (on server as ${renamedAny.name})`;
+                        item.right.textContent = `Saved as ${renamedAny.name}`;
                     } else if (exact) {
                         item.right.textContent = (item.conflict === "rename" && knownPre && knownPre.has(base))
-                            ? "Outcome uncertain (existing file on server)"
-                            : `Outcome uncertain (on server: ${exact.name})`;
+                            ? "Not saved"
+                            : "Saved on server";
                     } else if (renamedAny) {
                         item.left.title = _joinRel(parentDir, renamedAny.name);
-                        item.right.textContent = `Outcome uncertain (on server as ${renamedAny.name})`;
+                        item.right.textContent = `Saved as ${renamedAny.name}`;
                     } else {
-                        item.right.textContent = "Outcome uncertain (not found on server)";
+                        item.right.textContent = "Not saved";
                     }
                 }
                 item.right.className = "status-skip";
@@ -318,8 +318,8 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                         unknownCount += dirRows.length;
                         reconcileTargetDirs.add(currentBatch.targetDir);
                         const label = err.name === "AbortError"
-                            ? "Outcome uncertain"
-                            : (err.uncertain ? "Outcome uncertain (invalid response)" : "Outcome uncertain (connection lost)");
+                            ? "Interrupted"
+                            : "Connection lost \u2014 check folder";
                         for (const row of dirRows) {
                             row.right.textContent = label;
                             row.right.className = "status-skip";
@@ -336,7 +336,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 }
             } else if (dirRows.length && state.uploadCanceled) {
                 for (const row of dirRows) {
-                    row.right.textContent = "Canceled (not sent)";
+                    row.right.textContent = "Canceled";
                     row.right.className = "status-skip";
                 }
             }
@@ -344,7 +344,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
             let nextIndex = 0;
             const uploadOne = (entryObj) => new Promise((resolve) => {
                 if (state.uploadCanceled) {
-                    entryObj.right.textContent = "Canceled (not sent)";
+                    entryObj.right.textContent = "Canceled";
                     entryObj.right.className = "status-skip";
                     completedFiles += 1;
                     resolve();
@@ -410,7 +410,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                             right.className = "status-ok";
                         }
                     } else if ((xhr.status >= 200 && xhr.status < 300 && (!parsedOk || !data || typeof data.ok !== "boolean")) || xhr.status === 0) {
-                        markUncertain("Outcome uncertain (invalid response)");
+                        markUncertain("Connection lost \u2014 check folder");
                     } else {
                         if (xhr.status === 409 && data && data.code === "dest_changed") {
                             batchDestChanged = true;
@@ -431,9 +431,9 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 xhr.addEventListener("abort", () => {
                     completedFiles += 1;
                     if (startedSending) {
-                        markUncertain("Outcome uncertain");
+                        markUncertain("Interrupted");
                     } else {
-                        right.textContent = "Canceled (not sent)";
+                        right.textContent = "Canceled";
                         right.className = "status-skip";
                     }
                     updateAggregate();
@@ -442,7 +442,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 xhr.addEventListener("error", () => {
                     completedFiles += 1;
                     if (startedSending) {
-                        markUncertain("Outcome uncertain (connection lost)");
+                        markUncertain("Connection lost \u2014 check folder");
                     } else {
                         failedCount += 1;
                         right.textContent = "Network error";
@@ -479,14 +479,14 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 }
                 await Promise.all(workers);
                 for (let i = nextIndex; i < fileEntries.length; i += 1) {
-                    fileEntries[i].right.textContent = "Canceled (not sent)";
+                    fileEntries[i].right.textContent = "Canceled";
                     fileEntries[i].right.className = "status-skip";
                     completedFiles += 1;
                 }
             }
 
             if (overwrittenPaths.length) {
-                invalidateSelectedPaths(overwrittenPaths, "overwritten");
+                invalidateSelectedPaths(overwrittenPaths, "overwritten", { notify: false });
             }
             const curPrefix = state.currentPath === "/" ? "/" : state.currentPath + "/";
             if (
@@ -510,7 +510,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 canceledParts.push(`${createdDirCount} empty folder${createdDirCount === 1 ? "" : "s"}`);
             }
             if (unknownCount > 0) {
-                canceledParts.push(`${unknownCount} outcome uncertain`);
+                canceledParts.push(`${unknownCount} interrupted`);
             }
             el.uploadLabel.textContent = `Upload canceled (${canceledParts.join(", ")})`;
         } else if (sessionFiles === 0 && createdDirCount > 0 && failedCount === 0 && existingDirCount === 0 && unknownCount === 0) {
@@ -526,7 +526,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
             }
             if (existingDirCount > 0) parts.push(`${existingDirCount} existing`);
             if (skippedCount > 0) parts.push(`${skippedCount} skipped`);
-            if (unknownCount > 0) parts.push(`${unknownCount} outcome uncertain`);
+            if (unknownCount > 0) parts.push(`${unknownCount} interrupted`);
             if (failedCount > 0) parts.push(`${failedCount} failed`);
             el.uploadLabel.textContent = parts.join(", ");
             el.uploadProgress.value = 100;

@@ -125,8 +125,8 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
     if (!state.info.read_only) {
         if (accessible) _appendMenuSep();
         _appendMenuButton("Rename", () => renameEntry(pinned));
-        _appendMenuButton("Move...", () => moveOrCopyEntries([pinned.path], "move", [pinned]));
-        _appendMenuButton("Copy...", () => moveOrCopyEntries([pinned.path], "copy", [pinned]));
+        _appendMenuButton("Move to...", () => moveOrCopyEntries([pinned.path], "move", [pinned]));
+        _appendMenuButton("Copy to...", () => moveOrCopyEntries([pinned.path], "copy", [pinned]));
         _appendMenuSep();
         _appendMenuButton("Delete", () => deleteEntries([pinned.path], pinned), "danger");
     }
@@ -164,8 +164,8 @@ function openBulkContextMenu(point, itemEl = null) {
 
     if (!state.info.read_only) {
         _appendMenuSep();
-        _appendMenuButton("Move...", () => moveOrCopyEntries(Array.from(state.selected), "move"));
-        _appendMenuButton("Copy...", () => moveOrCopyEntries(Array.from(state.selected), "copy"));
+        _appendMenuButton("Move to...", () => moveOrCopyEntries(Array.from(state.selected), "move"));
+        _appendMenuButton("Copy to...", () => moveOrCopyEntries(Array.from(state.selected), "copy"));
         _appendMenuSep();
         _appendMenuButton("Delete", () => deleteEntries(Array.from(state.selected)), "danger");
     }
@@ -247,11 +247,11 @@ function closeAllDropdowns(exceptPanel = null) {
     return closed;
 }
 
-function setConflictPolicy(value, { fromUser = false } = {}) {
+function setConflictPolicy(value) {
     const labels = { rename: "Rename", overwrite: "Overwrite", skip: "Skip" };
     const titles = {
         rename: "Upload conflict policy: Rename keeps existing files and saves uploads with a numbered suffix",
-        overwrite: "Upload conflict policy: Overwrite replaces existing file data and extended attributes / resource forks (keeps POSIX permissions)",
+        overwrite: "Upload conflict policy: Overwrite replaces existing files",
         skip: "Upload conflict policy: Skip leaves existing files untouched",
     };
     if (!labels[value]) return;
@@ -272,9 +272,6 @@ function setConflictPolicy(value, { fromUser = false } = {}) {
         }
     }
     lsSet(STORAGE_CONFLICT, value);
-    if (fromUser && value === "overwrite") {
-        toast("Overwrite replaces existing file data and extended attributes / resource forks (keeps POSIX permissions)", "warn");
-    }
 }
 
 function bindDropdownKeyboard(trigger, panel) {
@@ -329,7 +326,7 @@ function initDropdowns() {
         el.conflictPanel.addEventListener("click", (ev) => {
             const option = ev.target.closest("[role='option']");
             if (!option) return;
-            setConflictPolicy(option.dataset.value, { fromUser: true });
+            setConflictPolicy(option.dataset.value);
             closeAllDropdowns();
             el.conflictTrigger.focus();
         });

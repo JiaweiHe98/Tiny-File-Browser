@@ -239,8 +239,7 @@ document.addEventListener("drop", async (ev) => {
                 const expected = {};
                 for (const item of remItems) {
                     if (item.kind || item.rev) {
-                        const verified = await _verifyCoarseFileContinuity(item);
-                        expected[item.path] = { kind: item.kind || "", rev: verified.rev };
+                        expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
                     }
                 }
                 if (Object.keys(expected).length) body.expected = expected;
@@ -265,21 +264,35 @@ document.addEventListener("drop", async (ev) => {
                 }
                 const code = err && err.data && err.data.code;
                 const stillLeft = paths.some((p) => !doneSet.has(p));
+                let canceled = false;
                 if (stillLeft && !copyMode && !extraFlags.force && _isForceableConflict(err)) {
-                    if (await _confirmForceAction("Move", false)) {
+                    const leftItems = pinnedItems.filter((it) => it && !doneSet.has(it.path));
+                    const remName = leftItems.length === 1 ? (leftItems[0].name || "") : "";
+                    if (await _confirmForceAction("Move", false, remName)) {
                         extraFlags.force = true;
                         continue;
                     }
+                    canceled = true;
                 } else if (stillLeft && err && err.status === 409 && code === "secondary_data_unsupported" && !extraFlags.ignore_secondary_data) {
                     if (await _confirmIgnoreSecondaryData(verb, err)) {
                         extraFlags.ignore_secondary_data = true;
                         continue;
                     }
+                    canceled = true;
                 } else if (stillLeft && !copyMode && err && err.status === 409 && code === "hard_link_cross_volume_unsupported" && !extraFlags.break_hard_links) {
                     if (await _confirmBreakCrossVolumeHardLinks(err)) {
                         extraFlags.break_hard_links = true;
                         continue;
                     }
+                    canceled = true;
+                }
+                if (canceled) {
+                    const pastLower = copyMode ? "copied" : "moved";
+                    toast(doneSet.size > 0 ? `${doneSet.size} ${pastLower}; remaining canceled` : `${verb} canceled`);
+                    if (doneSet.size > 0 || (err && err.status === 409 && code === "conflict")) {
+                        await loadDirectory(state.currentPath, { preserveScroll: true });
+                    }
+                    return;
                 }
                 const errMsg = formatApiError(err, "Operation failed");
                 if (doneSet.size || totalPartial) {

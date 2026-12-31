@@ -9,6 +9,7 @@ dialog.modal {
     max-width: 94vw;
     max-height: 90vh;
 }
+.modal:focus { outline: none; }
 dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
 .compact-modal { width: 420px; }
 
@@ -276,15 +277,6 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
 #prompt-hint,
 #confirm-hint { overflow-wrap: anywhere; }
 .confirm-message { margin: 0; overflow-wrap: anywhere; }
-.picker-notice {
-    flex: 0 0 auto;
-    padding: 7px 14px;
-    background: var(--warn-soft);
-    color: var(--warn);
-    font-size: 12px;
-    border-bottom: 1px solid var(--line);
-    overflow-wrap: anywhere;
-}
 .text-input {
     width: 100%;
     padding: 8px 10px;

@@ -6,6 +6,7 @@ let previewExifReqId = 0;
 let previewImgReqId = 0;
 let previewHexReqId = 0;
 let imgResizeObserver = null;
+let imgDragCleanup = null;
 
 const imgState = {
     active: false,
@@ -140,6 +141,10 @@ function teardownImageViewer() {
     if (imgResizeObserver) {
         imgResizeObserver.disconnect();
         imgResizeObserver = null;
+    }
+    if (imgDragCleanup) {
+        imgDragCleanup();
+        imgDragCleanup = null;
     }
     imgState.active = false;
     imgState.dragging = false;
@@ -536,8 +541,41 @@ function mountImagePreview(entry, rawUrl, { openExif = false } = {}) {
         }
     }, { passive: false });
 
+    const cancelDrag = () => {
+        if (!imgState.dragging) return;
+        const pid = imgState.pointerId;
+        imgState.dragging = false;
+        imgState.pointerId = null;
+        stage.classList.remove("is-dragging");
+        if (pid !== null) {
+            try { stage.releasePointerCapture(pid); } catch (_) {}
+        }
+    };
+    const endDrag = (ev) => {
+        if (!imgState.dragging || (ev && ev.pointerId !== imgState.pointerId)) return;
+        const dx = ev ? ev.clientX - imgState.dragStartX : 0;
+        const dy = ev ? ev.clientY - imgState.dragStartY : 0;
+        const wasTouchSwipe = imgState.pointerType === "touch" && imgState.fitMode && Math.abs(dx) >= 60 && Math.abs(dx) > Math.abs(dy) * 1.4;
+        cancelDrag();
+        if (wasTouchSwipe) stepGallery(dx < 0 ? 1 : -1);
+    };
+    const onWinPointerUp = (ev) => {
+        if (imgState.dragging && (ev.pointerId === undefined || ev.pointerId === imgState.pointerId)) {
+            cancelDrag();
+        }
+    };
+    const onWinBlur = () => cancelDrag();
+    window.addEventListener("pointerup", onWinPointerUp);
+    window.addEventListener("blur", onWinBlur);
+    imgDragCleanup = () => {
+        cancelDrag();
+        window.removeEventListener("pointerup", onWinPointerUp);
+        window.removeEventListener("blur", onWinBlur);
+    };
+
     stage.addEventListener("pointerdown", (ev) => {
         if (ev.button !== 0) return;
+        if (imgState.dragging) cancelDrag();
         imgState.dragging = true;
         imgState.pointerId = ev.pointerId;
         imgState.pointerType = ev.pointerType || "mouse";
@@ -550,6 +588,10 @@ function mountImagePreview(entry, rawUrl, { openExif = false } = {}) {
     });
     stage.addEventListener("pointermove", (ev) => {
         if (!imgState.dragging || ev.pointerId !== imgState.pointerId) return;
+        if (imgState.pointerType === "mouse" && (ev.buttons & 1) === 0) {
+            cancelDrag();
+            return;
+        }
         const dx = ev.clientX - imgState.dragStartX;
         const dy = ev.clientY - imgState.dragStartY;
         if (imgState.pointerType === "touch" && imgState.fitMode && Math.abs(dx) > Math.abs(dy)) return;
@@ -558,21 +600,13 @@ function mountImagePreview(entry, rawUrl, { openExif = false } = {}) {
         imgState.fitMode = false;
         _applyImageTransform(false);
     });
-    const endDrag = (ev) => {
-        if (!imgState.dragging || (ev && ev.pointerId !== imgState.pointerId)) return;
-        const dx = ev ? ev.clientX - imgState.dragStartX : 0;
-        const dy = ev ? ev.clientY - imgState.dragStartY : 0;
-        const wasTouchSwipe = imgState.pointerType === "touch" && imgState.fitMode && Math.abs(dx) >= 60 && Math.abs(dx) > Math.abs(dy) * 1.4;
-        imgState.dragging = false;
-        stage.classList.remove("is-dragging");
-        if (ev) {
-            try { stage.releasePointerCapture(ev.pointerId); } catch (_) {}
-        }
-        imgState.pointerId = null;
-        if (wasTouchSwipe) stepGallery(dx < 0 ? 1 : -1);
-    };
     stage.addEventListener("pointerup", endDrag);
-    stage.addEventListener("pointercancel", endDrag);
+    stage.addEventListener("pointercancel", (ev) => {
+        if (!ev || ev.pointerId === undefined || ev.pointerId === imgState.pointerId) cancelDrag();
+    });
+    stage.addEventListener("lostpointercapture", (ev) => {
+        if (!ev || ev.pointerId === undefined || ev.pointerId === imgState.pointerId) cancelDrag();
+    });
 
     stage.addEventListener("dblclick", (ev) => {
         if (imgState.fitMode || Math.abs(imgState.scale - imgState.fitScale) < 0.02) {

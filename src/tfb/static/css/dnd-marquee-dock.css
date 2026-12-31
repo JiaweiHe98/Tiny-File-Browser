@@ -295,4 +295,5 @@ body.marquee-active { user-select: none; }
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+#footer-stats { font-variant-numeric: tabular-nums; }
 #footer-disk { flex: 0 1 auto; }

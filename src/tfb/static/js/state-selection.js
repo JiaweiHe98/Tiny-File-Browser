@@ -170,7 +170,7 @@ function reconcileSelection(freshMap, { fallbackMap = null, notify = true } = {}
     return invalidated;
 }
 
-function invalidateSelectedPaths(paths, reason = "changed") {
+function invalidateSelectedPaths(paths, reason = "changed", { notify = true } = {}) {
     const removed = [];
     const seen = new Set();
     for (const raw of paths || []) {
@@ -184,9 +184,11 @@ function invalidateSelectedPaths(paths, reason = "changed") {
     }
     if (removed.length) {
         syncSelectionDom();
-        const preview = formatNameList(removed, 3);
-        const noun = removed.length === 1 ? "item" : "items";
-        toast(`Selection cleared for ${removed.length} ${reason} ${noun}: ${preview}`, "warn");
+        if (notify) {
+            const preview = formatNameList(removed, 3);
+            const noun = removed.length === 1 ? "item" : "items";
+            toast(`Selection cleared for ${removed.length} ${reason} ${noun}: ${preview}`, "warn");
+        }
     }
     return removed;
 }
@@ -236,7 +238,8 @@ async function recoverDeletedDirectory(missingPath, reqId = null) {
             _renderView();
             updateBulkBar();
             el.tableWrap.scrollTop = 0;
-            _scheduleScroll?.();
+            if (_updateScroll) _updateScroll();
+            else _scheduleScroll?.();
             sendWatch(state.currentPath);
             toast("Folder was moved or removed \u2014 opened " + state.currentPath);
             return data;
@@ -312,7 +315,7 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
                 if (isEditorActive()) {
                     if (state.editorPhase !== "reloading") {
                         el.previewNotice.hidden = false;
-                        el.previewNotice.textContent = "File changed on disk \u2014 save will prompt to resolve conflict.";
+                        el.previewNotice.textContent = "File was modified externally.";
                     }
                 } else {
                     state.previewEntry = freshPreview;
@@ -329,7 +332,8 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
         _renderView();
         updateBulkBar();
         el.tableWrap.scrollTop = preserveScroll ? scrollTop : 0;
-        _scheduleScroll?.();
+        if (_updateScroll) _updateScroll();
+        else _scheduleScroll?.();
         sendWatch(state.currentPath);
         if (keepRecursive) {
             await runRecursiveSearch({ fromRefresh: true });
@@ -609,17 +613,20 @@ function renderFooter(visible) {
         : "0 items";
     if (state.searchTruncated) text += " \u2014 search truncated";
     if (state.searchStale) text += " \u2014 refreshing...";
-    if (state.watchFreshness === "uncertain") text += " \u2014 freshness uncertain (>2,000 items)";
+    if (state.watchFreshness === "uncertain") text += " \u2014 manual refresh (>2,000 items)";
     footerBaseText = text;
     footerTotalCount = visible.length;
-    el.footerStats.textContent = text;
-    el.footerStats.title = text;
     if (state.disk && state.disk.free_human) {
         const diskText = `Disk free: ${state.disk.free_human} / ${state.disk.total_human}`;
         el.footerDisk.textContent = diskText;
         el.footerDisk.title = diskText;
     }
-    _scheduleScroll?.();
+    if (_updateScroll) {
+        _updateScroll();
+    } else {
+        el.footerStats.textContent = text;
+        el.footerStats.title = text;
+    }
 }
 
 function updateBulkBar() {

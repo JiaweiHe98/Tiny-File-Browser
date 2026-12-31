@@ -123,10 +123,10 @@ function _applyPreviewTextNotice(data, tail) {
         el.previewNotice.textContent = `Read-only symlink \u2192 ${data.symlink_target || "target"} (open target directly to edit).`;
     } else if (data.lossy || data.edit_blocked_reason === "lossy_utf8") {
         el.previewNotice.hidden = false;
-        el.previewNotice.textContent = "Invalid UTF-8 bytes detected \u2014 read-only preview to prevent data loss.";
+        el.previewNotice.textContent = "Non-UTF-8 file \u2014 read-only preview.";
     } else if (data.edit_blocked_reason === "mixed_eol") {
         el.previewNotice.hidden = false;
-        el.previewNotice.textContent = "Mixed line endings detected \u2014 read-only to preserve exact terminators.";
+        el.previewNotice.textContent = "Mixed line endings \u2014 read-only preview.";
     } else {
         el.previewNotice.hidden = true;
     }
@@ -276,7 +276,7 @@ async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = 
         if (keepEditor) {
             _setEditorPhase(state.previewSaveInFlight ? "saving" : "editing");
             el.previewNotice.hidden = false;
-            el.previewNotice.textContent = formatApiError(err, "Reload failed") + " \u2014 your draft is preserved. Copy your text or click Save to Save as copy / retry.";
+            el.previewNotice.textContent = formatApiError(err, "Reload failed") + " \u2014 your unsaved changes are still here.";
             toast(formatApiError(err, "Failed to reload latest version"), "error");
             return false;
         }
@@ -515,7 +515,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, i
             if (typedMore) {
                 _setEditorPhase("editing");
                 syncPreviewDirtyBadge();
-                toast("Saved earlier snapshot \u2014 newer edits remain unsaved", "ok");
+                toast("Saved \u2014 you have newer unsaved edits", "ok");
                 loadDirectory(state.currentPath, { preserveScroll: true });
                 return false;
             }
@@ -543,7 +543,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, i
                 const count = (err.data && err.data.hard_link_count) || 2;
                 const ok = await openConfirm({
                     title: "Hard-linked file",
-                    message: `"${entry.name}" has ${count} hard links. Saving will break link sharing so sibling links keep the old content.`,
+                    message: `"${entry.name}" has ${count} hard links. Saving will unlink it so other hard links keep the old content.`,
                     confirmText: "Break link & save",
                     danger: true,
                 });
@@ -628,13 +628,11 @@ async function requestExitPreview(action) {
     if (isPreviewDirty() || state.previewSaveInFlight) {
         const reqSessionId = state.previewSessionId;
         const name = state.previewEntry ? state.previewEntry.name : "file";
-        const inFlightNote = state.previewSaveInFlight
-            ? " A save is still in flight and may already be committed on disk."
-            : "";
+        const inFlightNote = state.previewSaveInFlight ? " A save is still in progress." : "";
         const choice = await openConfirmChoice({
             title: state.previewSaveInFlight ? "Save in progress" : "Unsaved changes",
             message: state.previewSaveInFlight && !isPreviewDirty()
-                ? `A save for "${name}" is still in flight and may already be committed on disk. Close anyway?`
+                ? `Saving "${name}" is still in progress. Close anyway?`
                 : `Save changes to "${name}" before leaving edit mode?${inFlightNote}`,
             confirmText: action === "close" ? "Save & close" : "Save & exit",
             altText: "Discard",

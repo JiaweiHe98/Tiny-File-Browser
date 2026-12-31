@@ -85,7 +85,7 @@
                         </button>
                         <div class="dropdown-panel" id="conflict-panel" role="listbox" aria-label="Upload conflict policy" hidden>
                             <button class="menu-item is-selected" type="button" role="option" data-value="rename" aria-selected="true"><span>Rename</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                            <button class="menu-item is-overwrite-opt" type="button" role="option" data-value="overwrite" aria-selected="false" title="Replaces existing file contents and extended attributes / resource forks (keeps POSIX permissions)"><span class="menu-item-text"><span>Overwrite</span><span class="menu-item-meta">Replaces data &amp; xattrs/forks; keeps mode</span></span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                            <button class="menu-item is-overwrite-opt" type="button" role="option" data-value="overwrite" aria-selected="false" title="Replaces existing files"><span>Overwrite</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
                             <button class="menu-item" type="button" role="option" data-value="skip" aria-selected="false"><span>Skip</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
                         </div>
                     </div>
@@ -118,8 +118,8 @@
                 <div class="bulk-actions">
                     <button class="button compact-btn" id="bulk-zip-btn" type="button"><span><span class="bulk-zip-prefix">Download </span>ZIP</span></button>
                     <button class="button compact-btn" id="bulk-diff-btn" type="button" hidden>Diff</button>
-                    <button class="button compact-btn write-only" id="bulk-move-btn" type="button">Move</button>
-                    <button class="button compact-btn write-only" id="bulk-copy-btn" type="button">Copy</button>
+                    <button class="button compact-btn write-only" id="bulk-move-btn" type="button" title="Move to...">Move</button>
+                    <button class="button compact-btn write-only" id="bulk-copy-btn" type="button" title="Copy to...">Copy</button>
                     <button class="button compact-btn danger write-only" id="bulk-delete-btn" type="button">Delete</button>
                     <button class="button compact-btn" id="bulk-clear-btn" type="button" title="Clear selection (Esc)" aria-label="Clear selection"><span class="bulk-clear-label">Clear</span><span class="bulk-clear-icon" aria-hidden="true">&times;</span></button>
                 </div>
@@ -184,7 +184,7 @@
     </footer>
 
     <!-- Preview / Text Editor Modal -->
-    <dialog id="preview-dialog" class="modal preview-modal">
+    <dialog id="preview-dialog" class="modal preview-modal" tabindex="-1">
         <div class="modal-header">
             <div class="modal-title-group">
                 <div class="preview-title-line">
@@ -270,7 +270,6 @@
             </div>
             <button class="icon-button" id="picker-cancel-x" type="button" aria-label="Close">&times;</button>
         </div>
-        <div id="picker-notice" class="picker-notice" hidden></div>
         <div class="picker-toolbar">
             <div class="address-bar picker-address-bar" id="picker-address-bar">
                 <button class="address-btn back-button" id="picker-up-btn" type="button" disabled title="Up one folder" aria-label="Up one folder">
@@ -307,7 +306,7 @@
     </dialog>
 
     <!-- Online File Diff Dialog -->
-    <dialog id="diff-dialog" class="modal preview-modal diff-modal">
+    <dialog id="diff-dialog" class="modal preview-modal diff-modal" tabindex="-1">
         <div class="modal-header">
             <div class="modal-title-group">
                 <div class="preview-title-line diff-title-line">
@@ -357,7 +356,7 @@
     </dialog>
 
     <!-- Shortcuts Dialog -->
-    <dialog id="help-dialog" class="modal compact-modal">
+    <dialog id="help-dialog" class="modal compact-modal" tabindex="-1">
         <div class="modal-header">
             <strong>Keyboard Shortcuts</strong>
             <button class="icon-button" id="help-close-btn" type="button" aria-label="Close">&times;</button>

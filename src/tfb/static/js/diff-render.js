@@ -85,6 +85,9 @@ function _syncDiffToolbar() {
         el.diffWrapBtn.textContent = diffState.wrap ? "Wrap: On" : "Wrap: Off";
     }
     _setDiffToggle(el.diffWsBtn, diffState.ignoreWs);
+    const disableNav = diffState.loading || diffState.changedHunks.length === 0;
+    if (el.diffPrevBtn) el.diffPrevBtn.disabled = disableNav;
+    if (el.diffNextBtn) el.diffNextBtn.disabled = disableNav;
     const patchReason = _getPatchUiBlockReason(diffState.data);
     if (el.diffCopyPatchBtn) {
         el.diffCopyPatchBtn.disabled = Boolean(patchReason);
@@ -360,6 +363,9 @@ function _updateHunkPosLabel() {
     const total = diffState.changedHunks.length;
     const cur = total > 0 && diffState.activeHunkIdx >= 0 ? diffState.activeHunkIdx + 1 : 0;
     el.diffHunkPos.textContent = `${cur}/${total}`;
+    const disableNav = diffState.loading || total === 0;
+    if (el.diffPrevBtn) el.diffPrevBtn.disabled = disableNav;
+    if (el.diffNextBtn) el.diffNextBtn.disabled = disableNav;
 }
 
 function _jumpToHunk(delta) {
@@ -413,10 +419,14 @@ function _renderNextDiffRows(limit) {
             const td = mkEl("td", "", item.header);
             td.colSpan = colSpan;
             tr.append(td);
-            item.hunkRef.el = tr;
             frag.append(tr);
         } else if (item.kind === "row") {
-            frag.append(..._buildDiffRowEl(item.row, diffState.layout));
+            const rowEls = _buildDiffRowEl(item.row, diffState.layout);
+            if (item.changeRef && rowEls.length) {
+                item.changeRef.el = rowEls[0];
+                rowEls[0].dataset.changeBlock = "1";
+            }
+            frag.append(...rowEls);
         }
     }
     diffState.tbodyEl.append(frag);
@@ -451,10 +461,23 @@ function _renderTextDiff(data) {
     }
     for (const h of hunks) {
         if (h.gap_before) diffState.flatItems.push({ kind: "gap", gap: h.gap_before });
-        const hunkRef = { el: null };
-        if (h.has_changes) diffState.changedHunks.push(hunkRef);
-        diffState.flatItems.push({ kind: "hunk", header: h.header, hasChanges: h.has_changes, hunkRef });
-        for (const r of h.rows || []) diffState.flatItems.push({ kind: "row", row: r });
+        diffState.flatItems.push({ kind: "hunk", header: h.header, hasChanges: h.has_changes });
+        let inChangeBlock = false;
+        for (const r of h.rows || []) {
+            if (r.type !== "eq") {
+                if (!inChangeBlock) {
+                    const changeRef = { el: null };
+                    diffState.changedHunks.push(changeRef);
+                    inChangeBlock = true;
+                    diffState.flatItems.push({ kind: "row", row: r, changeRef });
+                } else {
+                    diffState.flatItems.push({ kind: "row", row: r, changeRef: null });
+                }
+            } else {
+                inChangeBlock = false;
+                diffState.flatItems.push({ kind: "row", row: r, changeRef: null });
+            }
+        }
     }
     if (data.gap_after) diffState.flatItems.push({ kind: "gap", gap: data.gap_after });
 
@@ -517,7 +540,9 @@ function _renderNonTextDiff(data) {
     diffState.tableEl = diffState.tbodyEl = diffState.loadMoreEl = null;
     diffState.flatItems = [];
     diffState.changedHunks = [];
+    diffState.activeHunkIdx = -1;
     if (el.diffMinimap) el.diffMinimap.hidden = true;
+    _updateHunkPosLabel();
 
     const isImage = data.mode === "image";
     const { a, b } = data;
