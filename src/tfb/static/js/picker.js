@@ -466,16 +466,28 @@ async function submitPicker() {
                         await loadDirectory(state.currentPath, { preserveScroll: true });
                         return;
                     } catch (forceErr) {
-                        setPickerStatus(formatApiError(forceErr, "Move failed"), "error");
+                        const fList = forceErr && forceErr.data && forceErr.data.results;
+                        const fSummary = Array.isArray(fList) ? applyBatchResults(fList) : null;
+                        const allDone = new Set([
+                            ...(summary ? summary.completed : []).map((r) => r.source),
+                            ...(fSummary ? fSummary.completed : []).map((r) => r.source),
+                        ]);
+                        const totalDone = allDone.size;
+                        const totalPartial = (summary ? summary.partial.length : 0) + (fSummary ? fSummary.partial.length : 0);
+                        if (totalDone || totalPartial) {
+                            pickerState.paths = pickerState.paths.filter((p) => !allDone.has(p));
+                            pickerState.items = pickerState.items.filter((it) => it && !allDone.has(it.path));
+                            const statusMsg = `${totalDone} done${totalPartial ? ", " + totalPartial + " partial (source kept)" : ""}: ${formatApiError(forceErr, "Operation stopped")}`;
+                            setPickerStatus(statusMsg, "error");
+                        } else {
+                            setPickerStatus(formatApiError(forceErr, "Move failed"), "error");
+                        }
                         updatePickerFooter(true);
                         await loadDirectory(state.currentPath, { preserveScroll: true });
                         return;
                     }
                 }
             }
-            updatePickerFooter(true);
-            await loadDirectory(state.currentPath, { preserveScroll: true });
-            return;
         }
         const errMsg = formatApiError(err, "Operation failed");
         if (summary && (summary.completed.length || summary.partial.length)) {

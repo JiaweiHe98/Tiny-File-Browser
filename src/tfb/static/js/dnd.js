@@ -291,14 +291,20 @@ document.addEventListener("drop", async (ev) => {
                             await loadDirectory(state.currentPath, { preserveScroll: true });
                             return;
                         } catch (forceErr) {
-                            toast(formatApiError(forceErr, "Move failed"), "error");
+                            const fList = forceErr && forceErr.data && forceErr.data.results;
+                            const fSummary = Array.isArray(fList) ? applyBatchResults(fList) : null;
+                            const totalDone = (summary ? summary.completed.length : 0) + (fSummary ? fSummary.completed.length : 0);
+                            const totalPartial = (summary ? summary.partial.length : 0) + (fSummary ? fSummary.partial.length : 0);
+                            if (totalDone || totalPartial) {
+                                toast(`${totalDone} done: ${formatApiError(forceErr, "Operation stopped")}`, "error");
+                            } else {
+                                toast(formatApiError(forceErr, "Move failed"), "error");
+                            }
                             await loadDirectory(state.currentPath, { preserveScroll: true });
                             return;
                         }
                     }
                 }
-                await loadDirectory(state.currentPath, { preserveScroll: true });
-                return;
             }
             const errMsg = formatApiError(err, "Operation failed");
             if (summary && (summary.completed.length || summary.partial.length)) {

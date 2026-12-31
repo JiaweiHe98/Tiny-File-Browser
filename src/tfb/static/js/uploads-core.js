@@ -262,14 +262,19 @@ async function deleteEntries(paths, entryOrLabel) {
                         await loadDirectory(state.currentPath, { preserveScroll: true });
                         return;
                     } catch (forceErr) {
-                        toast(formatApiError(forceErr, "Delete failed"), "error");
+                        const fList = forceErr && forceErr.data && forceErr.data.results;
+                        const fSummary = Array.isArray(fList) ? applyBatchResults(fList) : null;
+                        const totalDeleted = (summary ? summary.completed.length : 0) + (fSummary ? fSummary.completed.length : 0);
+                        if (totalDeleted > 0) {
+                            toast(`${totalDeleted} deleted, ${formatApiError(forceErr, "delete stopped")}`, "error");
+                        } else {
+                            toast(formatApiError(forceErr, "Delete failed"), "error");
+                        }
                         await loadDirectory(state.currentPath, { preserveScroll: true });
                         return;
                     }
                 }
             }
-            await loadDirectory(state.currentPath, { preserveScroll: true });
-            return;
         }
         const errMsg = formatApiError(err, "delete stopped");
         if (summary && summary.completed.length) {

@@ -421,13 +421,15 @@ class _ArchiveBestEffortReader:
         if self._rem <= 0:
             return b""
         want = self._rem if size is None or size < 0 else min(size, self._rem)
-        blk = self._src.read(want)  # type: ignore[attr-defined]
-        if not blk:
-            pad = b"\x00" * want
-            self._rem -= want
-            return pad
-        self._rem -= len(blk)
-        return blk
+        out = bytearray()
+        while len(out) < want:
+            blk = self._src.read(want - len(out))  # type: ignore[attr-defined]
+            if not blk:
+                out.extend(b"\x00" * (want - len(out)))
+                break
+            out.extend(blk)
+        self._rem -= want
+        return bytes(out)
 
 
 def stream_zip_archive(
