@@ -44,6 +44,8 @@ async function loadDiff() {
         if (reqId !== diffReqId) return;
         diffState.loading = false;
         diffState.data = null;
+        _resetDiffRenderState();
+        _updateHunkPosLabel();
         _syncDiffToolbar();
         if (el.diffSummaryBar) el.diffSummaryBar.hidden = true;
         if (el.diffMinimap) el.diffMinimap.hidden = true;
@@ -61,6 +63,8 @@ function openDiff(pathA, pathB) {
     diffState.loading = false;
     diffState.stale = false;
     diffState.data = null;
+    _resetDiffRenderState();
+    _updateHunkPosLabel();
     if (!diffState.userPickedLayout) {
         diffState.layout = window.innerWidth <= 680 ? "unified" : "split";
     }
@@ -99,7 +103,12 @@ if (el.diffDialog) {
         diffReqId += 1;
         setDiffFullscreen(false);
         diffState.userPickedLayout = false;
+        diffState.loading = false;
+        diffState.stale = false;
         diffState.data = null;
+        _resetDiffRenderState();
+        _updateHunkPosLabel();
+        _syncDiffToolbar();
         if (el.diffStaleBanner) el.diffStaleBanner.hidden = true;
         resetButtonFeedback(el.diffCopyPatchBtn);
         el.diffBody.innerHTML = "";
