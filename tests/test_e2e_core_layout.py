@@ -555,3 +555,224 @@ class E2ECoreLayoutTests(E2EBaseCase):
         )
         self.assertEqual(anims["bulk"], "none")
         self.assertEqual(anims["up"], "none")
+
+    def test_v233_issue24_footer_tabular_nums_scroll_clamp_card_overscroll_and_no_flash(self) -> None:
+        root = Path(self._make_temp_dir())
+        fit_only = root / "fit_only"
+        fit_only.mkdir()
+        for i in range(1, 4):
+            (fit_only / f"small_{i}.txt").write_text(f"s{i}\n", encoding="utf-8")
+
+        many = root / "many"
+        many.mkdir()
+        for i in range(1, 36):
+            (many / f"item_{i:02d}.txt").write_text("row\n" * i, encoding="utf-8")
+
+        nearfit = root / "nearfit"
+        nearfit.mkdir()
+        for i in range(1, 16):
+            (nearfit / f"nf_{i:02d}.txt").write_text(f"nearfit {i}\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+
+        # 1. Fit-only folder (1280x800 Light): hides "Showing " in both List & Card modes, tabular-nums enabled.
+        lg = self._open_page(viewport=(1280, 800), color_scheme="light")
+        lg.goto(f"{srv.base_url}/fit_only", wait_until="networkidle")
+        self._wait_ready(lg)
+        self._wait_raf(lg, 3)
+        fvn_light = lg.evaluate("() => getComputedStyle(document.getElementById('footer-stats')).fontVariantNumeric")
+        self.assertIn("tabular-nums", fvn_light)
+        self.assertNotIn("Showing ", lg.locator("#footer-stats").text_content() or "")
+        lg.click("#view-toggle")
+        lg.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(lg, 3)
+        self.assertNotIn("Showing ", lg.locator("#footer-stats").text_content() or "")
+
+        # 2. Scrollable folder (800x400 Light): List Mode zero 1-frame flash on Refresh & clamped overscroll.
+        sm = self._open_page(viewport=(800, 400), color_scheme="light")
+        sm.goto(f"{srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(sm)
+        self._wait_raf(sm, 3)
+        initial_footer = sm.locator("#footer-stats").text_content() or ""
+        self.assertRegex(initial_footer, r"^Showing 1\u2013\d+ of 35 items(?:\s|\(|$)")
+
+        # Attach MutationObserver to catch any transient non-"Showing " flash during refresh or scroll.
+        sm.evaluate(
+            """() => {
+                const el = document.getElementById('footer-stats');
+                window.__footerLog = [el.textContent || ''];
+                window.__footerObs = new MutationObserver(() => {
+                    window.__footerLog.push(el.textContent || '');
+                });
+                window.__footerObs.observe(el, { childList: true, characterData: true, subtree: true });
+            }"""
+        )
+        with sm.expect_response(lambda r: "/_tfb/api/list" in r.url and r.status == 200):
+            sm.click("#refresh-btn")
+        self._wait_raf(sm, 3)
+        refresh_log = sm.evaluate("() => window.__footerLog.slice()")
+        non_empty_refresh = [s for s in refresh_log if s]
+        self.assertGreater(len(non_empty_refresh), 0)
+        for entry_txt in non_empty_refresh:
+            self.assertTrue(entry_txt.startswith("Showing "), f"1-frame footer flash detected on refresh: {refresh_log!r}")
+
+        def _assert_range_valid(text: str, ctx: str) -> tuple[int, int]:
+            m = re.match(r"^Showing (\d+)\u2013(\d+) of 35 items(?:\s|\(|$)", text)
+            self.assertIsNotNone(m, f"{ctx}: unexpected footer {text!r}")
+            assert m is not None
+            lo, hi = int(m.group(1)), int(m.group(2))
+            self.assertGreaterEqual(lo, 1, f"{ctx}: {text!r}")
+            self.assertLessEqual(lo, hi, f"{ctx}: {text!r}")
+            self.assertLessEqual(hi, 35, f"{ctx}: {text!r}")
+            return lo, hi
+
+        # Scroll top -> mid -> bottom -> top
+        sm.evaluate("() => { window.__footerLog = []; }")
+        for target_expr in ("0", "350", "wrap.scrollHeight", "0"):
+            sm.evaluate(f"() => {{ const wrap = document.getElementById('table-wrap'); wrap.scrollTop = {target_expr}; }}")
+            self._wait_raf(sm, 3)
+            _assert_range_valid(sm.locator("#footer-stats").text_content() or "", f"list scroll {target_expr}")
+        scroll_log = sm.evaluate("() => window.__footerLog.slice()")
+        for entry_txt in scroll_log:
+            if entry_txt:
+                _assert_range_valid(entry_txt, "list scroll observer")
+
+        # Simulate elastic negative (-60) and past-max (+60) scrollTop overscroll in List Mode.
+        for label, expr in (("list-neg-overscroll", "-60"), ("list-pos-overscroll", "Math.max(0, wrap.scrollHeight - wrap.clientHeight) + 60")):
+            txt = sm.evaluate(
+                f"""() => {{
+                    const wrap = document.getElementById('table-wrap');
+                    const val = {expr};
+                    wrap.scrollTop = val < 0 ? 0 : Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+                    Object.defineProperty(wrap, 'scrollTop', {{ configurable: true, get: () => val, set: () => {{}} }});
+                    try {{
+                        wrap.dispatchEvent(new Event('scroll'));
+                    }} finally {{
+                        delete wrap.scrollTop;
+                    }}
+                    return null;
+                }}"""
+            )
+            self._wait_raf(sm, 3)
+            txt = sm.locator("#footer-stats").text_content() or ""
+            _assert_range_valid(txt, label)
+
+        # 3. Card Mode: scrollable range stays visible across top/mid/bottom and elastic overscroll, hides when filtered.
+        sm.click("#view-toggle")
+        sm.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(sm, 4)
+        _assert_range_valid(sm.locator("#footer-stats").text_content() or "", "card initial")
+
+        sm.evaluate("() => { window.__footerLog = []; }")
+        for target_expr in ("0", "250", "wrap.scrollHeight", "0"):
+            sm.evaluate(f"() => {{ const wrap = document.getElementById('table-wrap'); wrap.scrollTop = {target_expr}; }}")
+            self._wait_raf(sm, 3)
+            _assert_range_valid(sm.locator("#footer-stats").text_content() or "", f"card scroll {target_expr}")
+        for entry_txt in sm.evaluate("() => window.__footerLog.slice()"):
+            if entry_txt:
+                _assert_range_valid(entry_txt, "card scroll observer")
+
+        for label, expr in (("card-neg-overscroll", "-60"), ("card-pos-overscroll", "Math.max(0, wrap.scrollHeight - wrap.clientHeight) + 60")):
+            sm.evaluate(
+                f"""() => {{
+                    const wrap = document.getElementById('table-wrap');
+                    const val = {expr};
+                    wrap.scrollTop = val < 0 ? 0 : Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+                    Object.defineProperty(wrap, 'scrollTop', {{ configurable: true, get: () => val, set: () => {{}} }});
+                    try {{
+                        wrap.dispatchEvent(new Event('scroll'));
+                    }} finally {{
+                        delete wrap.scrollTop;
+                    }}
+                }}"""
+            )
+            self._wait_raf(sm, 3)
+            _assert_range_valid(sm.locator("#footer-stats").text_content() or "", label)
+
+        # Filter down to 1 item: at 800x400 a single card (39px header + 244px card > 182px wrap) still scrolls,
+        # so "Showing " remains visible; at 1280x800 it fits cleanly and "Showing " hides.
+        sm.evaluate("() => { window.__footerObs.disconnect(); }")
+        sm.fill("#filter-input", "item_01")
+        self._wait_raf(sm, 3)
+        self.assertRegex(sm.locator("#footer-stats").text_content() or "", r"^Showing 1\u20131 of 1 item(?:\s|\(|$)")
+        sm.set_viewport_size({"width": 1280, "height": 800})
+        self._wait_raf(sm, 3)
+        self.assertNotIn("Showing ", sm.locator("#footer-stats").text_content() or "")
+
+        # 3b. Near-fit overflow (0 < sh - ch < itemHeight) in List & Card modes: "Showing " never disappears mid-scroll.
+        def _assert_nearfit_valid(text: str, ctx: str) -> None:
+            m = re.match(r"^Showing (\d+)\u2013(\d+) of 15 items(?:\s|\(|$)", text)
+            self.assertIsNotNone(m, f"{ctx}: unexpected footer {text!r}")
+            assert m is not None
+            lo, hi = int(m.group(1)), int(m.group(2))
+            self.assertGreaterEqual(lo, 1, f"{ctx}: {text!r}")
+            self.assertLessEqual(lo, hi, f"{ctx}: {text!r}")
+            self.assertLessEqual(hi, 15, f"{ctx}: {text!r}")
+
+        nf = self._open_page(viewport=(1000, 900), color_scheme="light")
+        nf.goto(f"{srv.base_url}/nearfit", wait_until="networkidle")
+        self._wait_ready(nf)
+        self._wait_raf(nf, 3)
+
+        list_m = nf.evaluate(
+            """() => {
+                const w = document.getElementById('table-wrap');
+                const t = document.getElementById('file-table');
+                const rowH = document.querySelector('tbody tr').offsetHeight;
+                return { winH: window.innerHeight, ch: w.clientHeight, tableH: Math.ceil(t.getBoundingClientRect().height), rowH };
+            }"""
+        )
+        list_win_h = int((list_m["winH"] - list_m["ch"]) + list_m["tableH"] - int(list_m["rowH"] * 0.65))
+        nf.set_viewport_size({"width": 1000, "height": list_win_h})
+        self._wait_raf(nf, 3)
+        list_info = nf.evaluate(
+            "() => { const w = document.getElementById('table-wrap'); return { maxS: w.scrollHeight - w.clientHeight }; }"
+        )
+        self.assertGreater(list_info["maxS"], 2)
+        self.assertLess(list_info["maxS"], list_m["rowH"])
+        for s in list(range(0, list_info["maxS"] + 1, 2)) + [list_info["maxS"]]:
+            nf.evaluate("(y) => { const w = document.getElementById('table-wrap'); w.scrollTop = y; w.dispatchEvent(new Event('scroll')); }", s)
+            self._wait_raf(nf, 2)
+            _assert_nearfit_valid(nf.locator("#footer-stats").text_content() or "", f"list near-fit scroll={s}")
+
+        nf.click("#view-card-btn")
+        nf.wait_for_selector("#card-grid-view:not([hidden])")
+        nf.set_viewport_size({"width": 1000, "height": 900})
+        self._wait_raf(nf, 3)
+        card_m = nf.evaluate(
+            """() => {
+                const w = document.getElementById('table-wrap');
+                const cardH = document.querySelector('.file-card').offsetHeight;
+                return { winH: window.innerHeight, ch: w.clientHeight, sh: w.scrollHeight, cardH };
+            }"""
+        )
+        card_win_h = int((card_m["winH"] - card_m["ch"]) + card_m["sh"] - int(card_m["cardH"] * 0.5))
+        nf.set_viewport_size({"width": 1000, "height": card_win_h})
+        self._wait_raf(nf, 3)
+        card_info = nf.evaluate(
+            "() => { const w = document.getElementById('table-wrap'); return { maxS: w.scrollHeight - w.clientHeight }; }"
+        )
+        self.assertGreater(card_info["maxS"], 2)
+        self.assertLess(card_info["maxS"], card_m["cardH"])
+        card_step = max(1, card_info["maxS"] // 10)
+        for s in list(range(0, card_info["maxS"] + 1, card_step)) + [card_info["maxS"]]:
+            nf.evaluate("(y) => { const w = document.getElementById('table-wrap'); w.scrollTop = y; w.dispatchEvent(new Event('scroll')); }", s)
+            self._wait_raf(nf, 2)
+            _assert_nearfit_valid(nf.locator("#footer-stats").text_content() or "", f"card near-fit scroll={s}")
+
+        # 4. 360x640 Dark + prefers-reduced-motion: reduce and --read-only parity.
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(mob)
+        self._wait_raf(mob, 3)
+        self.assertIn("tabular-nums", mob.evaluate("() => getComputedStyle(document.getElementById('footer-stats')).fontVariantNumeric"))
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(800, 400), color_scheme="dark")
+        ro_page.goto(f"{ro_srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self._wait_raf(ro_page, 3)
+        self.assertIn("tabular-nums", ro_page.evaluate("() => getComputedStyle(document.getElementById('footer-stats')).fontVariantNumeric"))
+        _assert_range_valid(ro_page.locator("#footer-stats").text_content() or "", "read-only initial")
+

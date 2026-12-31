@@ -226,7 +226,7 @@ class E2ECrudUploadTests(E2EBaseCase):
 
         ro_page.click('button[aria-label="Actions for readme.txt"]')
         menu_text = ro_page.locator("#row-menu").text_content() or ""
-        for forbidden in ("Rename", "Move...", "Copy...", "Delete"):
+        for forbidden in ("Rename", "Move to...", "Copy to...", "Move...", "Copy...", "Delete"):
             self.assertNotIn(forbidden, menu_text)
         ro_page.keyboard.press("Escape")
 
@@ -475,6 +475,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.wait_for_selector("#confirm-dialog[open]")
         self.assertEqual(page.locator("#confirm-title").text_content(), "Delete Folder")
         self.assertIn("all of its contents permanently", page.locator("#confirm-message").text_content() or "")
+        self.assertIn("All files and subfolders inside will be permanently deleted. This cannot be undone.", page.locator("#confirm-hint").text_content() or "")
         # Default focus on Cancel -> pressing Enter aborts delete safely
         self.assertEqual(page.evaluate("() => document.activeElement.id"), "confirm-cancel-btn")
         page.keyboard.press("Enter")
@@ -487,7 +488,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.click("#bulk-delete-btn")
         page.wait_for_selector("#confirm-dialog[open]")
         self.assertEqual(page.locator("#confirm-title").text_content(), "Delete 2 Items")
-        self.assertNotIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        self.assertNotIn("Selected folders", page.locator("#confirm-hint").text_content() or "")
         page.click("#confirm-cancel-btn")
         page.click("#bulk-clear-btn")
 
@@ -540,7 +541,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.click("#bulk-delete-btn")
         page.wait_for_selector("#confirm-dialog[open]")
         self.assertEqual(page.locator("#confirm-title").text_content(), "Delete 2 Items")
-        self.assertIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        self.assertIn("Selected folders and everything inside them will be permanently deleted. This cannot be undone.", page.locator("#confirm-hint").text_content() or "")
         page.click("#confirm-submit-btn")
         page.wait_for_function("() => !document.getElementById('file-tbody').textContent.includes('real_folder')")
         self.assertFalse(real_dir.exists())
@@ -646,7 +647,7 @@ class E2ECrudUploadTests(E2EBaseCase):
 
         # Move to_move.txt -> dest/ via #picker-dialog
         page.click('button[aria-label="Actions for to_move.txt"]')
-        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.locator('#row-menu .menu-item:has-text("Move to...")').click()
         page.wait_for_selector("#picker-dialog[open]")
         page.locator('.picker-row[data-path="/dest"]').click()
         page.click("#picker-submit-btn")
@@ -673,7 +674,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         (w38_desk / "precious.txt").write_text("keep-desk", encoding="utf-8")
         page.click("#confirm-submit-btn")
         page.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         page.click("#confirm-submit-btn")
         page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
@@ -693,7 +694,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.click("#prompt-submit-btn")
         page.wait_for_function("() => !document.getElementById('prompt-dialog').open")
         page.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         page.click("#confirm-submit-btn")
         page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
@@ -737,7 +738,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         (w38_mob / "mob_keep.txt").write_text("keep-mob", encoding="utf-8")
         mob.click("#confirm-submit-btn")
         mob.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         self.assertLessEqual(
             mob.evaluate("() => { const d = document.getElementById('confirm-dialog'); return d.scrollWidth - d.clientWidth; }"),
@@ -807,11 +808,12 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.wait_for_selector("#confirm-dialog[open]")
         page.click("#confirm-submit-btn")
         page.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         page.click("#confirm-cancel-btn")
         page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
-        page.wait_for_selector("#toast-container .toast:has-text('1 deleted')", timeout=5000)
+        page.wait_for_selector("#toast-container .toast:has-text('Deleted 1 item; remaining canceled')", timeout=5000)
+        self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
         page.wait_for_function("() => !document.querySelector('.name-link[title=\"del_ok.txt\"]')")
         self.assertTrue(page.locator('input[aria-label="Select del_stale.txt"]').is_checked())
         self.assertIn("1 selected", page.locator("#bulk-summary").text_content() or "")
@@ -820,7 +822,7 @@ class E2ECrudUploadTests(E2EBaseCase):
 
         # 2. Picker single-item auto-rename toast (Finding 13)
         page.click('button[aria-label="Actions for dup_file.txt"]')
-        page.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        page.locator('#row-menu .menu-item:has-text("Copy to...")').click()
         page.wait_for_selector("#picker-dialog[open]")
         page.locator('.picker-row[data-path="/dest"]').click()
         page.click("#picker-submit-btn")
@@ -834,7 +836,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.wait_for_selector('#upload-results:has-text("Saved as dup_file (1).txt")')
         page.click("#close-upload-status")
 
-        # 4. Honest upload cancellation (Finding 42): in-flight -> Outcome uncertain, queued -> Canceled (not sent)
+        # 4. Honest upload cancellation (Finding 42): in-flight -> Interrupted (outcome_unknown), queued -> Canceled
         page.evaluate(
             """() => {
                 window.__holdUploads = true;
@@ -872,10 +874,12 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.wait_for_function("() => window.__heldUploadCount === 2")
         page.click("#cancel-upload-btn")
         page.wait_for_selector('#upload-status[data-state="warn"]')
+        self.assertEqual(page.locator("#upload-status").get_attribute("data-outcome"), "outcome_unknown")
+        self.assertEqual(page.locator('#upload-results [data-outcome="outcome_unknown"]').count(), 2)
         results_text = page.locator("#upload-results").text_content() or ""
-        self.assertEqual(results_text.count("Outcome uncertain"), 2, results_text)
-        self.assertEqual(results_text.count("Canceled (not sent)"), 1, results_text)
-        self.assertIn("2 outcome uncertain", page.locator("#upload-label").text_content() or "")
+        self.assertEqual(results_text.count("Interrupted"), 2, results_text)
+        self.assertEqual(results_text.count("Canceled"), 1, results_text)
+        self.assertIn("2 interrupted", page.locator("#upload-label").text_content() or "")
         page.evaluate(
             "() => { window.__holdUploads = false; XMLHttpRequest.prototype.send = window.__origXhrSend; XMLHttpRequest.prototype.abort = window.__origXhrAbort; }"
         )
@@ -994,7 +998,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         mob.click("#close-upload-status")
         mob.wait_for_selector("#upload-status", state="hidden")
         mob.click('button[aria-label="Actions for dup_file.txt"]')
-        mob.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        mob.locator('#row-menu .menu-item:has-text("Copy to...")').click()
         mob.wait_for_selector("#picker-dialog[open]")
         self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
 
@@ -1185,33 +1189,38 @@ class E2ECrudUploadTests(E2EBaseCase):
         # A13: recursive delete scope disclosure matrix
         _open_row_action("sub_a", "Delete")
         page.wait_for_selector("#confirm-dialog[open]")
-        self.assertIn("recursively, including all descendants present at execution time", page.locator("#confirm-hint").text_content() or "")
+        self.assertIn("All files and subfolders inside will be permanently deleted. This cannot be undone.", page.locator("#confirm-hint").text_content() or "")
         page.click("#confirm-cancel-btn")
 
         _open_row_action("f1.txt", "Delete")
         page.wait_for_selector("#confirm-dialog[open]")
-        self.assertNotIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        hint_f1 = page.locator("#confirm-hint").text_content() or ""
+        self.assertNotIn("subfolders inside", hint_f1)
+        self.assertNotIn("Selected folders", hint_f1)
         page.click("#confirm-cancel-btn")
 
         _open_row_action("link_dir", "Delete")
         page.wait_for_selector("#confirm-dialog[open]")
         hint_sym = page.locator("#confirm-hint").text_content() or ""
         self.assertIn("Only the symlink is removed", hint_sym)
-        self.assertNotIn("recursively", hint_sym)
+        self.assertNotIn("subfolders inside", hint_sym)
+        self.assertNotIn("Selected folders", hint_sym)
         page.click("#confirm-cancel-btn")
 
         page.locator('input[aria-label="Select f1.txt"]').click()
         page.locator('input[aria-label="Select f2.txt"]').click()
         page.click("#bulk-delete-btn")
         page.wait_for_selector("#confirm-dialog[open]")
-        self.assertNotIn("recursively", page.locator("#confirm-hint").text_content() or "")
+        hint_files = page.locator("#confirm-hint").text_content() or ""
+        self.assertNotIn("subfolders inside", hint_files)
+        self.assertNotIn("Selected folders", hint_files)
         page.click("#confirm-cancel-btn")
 
         page.locator('input[aria-label="Select f2.txt"]').click()
         page.locator('input[aria-label="Select sub_a"]').click()
         page.click("#bulk-delete-btn")
         page.wait_for_selector("#confirm-dialog[open]")
-        self.assertIn("recursively, including all descendants present at execution time", page.locator("#confirm-hint").text_content() or "")
+        self.assertIn("Selected folders and everything inside them will be permanently deleted. This cannot be undone.", page.locator("#confirm-hint").text_content() or "")
         page.click("#confirm-cancel-btn")
         page.keyboard.press("Escape")
 
@@ -1236,7 +1245,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertTrue((root / "f1.txt").exists())
         self.assertFalse((root / "padded.txt").exists())
 
-        _open_row_action("f1.txt", "Move...")
+        _open_row_action("f1.txt", "Move to...")
         page.wait_for_selector("#picker-dialog[open]")
         page.click("#picker-mkdir-btn")
         page.wait_for_selector("#picker-mkdir-form:not([hidden])")
@@ -1489,7 +1498,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self._wait_ready(ro_page)
         ro_page.click('button[aria-label="Actions for active_dir"]')
         ro_menu = ro_page.locator("#row-menu").text_content() or ""
-        for forbidden in ("Rename", "Move...", "Copy...", "Delete"):
+        for forbidden in ("Rename", "Move to...", "Copy to...", "Move...", "Copy...", "Delete"):
             self.assertNotIn(forbidden, ro_menu)
         req = urllib.request.Request(
             f"{ro_srv.base_url}/_tfb/api/archive",
@@ -1543,14 +1552,14 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual((root / "ack_drop.txt").read_bytes(), b"COMMITTED-BYTES")
         self.assertEqual(proxy.hook_errors, [])
         lbl1 = page.locator("#upload-label").text_content() or ""
-        self.assertIn("1 outcome uncertain", lbl1)
+        self.assertIn("1 interrupted", lbl1)
         self.assertNotIn("1 failed", lbl1)
         page.wait_for_selector('.name-link[title="ack_drop.txt"]', timeout=5000)
         rows1 = _get_rows()
         self.assertEqual(len(rows1), 1, rows1)
         self.assertEqual(rows1[0]["outcome"], "outcome_unknown", rows1)
         self.assertEqual(rows1[0]["cls"], "status-skip", rows1)
-        self.assertIn("on server: ack_drop.txt", rows1[0]["status"], rows1)
+        self.assertIn("Saved on server", rows1[0]["status"], rows1)
 
         # 2. Server-renamed stem (1).ext reconciliation on dropped ACK with pre-existing dup.txt
         proxy.clear_rules()
@@ -1573,7 +1582,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual(len(rows2), 1, rows2)
         self.assertEqual(rows2[0]["outcome"], "outcome_unknown", rows2)
         self.assertEqual(rows2[0]["cls"], "status-skip", rows2)
-        self.assertIn("on server as dup (1).txt", rows2[0]["status"], rows2)
+        self.assertIn("Saved as dup (1).txt", rows2[0]["status"], rows2)
         self.assertTrue(rows2[0]["title"].endswith("dup (1).txt"), rows2)
 
         # 3. Malformed 2xx non-JSON response on file upload after commit -> outcome_unknown + reconcile
@@ -1594,7 +1603,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual((root / "bad_json.txt").read_bytes(), b"BAD-JSON-COMMIT")
         rows3 = _get_rows()
         self.assertEqual(rows3[0]["outcome"], "outcome_unknown", rows3)
-        self.assertIn("on server: bad_json.txt", rows3[0]["status"], rows3)
+        self.assertIn("Saved on server", rows3[0]["status"], rows3)
 
         # 4. Empty-dir dropped TCP connection & malformed non-JSON 200 -> outcome_unknown + folder reconciled
         _drop_empty_dir_js = """(dirName) => {
@@ -1628,12 +1637,12 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
         self.assertTrue((root / "ghost_dir").is_dir())
         lbl4 = page.locator("#upload-label").text_content() or ""
-        self.assertIn("1 outcome uncertain", lbl4)
+        self.assertIn("1 interrupted", lbl4)
         self.assertNotIn("1 failed", lbl4)
         rows4 = _get_rows()
         self.assertEqual(rows4[0]["outcome"], "outcome_unknown", rows4)
         self.assertEqual(rows4[0]["cls"], "status-skip", rows4)
-        self.assertIn("folder on server", rows4[0]["status"], rows4)
+        self.assertIn("Saved on server", rows4[0]["status"], rows4)
 
         proxy.clear_rules()
 
@@ -1649,7 +1658,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertTrue((root / "html_dir").is_dir())
         rows4b = _get_rows()
         self.assertEqual(rows4b[0]["outcome"], "outcome_unknown", rows4b)
-        self.assertIn("folder on server", rows4b[0]["status"], rows4b)
+        self.assertIn("Saved on server", rows4b[0]["status"], rows4b)
 
         # 5. 360px mobile + Dark theme + prefers-reduced-motion: reduce zero horizontal overflow
         proxy.clear_rules()
@@ -1731,7 +1740,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         label = page.locator("#upload-label").text_content() or ""
         self.assertEqual(outcome, "outcome_unknown", f"expected outcome_unknown, got outcome={outcome!r} state={state_attr!r} label={label!r}")
         self.assertEqual(state_attr, "warn", f"expected warn state, got {state_attr!r} label={label!r}")
-        self.assertIn("1 outcome uncertain", label)
+        self.assertIn("1 interrupted", label)
         self.assertNotIn("1 failed", label)
         rows = page.evaluate(
             """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
@@ -1743,7 +1752,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual(len(rows), 1, rows)
         self.assertEqual(rows[0]["outcome"], "outcome_unknown", rows)
         self.assertEqual(rows[0]["cls"], "status-skip", rows)
-        self.assertIn("folder on server", rows[0]["status"], rows)
+        self.assertIn("Saved on server", rows[0]["status"], rows)
 
     def test_v225_wave3_defect_fix_empty_dirs_2xx_classification_matrix_e2e(self) -> None:
         root = self._make_temp_dir()
@@ -1804,10 +1813,10 @@ class E2ECrudUploadTests(E2EBaseCase):
             )
 
         uncertain_cases = [
-            ("dir_str_ok", b'{"ok": "true"}', True, "folder on server"),
-            ("dir_num_ok", b'{"ok": 1}', True, "folder on server"),
-            ("dir_null_json", b"null", True, "folder on server"),
-            ("dir_not_found", b"{}", False, "not found on server"),
+            ("dir_str_ok", b'{"ok": "true"}', True, "Saved on server"),
+            ("dir_num_ok", b'{"ok": 1}', True, "Saved on server"),
+            ("dir_null_json", b"null", True, "Saved on server"),
+            ("dir_not_found", b"{}", False, "Not saved"),
         ]
         for dir_name, body_bytes, keep_on_disk, expected_status_sub in uncertain_cases:
             proxy.clear_rules()
@@ -1827,7 +1836,7 @@ class E2ECrudUploadTests(E2EBaseCase):
             self.assertEqual((root / dir_name).is_dir(), keep_on_disk, dir_name)
             self.assertEqual(outcome, "outcome_unknown", (dir_name, outcome, state_attr, label))
             self.assertEqual(state_attr, "warn", (dir_name, outcome, state_attr, label))
-            self.assertIn("1 outcome uncertain", label, dir_name)
+            self.assertIn("1 interrupted", label, dir_name)
             self.assertNotIn("1 failed", label, dir_name)
             self.assertNotIn("created", label, dir_name)
             self.assertEqual(len(rows), 1, (dir_name, rows))
@@ -1853,7 +1862,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual(outcome5, "", (outcome5, state5, label5))
         self.assertEqual(state5, "error", (outcome5, state5, label5))
         self.assertIn("1 failed", label5)
-        self.assertNotIn("outcome uncertain", label5)
+        self.assertNotIn("interrupted", label5)
         self.assertEqual(len(rows5), 1, rows5)
         self.assertEqual(rows5[0]["cls"], "status-err", rows5)
         self.assertEqual(rows5[0]["outcome"], "", rows5)
@@ -1888,15 +1897,23 @@ class E2ECrudUploadTests(E2EBaseCase):
         page.goto(f"{proxy.base_url}/", wait_until="networkidle")
         self._wait_ready(page)
 
-        # 1. Section 4.2 Upload Overwrite UI disclosure (dropdown option sublabel + is-overwrite class + warn toast).
+        # 1. Clean single-line Upload Overwrite option (no sublabel, amber trigger + tooltip, zero warning toast).
+        page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
         page.click("#conflict-trigger")
         page.wait_for_selector("#conflict-panel:not([hidden])")
         ow_opt = page.locator('#conflict-panel [data-value="overwrite"]')
-        self.assertIn("xattrs/forks", ow_opt.text_content() or "")
-        self.assertIn("keeps mode", ow_opt.text_content() or "")
+        self.assertEqual((ow_opt.text_content() or "").replace("\u2713", "").strip(), "Overwrite")
+        self.assertEqual(ow_opt.locator(".menu-item-meta, .menu-item-text").count(), 0)
+        self.assertNotIn("xattrs/forks", ow_opt.text_content() or "")
+        self.assertEqual(ow_opt.get_attribute("title"), "Replaces existing files")
         ow_opt.click()
+        self._wait_raf(page, 2)
         self.assertIn("is-overwrite", page.locator("#conflict-dropdown").get_attribute("class") or "")
-        page.wait_for_selector('#toast-container .toast:has-text("Overwrite replaces existing file data")', timeout=5000)
+        self.assertEqual(
+            page.locator("#conflict-trigger").get_attribute("title"),
+            "Upload conflict policy: Overwrite replaces existing files",
+        )
+        self.assertEqual(page.locator("#toast-container .toast").count(), 0)
 
         # Verify zero overflow on 360px Dark mobile with Overwrite active and in --read-only.
         mob_page = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
@@ -2023,14 +2040,15 @@ class E2ECrudUploadTests(E2EBaseCase):
         try:
             page.locator('tr[data-path="/sec_copy.txt"] .row-btn[aria-haspopup="menu"]').click()
             page.wait_for_selector("#row-menu:not([hidden])")
-            page.locator('#row-menu .menu-item:has-text("Copy...")').click()
+            page.locator('#row-menu .menu-item:has-text("Copy to...")').click()
             page.wait_for_selector("#picker-dialog[open]")
             page.locator('.picker-row[data-path="/dst_box"]').click()
             page.click("#picker-submit-btn")
             page.wait_for_selector("#confirm-dialog[open]")
-            self.assertIn("Extended Attributes Unsupported", page.locator("#confirm-title").text_content() or "")
+            self.assertIn("Attributes Not Supported", page.locator("#confirm-title").text_content() or "")
+            self.assertIn("Destination doesn't support extended attributes. Continue without them?", page.locator("#confirm-message").text_content() or "")
             self.assertEqual(page.locator("#confirm-submit-btn").text_content(), "Continue without attributes")
-            self.assertIn("user.tfb.demo", page.locator("#confirm-hint").text_content() or "")
+            self.assertIn("Skipped attributes: user.tfb.demo", page.locator("#confirm-hint").text_content() or "")
             with page.expect_response(lambda r: "/_tfb/api/copy" in r.url and r.status == 200):
                 page.click("#confirm-submit-btn")
             page.wait_for_function("() => !document.getElementById('picker-dialog').open")
@@ -2041,7 +2059,7 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertTrue(bool(copy_payloads[1].get("ignore_secondary_data")))
         self.assertEqual((root / "dst_box" / "sec_copy.txt").read_text(encoding="utf-8"), "copy-payload\n")
 
-        # 2. Picker Move -> 409 hard_link_cross_volume_unsupported -> Cancel stops, Confirm retries with break_hard_links=true
+        # 2. Picker Move -> 409 hard_link_cross_volume_unsupported -> Cancel closes picker with neutral toast, reopen & confirm retries with break_hard_links=true
         move_payloads: list[dict] = []
 
         def _move_route(route) -> None:
@@ -2063,20 +2081,30 @@ class E2ECrudUploadTests(E2EBaseCase):
 
         page.route("**/_tfb/api/move*", _move_route)
         try:
+            page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
             page.locator('tr[data-path="/hl_move_dir"] .row-btn[aria-haspopup="menu"]').click()
             page.wait_for_selector("#row-menu:not([hidden])")
-            page.locator('#row-menu .menu-item:has-text("Move...")').click()
+            page.locator('#row-menu .menu-item:has-text("Move to...")').click()
             page.wait_for_selector("#picker-dialog[open]")
             page.locator('.picker-row[data-path="/dst_box"]').click()
             page.click("#picker-submit-btn")
             page.wait_for_selector("#confirm-dialog[open]")
-            self.assertIn("Hard Links Unsupported on Destination", page.locator("#confirm-title").text_content() or "")
+            self.assertIn("Hard Links Not Supported", page.locator("#confirm-title").text_content() or "")
+            self.assertIn("Destination doesn't support hard links. Move as separate copies instead?", page.locator("#confirm-message").text_content() or "")
             self.assertEqual(page.locator("#confirm-submit-btn").text_content(), "Move as independent copies")
-            # Cancel must not retry
+            # Cancel closes both confirm and picker cleanly with neutral toast and does not retry
             page.click("#confirm-cancel-btn")
             page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+            page.wait_for_function("() => !document.getElementById('picker-dialog').open")
+            page.wait_for_selector('#toast-container .toast:has-text("Move canceled")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
             self.assertEqual(len(move_payloads), 1, move_payloads)
-            # Retry and confirm
+            # Reopen and confirm
+            page.locator('tr[data-path="/hl_move_dir"] .row-btn[aria-haspopup="menu"]').click()
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator('#row-menu .menu-item:has-text("Move to...")').click()
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst_box"]').click()
             page.click("#picker-submit-btn")
             page.wait_for_selector("#confirm-dialog[open]")
             with page.expect_response(lambda r: "/_tfb/api/move" in r.url and r.status == 200):
@@ -2128,6 +2156,470 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertFalse(bool(save_payloads[0].get("ignore_secondary_data")))
         self.assertTrue(bool(save_payloads[1].get("ignore_secondary_data")))
         self.assertEqual((root / "sec_edit.txt").read_text(encoding="utf-8"), "after-edit-v232\n")
+
+    def test_v233_part_b_clean_escape_hatch_cancellations_overwrite_and_menus(self) -> None:
+        root = self._make_temp_dir()
+        dst = root / "dst"
+        dst.mkdir()
+        ren_live = root / "ren_live.txt"
+        ren_live.write_text("r1\n", encoding="utf-8")
+        del_live = root / "del_live.txt"
+        del_live.write_text("d1\n", encoding="utf-8")
+        mv_pick = root / "mv_pick.txt"
+        mv_pick.write_text("mp1\n", encoding="utf-8")
+        mv_dnd = root / "mv_dnd.txt"
+        mv_dnd.write_text("md1\n", encoding="utf-8")
+        cp_sec = root / "cp_sec.txt"
+        cp_sec.write_text("cs1\n", encoding="utf-8")
+        hl_dnd = root / "hl_dnd"
+        hl_dnd.mkdir()
+        (hl_dnd / "a.txt").write_text("ha\n", encoding="utf-8")
+        batch_a = root / "batch_a.txt"
+        batch_b = root / "batch_b.txt"
+        batch_c = root / "batch_c.txt"
+        batch_a.write_text("ba\n", encoding="utf-8")
+        batch_b.write_text("bb\n", encoding="utf-8")
+        batch_c.write_text("bc\n", encoding="utf-8")
+        self_ow = root / "self_ow.txt"
+        self_ow.write_bytes(b"OLD-SELF-OW-16B!")
+        ext_rep = root / "ext_rep.txt"
+        ext_rep.write_bytes(b"OLD-EXT-REP-16B!")
+        aside = self._make_temp_dir()
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="dark", expected_http_error_statuses=(409,))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _clear_toasts() -> None:
+            page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
+
+        def _dispatch_drag(src_sel: str, dst_sel: str, *, copy: bool = False) -> None:
+            page.evaluate(
+                """([srcSel, dstSel, altKey]) => {
+                    const src = document.querySelector(srcSel);
+                    const dst = document.querySelector(dstSel);
+                    if (!src || !dst) throw new Error('missing drag node: ' + srcSel + ' -> ' + dstSel);
+                    const dt = new DataTransfer();
+                    src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt, altKey }));
+                    dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, altKey }));
+                    dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, altKey }));
+                    src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+                }""",
+                [src_sel, dst_sel, copy],
+            )
+
+        # B.1: Compact bulk button labels + full "Move to..." / "Copy to..." titles & context menu labels.
+        page.locator('tr[data-path="/ren_live.txt"] input[type="checkbox"]').check()
+        self.assertEqual(page.locator("#bulk-move-btn").text_content(), "Move")
+        self.assertEqual(page.locator("#bulk-move-btn").get_attribute("title"), "Move to...")
+        self.assertEqual(page.locator("#bulk-copy-btn").text_content(), "Copy")
+        self.assertEqual(page.locator("#bulk-copy-btn").get_attribute("title"), "Copy to...")
+        page.locator('tr[data-path="/ren_live.txt"]').click(button="right")
+        page.wait_for_selector("#row-menu:not([hidden])")
+        bulk_txt = page.locator("#row-menu").text_content() or ""
+        self.assertIn("Move to...", bulk_txt)
+        self.assertIn("Copy to...", bulk_txt)
+        page.keyboard.press("Escape")
+        page.click("#bulk-clear-btn")
+
+        # B.2: Clean single-line Overwrite option with zero warning toast.
+        _clear_toasts()
+        page.click("#conflict-trigger")
+        page.wait_for_selector("#conflict-panel:not([hidden])")
+        ow = page.locator('#conflict-panel [data-value="overwrite"]')
+        self.assertEqual((ow.text_content() or "").replace("\u2713", "").strip(), "Overwrite")
+        self.assertEqual(ow.locator(".menu-item-meta, .menu-item-text").count(), 0)
+        ow.click()
+        self._wait_raf(page, 2)
+        self.assertIn("is-overwrite", page.locator("#conflict-dropdown").get_attribute("class") or "")
+        self.assertEqual(
+            page.locator("#conflict-trigger").get_attribute("title"),
+            "Upload conflict policy: Overwrite replaces existing files",
+        )
+        self.assertEqual(page.locator("#toast-container .toast").count(), 0)
+
+        # B.3 & B.4: Force Rename cancel (same-inode append).
+        _clear_toasts()
+        page.click('button[aria-label="Actions for ren_live.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Rename")').click()
+        page.wait_for_selector("#prompt-dialog[open]")
+        with ren_live.open("a", encoding="utf-8") as fh:
+            fh.write("r2\n")
+        page.fill("#prompt-input", "ren_live_after.txt")
+        with page.expect_response(lambda r: "/_tfb/api/rename" in r.url) as rn_r:
+            page.click("#prompt-submit-btn")
+        self.assertEqual(rn_r.value.status, 409)
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+        self.assertEqual(page.locator("#confirm-message").text_content(), '"ren_live.txt" was modified. Force rename anyway?')
+        self.assertEqual((page.locator("#confirm-hint").text_content() or "").strip(), "")
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector('#toast-container .toast:has-text("Rename canceled")', timeout=5000)
+        self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        self.assertTrue(ren_live.exists())
+        self.assertFalse((root / "ren_live_after.txt").exists())
+
+        # B.3 & B.4: Force Delete cancel (single same-inode append).
+        _clear_toasts()
+        page.click('button[aria-label="Actions for del_live.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Delete")').click()
+        page.wait_for_selector("#confirm-dialog[open]")
+        with del_live.open("a", encoding="utf-8") as fh:
+            fh.write("d2\n")
+        with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as dl_r:
+            page.click("#confirm-submit-btn")
+        self.assertEqual(dl_r.value.status, 409)
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+        self.assertEqual(page.locator("#confirm-message").text_content(), '"del_live.txt" was modified. Force delete anyway?')
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector('#toast-container .toast:has-text("Delete canceled")', timeout=5000)
+        self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        self.assertTrue(del_live.exists())
+
+        # B.3 & B.4: Force Move cancel via Picker.
+        _clear_toasts()
+        page.click('button[aria-label="Actions for mv_pick.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Move to...")').click()
+        page.wait_for_selector("#picker-dialog[open]")
+        page.locator('.picker-row[data-path="/dst"]').click()
+        with mv_pick.open("a", encoding="utf-8") as fh:
+            fh.write("mp2\n")
+        with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as mp_r:
+            page.click("#picker-submit-btn")
+        self.assertEqual(mp_r.value.status, 409)
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+        self.assertEqual(page.locator("#confirm-message").text_content(), '"mv_pick.txt" was modified. Force move anyway?')
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+        page.wait_for_selector('#toast-container .toast:has-text("Move canceled")', timeout=5000)
+        self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        self.assertTrue(mv_pick.exists())
+        self.assertFalse((dst / "mv_pick.txt").exists())
+
+        # B.4: Force Move cancel via DnD.
+        _clear_toasts()
+        with mv_dnd.open("a", encoding="utf-8") as fh:
+            fh.write("md2\n")
+        with page.expect_response(lambda r: "/_tfb/api/move" in r.url) as md_r:
+            _dispatch_drag('tr[data-path="/mv_dnd.txt"]', 'tr[data-drop-dir="/dst"]')
+        self.assertEqual(md_r.value.status, 409)
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector('#toast-container .toast:has-text("Move canceled")', timeout=5000)
+        self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        self.assertTrue(mv_dnd.exists())
+
+        # B.4 & B.10: secondary_data_unsupported Copy cancel via Picker & Alt-DnD Copy.
+        def _sec_409(route) -> None:
+            route.fulfill(
+                status=409,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({
+                    "ok": False,
+                    "code": "secondary_data_unsupported",
+                    "error": "xattrs unsupported",
+                    "failed_attrs": ["user.test"],
+                }).encode("utf-8"),
+            )
+
+        page.route("**/_tfb/api/copy*", _sec_409)
+        try:
+            _clear_toasts()
+            page.click('button[aria-label="Actions for cp_sec.txt"]')
+            page.locator('#row-menu .menu-item:has-text("Copy to...")').click()
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "Attributes Not Supported")
+            page.click("#confirm-cancel-btn")
+            page.wait_for_selector("#picker-dialog", state="hidden")
+            page.wait_for_selector('#toast-container .toast:has-text("Copy canceled")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+
+            _clear_toasts()
+            _dispatch_drag('tr[data-path="/cp_sec.txt"]', 'tr[data-drop-dir="/dst"]', copy=True)
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "Attributes Not Supported")
+            page.click("#confirm-cancel-btn")
+            page.wait_for_selector('#toast-container .toast:has-text("Copy canceled")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        finally:
+            page.unroute("**/_tfb/api/copy*", _sec_409)
+
+        # B.4 & B.10: hard_link_cross_volume_unsupported Move cancel via DnD.
+        def _hl_409(route) -> None:
+            route.fulfill(
+                status=409,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({
+                    "ok": False,
+                    "code": "hard_link_cross_volume_unsupported",
+                    "error": "hard links unsupported",
+                    "hard_link_groups": [["a.txt", "b.txt"]],
+                }).encode("utf-8"),
+            )
+
+        page.route("**/_tfb/api/move*", _hl_409)
+        try:
+            _clear_toasts()
+            _dispatch_drag('tr[data-path="/hl_dnd"]', 'tr[data-drop-dir="/dst"]')
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "Hard Links Not Supported")
+            page.click("#confirm-cancel-btn")
+            page.wait_for_selector('#toast-container .toast:has-text("Move canceled")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        finally:
+            page.unroute("**/_tfb/api/move*", _hl_409)
+
+        # B.4: Partial batch Move cancel via Picker (2 remaining items) emits "This file was modified..." and "1 moved; remaining canceled".
+        def _partial_move_409(route) -> None:
+            route.fulfill(
+                status=409,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({
+                    "ok": False,
+                    "code": "conflict",
+                    "error": "'batch_b.txt' changed on disk",
+                    "results": [
+                        {"source": "/batch_a.txt", "destination": "/dst/batch_a.txt", "status": "completed"},
+                        {"source": "/batch_b.txt", "status": "failed", "error": "changed on disk"},
+                        {"source": "/batch_c.txt", "status": "unattempted"},
+                    ],
+                }).encode("utf-8"),
+            )
+
+        page.route("**/_tfb/api/move*", _partial_move_409)
+        try:
+            _clear_toasts()
+            page.locator('tr[data-path="/batch_a.txt"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/batch_b.txt"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/batch_c.txt"] input[type="checkbox"]').check()
+            page.click("#bulk-move-btn")
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+            self.assertEqual(
+                page.locator("#confirm-message").text_content(),
+                "This file was modified. Force move anyway?",
+            )
+            page.click("#confirm-cancel-btn")
+            page.wait_for_selector("#picker-dialog", state="hidden")
+            page.wait_for_selector('#toast-container .toast:has-text("1 moved; remaining canceled")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        finally:
+            page.unroute("**/_tfb/api/move*", _partial_move_409)
+        page.click("#bulk-clear-btn")
+
+        # B.11: Self-Overwrite upload silently unchecks with zero warn toast; external replace still warns.
+        _clear_toasts()
+        page.locator('tr[data-path="/self_ow.txt"] input[type="checkbox"]').check()
+        with page.expect_response(lambda r: "/_tfb/api/upload" in r.url and r.status == 200):
+            page.set_input_files(
+                "#file-input",
+                [{"name": "self_ow.txt", "mimeType": "text/plain", "buffer": b"NEW-SELF-OW-16B!"}],
+            )
+        page.wait_for_function("() => !document.querySelector('tr[data-path=\"/self_ow.txt\"] input[type=\"checkbox\"]')?.checked", timeout=5000)
+        self._wait_raf(page, 2)
+        self.assertEqual(page.locator("#toast-container .toast.warn").count(), 0)
+
+        _clear_toasts()
+        page.locator('tr[data-path="/ext_rep.txt"] input[type="checkbox"]').check()
+        ext_rep.rename(aside / "ext_rep_old.txt")
+        ext_rep.write_bytes(b"NEW-EXT-REP-16B!")
+        with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
+            page.click("#refresh-btn")
+        page.wait_for_selector('#toast-container .toast.warn:has-text("Deselected 1")', timeout=5000)
+        self.assertFalse(page.locator('tr[data-path="/ext_rep.txt"] input[type="checkbox"]').is_checked())
+
+        # 360x640 Dark mobile + reduced motion bulk bar zero overflow & --read-only check.
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('tr[data-path="/ren_live.txt"] input[type="checkbox"]').check()
+        self._wait_raf(mob, 2)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        self.assertEqual(mob.locator("#bulk-move-btn").get_attribute("title"), "Move to...")
+        self.assertEqual(mob.locator("#bulk-copy-btn").get_attribute("title"), "Copy to...")
+
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self.assertTrue(ro_page.locator("#bulk-move-btn").is_hidden())
+        self.assertTrue(ro_page.locator("#conflict-dropdown").is_hidden() or ro_page.locator("#conflict-trigger").is_hidden())
+
+    def test_v233_picker_partial_batch_move_names_single_remaining_item(self) -> None:
+        root = self._make_temp_dir()
+        dst = root / "dst"
+        dst.mkdir()
+        batch_a = root / "batch_a.txt"
+        batch_b = root / "batch_b.txt"
+        batch_a.write_text("ba\n", encoding="utf-8")
+        batch_b.write_text("bb\n", encoding="utf-8")
+
+        dst2 = root / "dst2"
+        dst2.mkdir()
+        force_a = root / "force_a.txt"
+        force_b = root / "force_b.txt"
+        force_a.write_text("fa\n", encoding="utf-8")
+        force_b.write_text("fb\n", encoding="utf-8")
+
+        dst3 = root / "dst3"
+        dst3.mkdir()
+        pre_a = root / "pre_a.txt"
+        pre_b = root / "pre_b.txt"
+        pre_a.write_text("pa\n", encoding="utf-8")
+        pre_b.write_text("pb\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="dark", expected_http_error_statuses=(409,))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _clear_toasts() -> None:
+            page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
+
+        # Case 1: Pass-2 partial-batch 409 + Cancel leaves only batch_b.txt remaining and names it explicitly.
+        def _pass2_cancel_409(route) -> None:
+            if batch_a.exists():
+                batch_a.rename(dst / "batch_a.txt")
+            route.fulfill(
+                status=409,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({
+                    "ok": False,
+                    "code": "conflict",
+                    "error": "'batch_b.txt' changed on disk",
+                    "results": [
+                        {"source": "/batch_a.txt", "destination": "/dst/batch_a.txt", "status": "completed"},
+                        {
+                            "source": "/batch_b.txt",
+                            "destination": "/dst/batch_b.txt",
+                            "status": "conflict",
+                            "error": "'batch_b.txt' changed on disk",
+                        },
+                    ],
+                }).encode("utf-8"),
+            )
+
+        page.route("**/_tfb/api/move*", _pass2_cancel_409)
+        try:
+            _clear_toasts()
+            page.locator('tr[data-path="/batch_a.txt"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/batch_b.txt"] input[type="checkbox"]').check()
+            page.click("#bulk-move-btn")
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+            self.assertEqual(
+                page.locator("#confirm-message").text_content(),
+                '"batch_b.txt" was modified. Force move anyway?',
+            )
+            page.click("#confirm-cancel-btn")
+            page.wait_for_selector("#picker-dialog", state="hidden")
+            page.wait_for_selector('#toast-container .toast:has-text("1 moved; remaining canceled")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+            self.assertTrue((dst / "batch_a.txt").exists())
+            self.assertTrue((root / "batch_b.txt").exists())
+            page.wait_for_selector('tr[data-path="/batch_a.txt"]', state="detached")
+            self.assertTrue(page.locator('tr[data-path="/batch_b.txt"] input[type="checkbox"]').is_checked())
+        finally:
+            page.unroute("**/_tfb/api/move*", _pass2_cancel_409)
+        page.click("#bulk-clear-btn")
+
+        # Case 2: Pass-2 partial-batch 409 + Force retry forwarded to real unmodified backend.
+        seen_bodies: list[dict] = []
+
+        def _pass2_force_then_real(route) -> None:
+            body = json.loads(route.request.post_data or "{}")
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                if force_a.exists():
+                    force_a.rename(dst2 / "force_a.txt")
+                force_b.write_text("fb-mutated-inplace\n", encoding="utf-8")
+                route.fulfill(
+                    status=409,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({
+                        "ok": False,
+                        "code": "conflict",
+                        "error": "'force_b.txt' changed on disk",
+                        "results": [
+                            {"source": "/force_a.txt", "destination": "/dst2/force_a.txt", "status": "completed"},
+                            {
+                                "source": "/force_b.txt",
+                                "destination": "/dst2/force_b.txt",
+                                "status": "conflict",
+                                "error": "'force_b.txt' changed on disk",
+                            },
+                        ],
+                    }).encode("utf-8"),
+                )
+                return
+            route.continue_()
+
+        page.route("**/_tfb/api/move*", _pass2_force_then_real)
+        try:
+            _clear_toasts()
+            page.locator('tr[data-path="/force_a.txt"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/force_b.txt"] input[type="checkbox"]').check()
+            page.click("#bulk-move-btn")
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst2"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+            self.assertEqual(
+                page.locator("#confirm-message").text_content(),
+                '"force_b.txt" was modified. Force move anyway?',
+            )
+            page.click("#confirm-submit-btn")
+            page.wait_for_selector("#picker-dialog", state="hidden")
+            page.wait_for_selector('#toast-container .toast.ok:has-text("Moved 2 items to /dst2")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+            self.assertEqual(len(seen_bodies), 2)
+            self.assertEqual(seen_bodies[1].get("sources"), ["/force_b.txt"])
+            self.assertIs(seen_bodies[1].get("force"), True)
+            self.assertTrue((dst2 / "force_a.txt").exists())
+            self.assertTrue((dst2 / "force_b.txt").exists())
+            self.assertEqual((dst2 / "force_b.txt").read_text(encoding="utf-8"), "fb-mutated-inplace\n")
+        finally:
+            page.unroute("**/_tfb/api/move*", _pass2_force_then_real)
+
+        # Case 3: Pass-1 preflight 409 + Cancel against real unmodified backend (0 moved, both remain).
+        _clear_toasts()
+        page.locator('tr[data-path="/pre_a.txt"] input[type="checkbox"]').check()
+        page.locator('tr[data-path="/pre_b.txt"] input[type="checkbox"]').check()
+        page.click("#bulk-move-btn")
+        page.wait_for_selector("#picker-dialog[open]")
+        pre_b.write_text("pb-modified-before-submit\n", encoding="utf-8")
+        page.locator('.picker-row[data-path="/dst3"]').click()
+        page.click("#picker-submit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+        self.assertEqual(
+            page.locator("#confirm-message").text_content(),
+            "This file was modified. Force move anyway?",
+        )
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+        page.wait_for_selector('#toast-container .toast:has-text("Move canceled")', timeout=5000)
+        self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+        self.assertTrue((root / "pre_a.txt").exists())
+        self.assertTrue((root / "pre_b.txt").exists())
+        self.assertFalse((dst3 / "pre_a.txt").exists())
+
 
 
 
