@@ -116,7 +116,7 @@ class E2ECrossStorageTests(E2EBaseCase):
                             page.click("#confirm-submit-btn")
                         self.assertEqual(del_sw.value.status, 409, label)
                         page.wait_for_function(
-                            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')",
+                            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')",
                             timeout=5000,
                         )
                         with (
@@ -156,7 +156,7 @@ class E2ECrossStorageTests(E2EBaseCase):
                 self._wait_ready(page)
                 page.locator(f'tr[data-path="/{src_vol.name}/{sw.name}/pick_hl"] .row-btn[aria-haspopup="menu"]').click()
                 page.wait_for_selector("#row-menu:not([hidden])")
-                page.locator('#row-menu button:has-text("Move...")').click()
+                page.locator('#row-menu button:has-text("Move to...")').click()
                 page.wait_for_selector("#picker-dialog[open]")
                 page.click("#picker-path-edit-btn")
                 page.wait_for_selector("#picker-path-input", state="visible")
@@ -197,7 +197,7 @@ class E2ECrossStorageTests(E2EBaseCase):
             self._wait_ready(page)
             page.locator('tr[data-path="/p_src"] .row-btn[aria-haspopup="menu"]').click()
             page.wait_for_selector("#row-menu:not([hidden])")
-            page.locator('#row-menu button:has-text("Copy...")').click()
+            page.locator('#row-menu button:has-text("Copy to...")').click()
             page.wait_for_selector("#picker-dialog[open]")
             page.wait_for_selector('.picker-row[data-path="/p_dst"]')
             page.locator('.picker-row[data-path="/p_dst"]').click()

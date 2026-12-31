@@ -13,7 +13,7 @@ import tempfile
 from unittest import mock
 from urllib.parse import quote
 
-from .helpers import BUNDLE, ServerCase
+from .helpers import BUNDLE, REPO_ROOT, ServerCase
 
 
 class HttpApiFeatureTests(ServerCase):
@@ -6332,6 +6332,168 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertEqual(dst_b.lstat().st_nlink, 1)
         self.assertEqual((dst / "v232_hl_src" / "sub" / "c.txt").read_bytes(), b"independent-leaf")
         self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in dst.iterdir()))
+
+    def test_v233_conflict_409_error_strings_omit_please_refresh_while_preserving_invariants(self) -> None:
+        # Static guard: no '; please refresh' remains anywhere in src/tfb/http_api_write.py.
+        write_py = (REPO_ROOT / "src" / "tfb" / "http_api_write.py").read_text(encoding="utf-8")
+        self.assertNotIn("; please refresh", write_py)
+
+        dst = self.root / "v233_dst"
+        dst.mkdir()
+        aside = self.root / "v233_aside"
+        aside.mkdir()
+        dst_id = self._dir_id("/v233_dst")
+
+        def _assert_clean_conflict(st: int, body: dict, expected_sub: str) -> None:
+            self.assertEqual(st, 409, body)
+            self.assertEqual(body.get("code"), "conflict", body)
+            err = str(body.get("error") or "")
+            self.assertIn(expected_sub, err, body)
+            self.assertNotIn("; please refresh", err, body)
+
+        # 1. Same-inode modification (without force) across delete, rename, move, copy.
+        live = self.root / "v233_live.log"
+        live.write_text("line1\n", encoding="utf-8")
+        spec_live = self._entry_spec("/v233_live.log")
+        with live.open("a", encoding="utf-8") as fh:
+            fh.write("line2\n")
+
+        _assert_clean_conflict(
+            *self.json_request("POST", "/_tfb/api/delete", {"paths": ["/v233_live.log"], "expected": {"/v233_live.log": spec_live}})[0::2],
+            "changed on disk",
+        )
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {"path": "/v233_live.log", "new_name": "v233_live_rn.log", "expected_kind": "file", "expected_rev": spec_live["rev"]},
+            )[0::2],
+            "changed on disk",
+        )
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/v233_live.log"], "destination": "/v233_dst", "expected": {"/v233_live.log": spec_live}, "expected_dest_id": dst_id},
+            )[0::2],
+            "changed on disk",
+        )
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/copy",
+                {"sources": ["/v233_live.log"], "destination": "/v233_dst", "expected": {"/v233_live.log": spec_live}, "expected_dest_id": dst_id},
+            )[0::2],
+            "changed on disk",
+        )
+
+        # 2. Different-inode file replacement WITH force=True MUST still fail 409 "was replaced on disk".
+        swap = self.root / "v233_swap.txt"
+        swap.write_bytes(b"orig-inode-bytes")
+        spec_swap = self._entry_spec("/v233_swap.txt")
+        swap.rename(aside / "v233_swap_old.txt")
+        swap.write_bytes(b"replacement-bytes")
+
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/delete",
+                {"paths": ["/v233_swap.txt"], "expected": {"/v233_swap.txt": spec_swap}, "force": True},
+            )[0::2],
+            "was replaced on disk",
+        )
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {
+                    "path": "/v233_swap.txt",
+                    "new_name": "v233_swap_rn.txt",
+                    "expected_kind": "file",
+                    "expected_rev": spec_swap["rev"],
+                    "force": True,
+                },
+            )[0::2],
+            "was replaced on disk",
+        )
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/v233_swap.txt"],
+                    "destination": "/v233_dst",
+                    "expected": {"/v233_swap.txt": spec_swap},
+                    "expected_dest_id": dst_id,
+                    "force": True,
+                },
+            )[0::2],
+            "was replaced on disk",
+        )
+        self.assertEqual(swap.read_bytes(), b"replacement-bytes")
+
+        # 3. File -> directory kind change WITH force=True MUST still fail 409 "changed on disk".
+        kswap = self.root / "v233_kind"
+        kswap.write_text("file-before", encoding="utf-8")
+        spec_kind = self._entry_spec("/v233_kind")
+        kswap.unlink()
+        kswap.mkdir()
+        (kswap / "keep.txt").write_text("keep", encoding="utf-8")
+
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/delete",
+                {"paths": ["/v233_kind"], "expected": {"/v233_kind": spec_kind}, "force": True},
+            )[0::2],
+            "changed on disk",
+        )
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/rename",
+                {
+                    "path": "/v233_kind",
+                    "new_name": "v233_kind_rn",
+                    "expected_kind": "file",
+                    "expected_rev": spec_kind["rev"],
+                    "force": True,
+                },
+            )[0::2],
+            "changed on disk",
+        )
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/v233_kind"],
+                    "destination": "/v233_dst",
+                    "expected": {"/v233_kind": spec_kind},
+                    "expected_dest_id": dst_id,
+                    "force": True,
+                },
+            )[0::2],
+            "changed on disk",
+        )
+        self.assertEqual((kswap / "keep.txt").read_text(encoding="utf-8"), "keep")
+
+        # 4. Inline /save stale expected_rev -> 409 conflict "changed on disk" without "; please refresh".
+        ed = self.root / "v233_edit.txt"
+        ed.write_text("v1\n", encoding="utf-8")
+        st_txt, _h, d_txt = self.json_request("GET", "/_tfb/api/text?path=/v233_edit.txt")
+        self.assertEqual(st_txt, 200, d_txt)
+        stale_rev = str(d_txt["rev"])
+        ed.write_text("v2-external\n", encoding="utf-8")
+        _assert_clean_conflict(
+            *self.json_request(
+                "POST",
+                "/_tfb/api/save",
+                {"path": "/v233_edit.txt", "content": "my-draft\n", "eol": "lf", "bom": False, "expected_rev": stale_rev},
+            )[0::2],
+            "changed on disk",
+        )
+        self.assertEqual(ed.read_text(encoding="utf-8"), "v2-external\n")
 
 
 class V221AuthAndReadOnlyApiTests(ServerCase):
