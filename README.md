@@ -1,6 +1,6 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.3.0`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.3.1`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 [Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
@@ -210,4 +210,4 @@ python3 -BP -m unittest test_file_browser.py
 - [v2.1.3 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
 - [v2.1.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan (Archived)](docs/archive/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`, `v2.2.3`, `v2.2.4`, `v2.2.5`, `v2.3.0`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`, `v2.2.3`, `v2.2.4`, `v2.2.5`, `v2.3.0`, `v2.3.1`)

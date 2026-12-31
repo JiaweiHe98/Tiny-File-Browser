@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Baseline:** `v2.3.0` (`VERSION` is the single source of truth)  
+> **Baseline:** `v2.3.1` (`VERSION` is the single source of truth)  
 > **Scope:** Product identity, design principles, non-goals, repository layout, and runtime topology for Tiny File Browser.
 
 ---
