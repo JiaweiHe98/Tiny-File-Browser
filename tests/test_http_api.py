@@ -2623,8 +2623,14 @@ class HttpApiFeatureTests(ServerCase):
         by_name = {e["name"]: e for e in d_l["entries"]}
         dst_id = self._dir_id("/mv_nc_dst")
 
-        def _trap_rename(s, d):
-            raise AssertionError(f"os.rename fallback must not be called: {s} -> {d}")
+        # Pre-create occupied destination folder to verify v2.3.2 fallback never clobbers existing entries
+        taken_dst = self.root / "mv_nc_taken_dst"
+        taken_dst.mkdir()
+        (taken_dst / "mv_nc_dir").mkdir()
+        (taken_dst / "mv_nc_dir" / "orig.txt").write_bytes(b"orig-dir")
+        (taken_dst / "mv_nc_file.txt").write_bytes(b"orig-file")
+        (taken_dst / "mv_nc_sym").write_bytes(b"orig-sym")
+        taken_dst_id = self._dir_id("/mv_nc_taken_dst")
 
         no_link_err = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
         for name, kind in (("mv_nc_dir", "dir"), ("mv_nc_file.txt", "file")):
@@ -2632,8 +2638,20 @@ class HttpApiFeatureTests(ServerCase):
             with (
                 mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
                 mock.patch.object(os, "link", side_effect=OSError(no_link_err, "not supported")),
-                mock.patch.object(os, "rename", side_effect=_trap_rename),
             ):
+                # Existing target MUST still be rejected with 409 conflict
+                st_c, _hc, d_c = self.json_request(
+                    "POST",
+                    "/_tfb/api/move",
+                    {
+                        "sources": [f"/{name}"],
+                        "destination": "/mv_nc_taken_dst",
+                        "expected": {f"/{name}": {"kind": kind, "rev": ent["rev"]}},
+                        "expected_dest_id": taken_dst_id,
+                    },
+                )
+                self.assertEqual(st_c, 409, (name, d_c))
+                # Absent target succeeds via v2.3.2 dir-locked fallback
                 st_m, _hm, d_m = self.json_request(
                     "POST",
                     "/_tfb/api/move",
@@ -2644,16 +2662,23 @@ class HttpApiFeatureTests(ServerCase):
                         "expected_dest_id": dst_id,
                     },
                 )
-            self.assertEqual(st_m, 409, (name, d_m))
-            self.assertEqual(d_m.get("code"), "no_clobber_unsupported", (name, d_m))
-            self.assertFalse((dst_dir / name).exists() or (dst_dir / name).is_symlink(), name)
+            self.assertEqual(st_m, 200, (name, d_m))
+            self.assertTrue((dst_dir / name).exists(), name)
+            self.assertFalse((self.root / name).exists(), name)
 
         sym_ent = by_name["mv_nc_sym"]
-        sym_same_dev = sym_p.lstat().st_dev == dst_dir.stat().st_dev
-        with (
-            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-            mock.patch.object(os, "rename", side_effect=_trap_rename),
-        ):
+        with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
+            st_sc, _hsc, d_sc = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/mv_nc_sym"],
+                    "destination": "/mv_nc_taken_dst",
+                    "expected": {"/mv_nc_sym": {"kind": "symlink", "rev": sym_ent["rev"]}},
+                    "expected_dest_id": taken_dst_id,
+                },
+            )
+            self.assertEqual(st_sc, 409, d_sc)
             st_s, _hs, d_s = self.json_request(
                 "POST",
                 "/_tfb/api/move",
@@ -2664,20 +2689,14 @@ class HttpApiFeatureTests(ServerCase):
                     "expected_dest_id": dst_id,
                 },
             )
-        if sym_same_dev:
-            self.assertEqual(st_s, 409, d_s)
-            self.assertEqual(d_s.get("code"), "no_clobber_unsupported", d_s)
-            self.assertTrue(sym_p.is_symlink())
-            self.assertEqual(os.readlink(sym_p), "mv_nc_target.txt")
-            self.assertFalse((dst_dir / "mv_nc_sym").is_symlink())
-        else:
-            # Linux overlayfs gives symlink lstat().st_dev != dir stat().st_dev; EXDEV uses atomic os.symlink
-            self.assertEqual(st_s, 200, d_s)
-            self.assertTrue((dst_dir / "mv_nc_sym").is_symlink())
-            self.assertEqual(os.readlink(dst_dir / "mv_nc_sym"), "mv_nc_target.txt")
-
-        self.assertEqual((src_dir / "item.txt").read_bytes(), b"dir-payload")
-        self.assertEqual(src_file.read_bytes(), b"file-payload")
+        self.assertEqual(st_s, 200, d_s)
+        self.assertTrue((dst_dir / "mv_nc_sym").is_symlink())
+        self.assertEqual(os.readlink(dst_dir / "mv_nc_sym"), "mv_nc_target.txt")
+        self.assertEqual((taken_dst / "mv_nc_dir" / "orig.txt").read_bytes(), b"orig-dir")
+        self.assertEqual((taken_dst / "mv_nc_file.txt").read_bytes(), b"orig-file")
+        self.assertEqual((taken_dst / "mv_nc_sym").read_bytes(), b"orig-sym")
+        self.assertEqual((dst_dir / "mv_nc_dir" / "item.txt").read_bytes(), b"dir-payload")
+        self.assertEqual((dst_dir / "mv_nc_file.txt").read_bytes(), b"file-payload")
 
 
 def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:
@@ -4538,13 +4557,18 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         d_spec = self._entry_spec("/a05_d")
 
         mp_body, mp_hdrs = self.multipart([("files", "mp_nc.txt", b"mp-data")])
+        existing_f = self.root / "a05_existing.txt"
+        existing_f.write_text("keep-existing", encoding="utf-8")
+        existing_d = self.root / "a05_existing_dir"
+        existing_d.mkdir()
+        (existing_d / "keep.txt").write_text("keep-existing-dir", encoding="utf-8")
 
         with (
             mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
             mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
         ):
             for pol in ("rename", "skip"):
-                st_r, h_r, b_r = self.json_request(
+                st_r, _h_r, b_r = self.json_request(
                     "POST",
                     f"/_tfb/api/upload?path=/&conflict={pol}",
                     b"raw-nc-data",
@@ -4554,17 +4578,46 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                         "X-TFB-Dest-Id": root_id,
                     },
                 )
-                self.assertEqual((st_r, b_r.get("code")), (409, "no_clobber_unsupported"), f"raw {pol}: {b_r}")
-                self.assertEqual(h_r.get("connection", "").lower(), "close")
+                self.assertEqual(st_r, 200, f"raw {pol}: {b_r}")
+                self.assertEqual((self.root / f"raw_nc_{pol}.txt").read_bytes(), b"raw-nc-data")
 
-                st_m, h_m, b_m = self.json_request(
+                st_m, _h_m, b_m = self.json_request(
                     "POST",
                     f"/_tfb/api/upload?path=/&conflict={pol}",
                     mp_body,
                     headers={**mp_hdrs, "X-TFB-Dest-Id": root_id},
                 )
-                self.assertEqual((st_m, b_m.get("code")), (409, "no_clobber_unsupported"), f"mp {pol}: {b_m}")
-                self.assertEqual(h_m.get("connection", "").lower(), "close")
+                self.assertEqual(st_m, 200, f"mp {pol}: {b_m}")
+
+            # Colliding raw upload under skip MUST NOT clobber existing target
+            st_sk, _h, b_sk = self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/&conflict=skip",
+                b"should-not-overwrite",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-TFB-Filename": "a05_existing.txt",
+                    "X-TFB-Dest-Id": root_id,
+                },
+            )
+            self.assertEqual(st_sk, 200, b_sk)
+            self.assertEqual(b_sk.get("count"), 0, b_sk)
+            self.assertEqual(existing_f.read_text(encoding="utf-8"), "keep-existing")
+
+            # Colliding raw upload under rename MUST save to "a05_existing (1).txt" without clobbering
+            st_rn, _h, b_rn = self.json_request(
+                "POST",
+                "/_tfb/api/upload?path=/&conflict=rename",
+                b"renamed-copy",
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-TFB-Filename": "a05_existing.txt",
+                    "X-TFB-Dest-Id": root_id,
+                },
+            )
+            self.assertEqual(st_rn, 200, b_rn)
+            self.assertEqual(existing_f.read_text(encoding="utf-8"), "keep-existing")
+            self.assertEqual((self.root / "a05_existing (1).txt").read_bytes(), b"renamed-copy")
 
             # Explicit overwrite remains allowed
             st_ow, _h, b_ow = self.json_request(
@@ -4580,38 +4633,56 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
             self.assertEqual(st_ow, 200, b_ow)
             self.assertEqual((self.root / "ow_ok.txt").read_bytes(), b"ow-bytes")
 
-            # Rename file & directory
-            st_rf, _h, b_rf = self.json_request(
-                "POST", "/_tfb/api/rename",
-                {"path": "/a05_f.txt", "new_name": "a05_f_new.txt", "expected_kind": "file", "expected_rev": f_spec["rev"]},
-            )
-            self.assertEqual((st_rf, b_rf.get("code")), (409, "no_clobber_unsupported"), b_rf)
-            self.assertTrue(src_file.exists())
-
-            st_rd, _h, b_rd = self.json_request(
-                "POST", "/_tfb/api/rename",
-                {"path": "/a05_d", "new_name": "a05_d_new", "expected_kind": "dir", "expected_rev": d_spec["rev"]},
-            )
-            self.assertEqual((st_rd, b_rd.get("code")), (409, "no_clobber_unsupported"), b_rd)
-            self.assertTrue(src_dir.is_dir())
-
-            # Move regular file
-            st_mv, _h, b_mv = self.json_request(
-                "POST", "/_tfb/api/move",
-                {"sources": ["/a05_f.txt"], "destination": "/a05_dst", "expected": {"/a05_f.txt": f_spec}, "expected_dest_id": dst_id},
-            )
-            self.assertEqual((st_mv, b_mv.get("code")), (409, "no_clobber_unsupported"), b_mv)
-            self.assertTrue(src_file.exists())
-
-            # Copy regular file & directory
+            # Copy regular file & directory (before moving/renaming sources)
             for src_disp, spec in (("/a05_f.txt", f_spec), ("/a05_d", d_spec)):
                 st_cp, _h, b_cp = self.json_request(
                     "POST", "/_tfb/api/copy",
                     {"sources": [src_disp], "destination": "/a05_dst", "expected": {src_disp: spec}, "expected_dest_id": dst_id},
                 )
-                self.assertEqual((st_cp, b_cp.get("code")), (409, "no_clobber_unsupported"), f"copy {src_disp}: {b_cp}")
+                self.assertEqual(st_cp, 200, f"copy {src_disp}: {b_cp}")
+            self.assertEqual((dst_dir / "a05_f.txt").read_text(encoding="utf-8"), "orig-file")
+            self.assertEqual((dst_dir / "a05_d" / "child.txt").read_text(encoding="utf-8"), "orig-dir")
 
-        self.assertEqual(list(dst_dir.iterdir()), [])
+            # Rename file & directory: refuse existing target (409), succeed on absent target (200)
+            st_rf_c, _h, b_rf_c = self.json_request(
+                "POST", "/_tfb/api/rename",
+                {"path": "/a05_f.txt", "new_name": "a05_existing.txt", "expected_kind": "file", "expected_rev": f_spec["rev"]},
+            )
+            self.assertEqual(st_rf_c, 409, b_rf_c)
+            self.assertEqual(existing_f.read_text(encoding="utf-8"), "keep-existing")
+
+            st_rf, _h, b_rf = self.json_request(
+                "POST", "/_tfb/api/rename",
+                {"path": "/a05_f.txt", "new_name": "a05_f_new.txt", "expected_kind": "file", "expected_rev": f_spec["rev"]},
+            )
+            self.assertEqual(st_rf, 200, b_rf)
+            self.assertFalse(src_file.exists())
+            self.assertEqual((self.root / "a05_f_new.txt").read_text(encoding="utf-8"), "orig-file")
+
+            st_rd_c, _h, b_rd_c = self.json_request(
+                "POST", "/_tfb/api/rename",
+                {"path": "/a05_d", "new_name": "a05_existing_dir", "expected_kind": "dir", "expected_rev": d_spec["rev"]},
+            )
+            self.assertEqual(st_rd_c, 409, b_rd_c)
+            self.assertEqual((existing_d / "keep.txt").read_text(encoding="utf-8"), "keep-existing-dir")
+
+            st_rd, _h, b_rd = self.json_request(
+                "POST", "/_tfb/api/rename",
+                {"path": "/a05_d", "new_name": "a05_d_new", "expected_kind": "dir", "expected_rev": d_spec["rev"]},
+            )
+            self.assertEqual(st_rd, 200, b_rd)
+            self.assertFalse(src_dir.exists())
+            self.assertEqual((self.root / "a05_d_new" / "child.txt").read_text(encoding="utf-8"), "orig-dir")
+
+            # Move regular file: refuse existing target in /a05_dst, succeed into absent slot
+            f_new_spec = self._entry_spec("/a05_f_new.txt")
+            st_mv, _h, b_mv = self.json_request(
+                "POST", "/_tfb/api/move",
+                {"sources": ["/a05_f_new.txt"], "destination": "/a05_dst", "expected": {"/a05_f_new.txt": f_new_spec}, "expected_dest_id": dst_id},
+            )
+            self.assertEqual(st_mv, 200, b_mv)
+            self.assertEqual((dst_dir / "a05_f_new.txt").read_text(encoding="utf-8"), "orig-file")
+
         self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in self.root.iterdir()))
 
     def test_v225_wave2_c08_http_save_copy_move_secondary_data_and_drift(self) -> None:
@@ -5098,7 +5169,7 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertEqual((d_late / "004.jpg").read_bytes(), b"LATE-HTTP-004")
         self.assertEqual((dst / "w2d_late" / "init.txt").read_bytes(), b"init-http")
 
-        # 2. Directory Move with EXDEV on src and rename-noreplace unsupported on staging -> 409 no_clobber_unsupported
+        # 2. v2.3.2: Directory Move with EXDEV on src and rename-noreplace unsupported -> succeeds via dir-locked fallback
         d_nc = self.root / "w2d_mv_nc"
         d_nc.mkdir()
         (d_nc / "k.txt").write_bytes(b"keep-mv-nc")
@@ -5110,10 +5181,7 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                 raise OSError(errno.EXDEV, "cross-device")
             return False
 
-        with (
-            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_then_unsup),
-            mock.patch.object(os, "rename", side_effect=AssertionError("os.rename fallback must not run")),
-        ):
+        with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_then_unsup):
             st_nc, _h, b_nc = self.json_request(
                 "POST",
                 "/_tfb/api/move",
@@ -5124,9 +5192,9 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                     "expected_dest_id": dst_id,
                 },
             )
-        self.assertEqual((st_nc, b_nc.get("code")), (409, "no_clobber_unsupported"), b_nc)
-        self.assertEqual((d_nc / "k.txt").read_bytes(), b"keep-mv-nc")
-        self.assertFalse((dst / "w2d_mv_nc").exists())
+        self.assertEqual(st_nc, 200, b_nc)
+        self.assertFalse(d_nc.exists())
+        self.assertEqual((dst / "w2d_mv_nc" / "k.txt").read_bytes(), b"keep-mv-nc")
         self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dst.iterdir()))
 
         # 3. Directory Move with EXDEV on src and existing target dir -> 409 conflict
@@ -5160,15 +5228,12 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertEqual((dst_clash / "dst.txt").read_bytes(), b"dst-keep")
         self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dst.iterdir()))
 
-        # 4. Directory Copy with rename-noreplace unsupported -> 409 no_clobber_unsupported (zero os.rename / staging residue)
+        # 4. v2.3.2: Directory Copy with rename-noreplace unsupported -> succeeds via dir-locked fallback (zero staging residue)
         d_cp = self.root / "w2d_cp_nc"
         d_cp.mkdir()
         (d_cp / "c.txt").write_bytes(b"cp-keep")
         d_cp_spec = self._entry_spec("/w2d_cp_nc")
-        with (
-            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-            mock.patch.object(os, "rename", side_effect=AssertionError("os.rename fallback must not run")),
-        ):
+        with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
             st_cp, _h, b_cp = self.json_request(
                 "POST",
                 "/_tfb/api/copy",
@@ -5179,18 +5244,22 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                     "expected_dest_id": dst_id,
                 },
             )
-        self.assertEqual((st_cp, b_cp.get("code")), (409, "no_clobber_unsupported"), b_cp)
+        self.assertEqual(st_cp, 200, b_cp)
         self.assertEqual((d_cp / "c.txt").read_bytes(), b"cp-keep")
-        self.assertFalse((dst / "w2d_cp_nc").exists())
+        self.assertEqual((dst / "w2d_cp_nc" / "c.txt").read_bytes(), b"cp-keep")
         self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in dst.iterdir()))
 
         # 5. Security guard precedence: cross-site CSRF -> 403, missing expected_dest_id -> 428 before move/copy execution
+        d_guard = self.root / "w2d_guard"
+        d_guard.mkdir()
+        (d_guard / "g.txt").write_bytes(b"guard")
+        d_guard_spec = self._entry_spec("/w2d_guard")
         with (
             mock.patch.object(BUNDLE, "move_entry_no_clobber", side_effect=AssertionError("move must not execute")),
             mock.patch.object(BUNDLE, "copy_tree_staged", side_effect=AssertionError("copy must not execute")),
         ):
-            for ep, spec in (("/_tfb/api/move", d_nc_spec), ("/_tfb/api/copy", d_cp_spec)):
-                src_p = "/w2d_mv_nc" if ep.endswith("move") else "/w2d_cp_nc"
+            for ep, spec in (("/_tfb/api/move", d_guard_spec), ("/_tfb/api/copy", d_guard_spec)):
+                src_p = "/w2d_guard"
                 st_csrf, _h, _b_csrf = self.json_request(
                     "POST",
                     ep,
@@ -5204,7 +5273,7 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                     {"sources": [src_p], "destination": "/w2d_dst", "expected": {src_p: spec}},
                 )
                 self.assertEqual(st_pre, 428, ep)
-        self.assertTrue(d_nc.is_dir() and d_cp.is_dir())
+        self.assertTrue(d_guard.is_dir() and d_cp.is_dir())
 
     def test_v225_wave3_a15_diff_unicode_separators_api_and_git_apply_roundtrip(self) -> None:
         import shutil
@@ -6083,6 +6152,186 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         self.assertTrue(b_41.get("retained_sources") and b_41.get("hint"), b_41)
         self.assertEqual(s41_src.read_bytes(), b"Z" * 65536)
         self.assertEqual((s41_dst / "s41_file.bin").stat().st_size, 1024)
+
+    def test_v232_ignore_secondary_data_escape_hatch_copy_move_save(self) -> None:
+        import errno
+
+        dst = self.root / "v232_sec_dst"
+        dst.mkdir()
+        dst_id = self._dir_id("/v232_sec_dst")
+
+        # 1. Save: default 409 secondary_data_unsupported; ignore_secondary_data=True succeeds
+        sv_f = self.root / "v232_sv.txt"
+        sv_f.write_text("before-save\n", encoding="utf-8")
+        st_e, _h, d_e = self.json_request("GET", "/_tfb/api/text?path=/v232_sv.txt&mode=edit")
+        self.assertEqual(st_e, 200, d_e)
+        edit_rev = d_e["rev"]
+
+        def _fail_sec(dst_p, _sec, src_p=None):
+            raise BUNDLE.SecondaryDataUnsupportedError(Path(src_p or dst_p), ["user.v232.tag"])
+
+        with mock.patch.object(BUNDLE, "write_and_verify_secondary_data", side_effect=_fail_sec):
+            st_sv0, _h, b_sv0 = self.json_request(
+                "POST",
+                "/_tfb/api/save",
+                {"path": "/v232_sv.txt", "content": "after-save\n", "expected_rev": edit_rev},
+            )
+            self.assertEqual((st_sv0, b_sv0.get("code")), (409, "secondary_data_unsupported"), b_sv0)
+            self.assertEqual(sv_f.read_text(encoding="utf-8"), "before-save\n")
+
+            st_sv1, _h, b_sv1 = self.json_request(
+                "POST",
+                "/_tfb/api/save",
+                {
+                    "path": "/v232_sv.txt",
+                    "content": "after-save\n",
+                    "expected_rev": edit_rev,
+                    "ignore_secondary_data": True,
+                },
+            )
+        self.assertEqual(st_sv1, 200, b_sv1)
+        self.assertEqual(sv_f.read_text(encoding="utf-8"), "after-save\n")
+
+        # 2. Copy (file & dir): default 409 secondary_data_unsupported; ignore_secondary_data=True succeeds
+        cp_f = self.root / "v232_cp.txt"
+        cp_f.write_bytes(b"copy-sec-bytes")
+        cp_d = self.root / "v232_cp_dir"
+        cp_d.mkdir()
+        (cp_d / "inner.txt").write_bytes(b"copy-dir-bytes")
+        cp_f_spec = self._entry_spec("/v232_cp.txt")
+        cp_d_spec = self._entry_spec("/v232_cp_dir")
+
+        with mock.patch.object(BUNDLE, "write_and_verify_secondary_data", side_effect=_fail_sec):
+            for src_p, spec in (("/v232_cp.txt", cp_f_spec), ("/v232_cp_dir", cp_d_spec)):
+                st_c0, _h, b_c0 = self.json_request(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {"sources": [src_p], "destination": "/v232_sec_dst", "expected": {src_p: spec}, "expected_dest_id": dst_id},
+                )
+                self.assertEqual((st_c0, b_c0.get("code")), (409, "secondary_data_unsupported"), (src_p, b_c0))
+                st_c1, _h, b_c1 = self.json_request(
+                    "POST",
+                    "/_tfb/api/copy",
+                    {
+                        "sources": [src_p],
+                        "destination": "/v232_sec_dst",
+                        "expected": {src_p: spec},
+                        "expected_dest_id": dst_id,
+                        "ignore_secondary_data": True,
+                    },
+                )
+                self.assertEqual(st_c1, 200, (src_p, b_c1))
+        self.assertEqual((dst / "v232_cp.txt").read_bytes(), b"copy-sec-bytes")
+        self.assertEqual((dst / "v232_cp_dir" / "inner.txt").read_bytes(), b"copy-dir-bytes")
+
+        # 3. Move (EXDEV file & dir): default 409 secondary_data_unsupported; ignore_secondary_data=True succeeds & cleans src
+        mv_f = self.root / "v232_mv.txt"
+        mv_f.write_bytes(b"move-sec-bytes")
+        mv_d = self.root / "v232_mv_dir"
+        mv_d.mkdir()
+        (mv_d / "leaf.txt").write_bytes(b"move-dir-bytes")
+        mv_f_spec = self._entry_spec("/v232_mv.txt")
+        mv_d_spec = self._entry_spec("/v232_mv_dir")
+        real_try_rn = BUNDLE._fs_try_rename_noreplace
+        exdev_srcs = {os.path.abspath(str(mv_f)), os.path.abspath(str(mv_d))}
+
+        def _exdev_mv(s: Path, d: Path) -> bool:
+            if os.path.abspath(str(s)) in exdev_srcs:
+                raise OSError(errno.EXDEV, "cross-device")
+            return real_try_rn(s, d)
+
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_mv),
+            mock.patch.object(BUNDLE, "write_and_verify_secondary_data", side_effect=_fail_sec),
+        ):
+            for src_p, spec in (("/v232_mv.txt", mv_f_spec), ("/v232_mv_dir", mv_d_spec)):
+                st_m0, _h, b_m0 = self.json_request(
+                    "POST",
+                    "/_tfb/api/move",
+                    {"sources": [src_p], "destination": "/v232_sec_dst", "expected": {src_p: spec}, "expected_dest_id": dst_id},
+                )
+                self.assertEqual((st_m0, b_m0.get("code")), (409, "secondary_data_unsupported"), (src_p, b_m0))
+                st_m1, _h, b_m1 = self.json_request(
+                    "POST",
+                    "/_tfb/api/move",
+                    {
+                        "sources": [src_p],
+                        "destination": "/v232_sec_dst",
+                        "expected": {src_p: spec},
+                        "expected_dest_id": dst_id,
+                        "ignore_secondary_data": True,
+                    },
+                )
+                self.assertEqual(st_m1, 200, (src_p, b_m1))
+        self.assertFalse(mv_f.exists())
+        self.assertFalse(mv_d.exists())
+        self.assertEqual((dst / "v232_mv.txt").read_bytes(), b"move-sec-bytes")
+        self.assertEqual((dst / "v232_mv_dir" / "leaf.txt").read_bytes(), b"move-dir-bytes")
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in dst.iterdir()))
+
+    def test_v232_break_hard_links_escape_hatch_cross_volume_move(self) -> None:
+        import errno
+
+        src_dir = self.root / "v232_hl_src"
+        (src_dir / "sub").mkdir(parents=True)
+        a_p = src_dir / "a.txt"
+        b_p = src_dir / "b.txt"
+        a_p.write_bytes(b"hard-linked-payload")
+        os.link(a_p, b_p)
+        (src_dir / "sub" / "c.txt").write_bytes(b"independent-leaf")
+        self.assertEqual(a_p.lstat().st_ino, b_p.lstat().st_ino)
+
+        dst = self.root / "v232_hl_dst"
+        dst.mkdir()
+        dst_id = self._dir_id("/v232_hl_dst")
+        src_spec = self._entry_spec("/v232_hl_src")
+        src_abs = os.path.abspath(str(src_dir))
+        real_try_rn = BUNDLE._fs_try_rename_noreplace
+
+        def _exdev_hl(s: Path, d: Path) -> bool:
+            if os.path.abspath(str(s)) == src_abs:
+                raise OSError(errno.EXDEV, "cross-device")
+            return real_try_rn(s, d)
+
+        no_hl_caps = dict(BUNDLE.get_volume_capabilities(dst), supports_hardlink=False)
+
+        with (
+            mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", side_effect=_exdev_hl),
+            mock.patch.object(BUNDLE, "get_volume_capabilities", return_value=no_hl_caps),
+        ):
+            # Default (break_hard_links=False) still returns 409 hard_link_cross_volume_unsupported
+            st_0, _h, b_0 = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {"sources": ["/v232_hl_src"], "destination": "/v232_hl_dst", "expected": {"/v232_hl_src": src_spec}, "expected_dest_id": dst_id},
+            )
+            self.assertEqual((st_0, b_0.get("code")), (409, "hard_link_cross_volume_unsupported"), b_0)
+            self.assertTrue(src_dir.is_dir())
+            self.assertFalse((dst / "v232_hl_src").exists())
+
+            # With break_hard_links=True: materializes independent copies and cleanly removes source directory
+            st_1, _h, b_1 = self.json_request(
+                "POST",
+                "/_tfb/api/move",
+                {
+                    "sources": ["/v232_hl_src"],
+                    "destination": "/v232_hl_dst",
+                    "expected": {"/v232_hl_src": src_spec},
+                    "expected_dest_id": dst_id,
+                    "break_hard_links": True,
+                },
+            )
+        self.assertEqual(st_1, 200, b_1)
+        self.assertFalse(src_dir.exists())
+        dst_a = dst / "v232_hl_src" / "a.txt"
+        dst_b = dst / "v232_hl_src" / "b.txt"
+        self.assertEqual(dst_a.read_bytes(), b"hard-linked-payload")
+        self.assertEqual(dst_b.read_bytes(), b"hard-linked-payload")
+        self.assertNotEqual(dst_a.lstat().st_ino, dst_b.lstat().st_ino)
+        self.assertEqual(dst_a.lstat().st_nlink, 1)
+        self.assertEqual(dst_b.lstat().st_nlink, 1)
+        self.assertEqual((dst / "v232_hl_src" / "sub" / "c.txt").read_bytes(), b"independent-leaf")
+        self.assertFalse(any(p.name.startswith(".tfb-tmp-") for p in dst.iterdir()))
 
 
 class V221AuthAndReadOnlyApiTests(ServerCase):
