@@ -60,6 +60,16 @@ function _mkPaneInner(lbl, isB, name, meta = "") {
     return inner;
 }
 
+function _resetDiffRenderState() {
+    diffState.flatItems = [];
+    diffState.renderedCount = 0;
+    diffState.changedHunks = [];
+    diffState.activeHunkIdx = -1;
+    diffState.tableEl = null;
+    diffState.tbodyEl = null;
+    diffState.loadMoreEl = null;
+}
+
 function _syncDiffToolbar() {
     const isText = Boolean(diffState.data && diffState.data.mode === "text");
     const isSplit = diffState.layout === "split";
@@ -85,7 +95,7 @@ function _syncDiffToolbar() {
         el.diffWrapBtn.textContent = diffState.wrap ? "Wrap: On" : "Wrap: Off";
     }
     _setDiffToggle(el.diffWsBtn, diffState.ignoreWs);
-    const disableNav = diffState.loading || diffState.changedHunks.length === 0;
+    const disableNav = diffState.loading || !diffState.data || diffState.changedHunks.length === 0;
     if (el.diffPrevBtn) el.diffPrevBtn.disabled = disableNav;
     if (el.diffNextBtn) el.diffNextBtn.disabled = disableNav;
     const patchReason = _getPatchUiBlockReason(diffState.data);
@@ -359,16 +369,16 @@ function _buildGapRowEl(gap, colSpan) {
 }
 
 function _updateHunkPosLabel() {
-    if (!el.diffHunkPos) return;
     const total = diffState.changedHunks.length;
     const cur = total > 0 && diffState.activeHunkIdx >= 0 ? diffState.activeHunkIdx + 1 : 0;
-    el.diffHunkPos.textContent = `${cur}/${total}`;
-    const disableNav = diffState.loading || total === 0;
+    if (el.diffHunkPos) el.diffHunkPos.textContent = `${cur}/${total}`;
+    const disableNav = diffState.loading || !diffState.data || total === 0;
     if (el.diffPrevBtn) el.diffPrevBtn.disabled = disableNav;
     if (el.diffNextBtn) el.diffNextBtn.disabled = disableNav;
 }
 
 function _jumpToHunk(delta) {
+    if (diffState.loading || !diffState.data) return;
     const total = diffState.changedHunks.length;
     if (!total) return;
     diffState.activeHunkIdx = diffState.activeHunkIdx < 0

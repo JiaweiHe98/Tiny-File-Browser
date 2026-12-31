@@ -462,7 +462,8 @@ async function submitPicker() {
             const stillLeft = pickerState.paths.some((p) => !doneSet.has(p));
             let canceled = false;
             if (stillLeft && op === "move" && !extraFlags.force && _isForceableConflict(err)) {
-                const remName = remItems.length === 1 ? (remItems[0].name || "") : "";
+                const leftItems = pickerState.items.filter((it) => it && !doneSet.has(it.path));
+                const remName = leftItems.length === 1 ? (leftItems[0].name || "") : "";
                 if (await _confirmForceAction("Move", false, remName)) {
                     extraFlags.force = true;
                     continue;
