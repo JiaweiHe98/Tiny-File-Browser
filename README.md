@@ -1,6 +1,6 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.3.2`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**Tiny File Browser (`v2.3.3`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
 [Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
@@ -12,7 +12,7 @@ Navigate effortlessly with the unified directory address bar (crisp SVG up-one-f
 ![Main file browser view with unified address bar, view toggle, and custom dropdown](docs/screenshots/main-view.png)
 
 ### Multi-Select Bulk Actions, Diff & Context Menu
-Select individual items, ranges (`Shift+Click`), or Card Mode blank-space Marquee boxes using the zero-shift bulk header bar (with indeterminate Select All, honest mixed counts, smart `Download` vs `Download ZIP`, 2-file `Diff`, and zero-jump Move/Copy picker), toggle per-row `···` menus, or right-click rows, cards, or blank canvas for smart single/bulk/canvas context menus (`Compare files (Diff)`, `Compare with...`, `Download ZIP`, `Move...`, `Copy...`, `Delete`).
+Select individual items, ranges (`Shift+Click`), or Card Mode blank-space Marquee boxes using the zero-shift bulk header bar (with indeterminate Select All, honest mixed counts, smart `Download` vs `Download ZIP`, 2-file `Diff`, and zero-jump Move/Copy picker), toggle per-row `···` menus, or right-click rows, cards, or blank canvas for smart single/bulk/canvas context menus (`Compare files (Diff)`, `Compare with...`, `Download ZIP`, `Move to...`, `Copy to...`, `Delete`).
 
 ![Multi-select bulk action bar with Diff and smart bulk right-click context menu](docs/screenshots/bulk-and-actions.png)
 
@@ -30,8 +30,8 @@ Toggle between Light and Dark themes anytime with the header Sun/Moon button (`#
 
 ## Highlights
 
-- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~509.7 KiB` on disk, `~147.4 KiB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
-- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~64.0 KiB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs, zero eager EXIF/thumb/snippet/diff fetches), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY`.
+- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~512.4 KiB` on disk, `~148.2 KiB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
+- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~64.6 KiB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs, zero eager EXIF/thumb/snippet/diff fetches), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY`.
 - **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
 - **Coherent resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, strong `If-Match` (`412`), `If-Range`, and POSIX zero-copy `os.sendfile()` (only for `> 64 MiB` quiescent fine-volume full downloads); `<= 2 MiB` responses serve verified RAM snapshots, size-unbounded two-pass open-fd coherence guards coarse-volume, `< 5 s` recent, and `<= 64 MiB` downloads plus `O(send_len)` `Range` slices (aborting short of `Content-Length` on drift while preserving open-fd delivery on atomic pathname replacement), and `Copy curl command` emits a non-clobbering `mktemp` transfer with `ln`+`rm` or guarded `mv -n` fallback.
 - **Zero-temp-disk fail-loud streaming archives with smart naming:** Preflight readability and refuse POSIX special files (`403 unsupported_archive_member`), preserve empty dirs after filtering, and stream any folder or multi-selection as `.zip` (`ZIP_STORED` default or `ZIP_DEFLATED`) or `.tar`/`.tar.gz` without temp disk usage (size-unbounded two-pass per-member checks for coarse-volume, `< 5 s` recent, and `<= 64 MiB` members abort cleanly without closing CD/EOF/chunk terminators on drift), using descriptive `<context>_<items>_<YYYYMMDD-HHMM>` filenames and dual `Content-Disposition` headers.
@@ -212,4 +212,4 @@ python3 -BP -m unittest test_file_browser.py
 - [v2.1.3 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
 - [v2.1.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
 - [Audit & Improvement Plan (Archived)](docs/archive/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`, `v2.2.3`, `v2.2.4`, `v2.2.5`, `v2.3.0`, `v2.3.1`, `v2.3.2`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`, `v2.2.3`, `v2.2.4`, `v2.2.5`, `v2.3.0`, `v2.3.1`, `v2.3.2`, `v2.3.3`)

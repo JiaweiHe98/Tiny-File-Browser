@@ -1,6 +1,6 @@
 # Tiny File Browser v2.3.3 — Bug Fixes (#23–#26) & Friendly Integrity UX
 
-> **Current Step:** `Wave 1a` (complete, ready for `Wave 1b`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ▶` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
+> **Current Step:** `Release-A` (synced, ready for `Release-B`/`Release-C`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ✓` · `Release-A ✓` · `Release-B ▶` · `Release-C ○`  
 > **Baseline:** `v2.3.2` (`0642560`) | **Delivery:** Single-pass (`1 Dev` → `1 Test` → `Release`)  
 > **Canonical Contracts:** [architecture/file-semantics.md](architecture/file-semantics.md) · [architecture/frontend-ui.md](architecture/frontend-ui.md)
 
