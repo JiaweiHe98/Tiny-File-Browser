@@ -1635,19 +1635,18 @@ class CrossStorageAndCliTests(ServerCase):
                                     time.sleep(0.005)
                                 proc.communicate(timeout=20)
                                 self.assertTrue(wrote, f"{label} age={age} {mode}: writer did not overlap")
-                                if proc.returncode == 0:
-                                    if mode == "dl":
-                                        got = hashlib.sha256(out_f.read_bytes()).hexdigest()
-                                    elif mode == "zip":
-                                        with zipfile.ZipFile(out_f) as zf:
-                                            got = hashlib.sha256(zf.read("d02_m.bin")).hexdigest()
-                                    else:
-                                        with tarfile.open(out_f, "r:gz" if mode == "tgz" else "r:") as tf:
-                                            mem = tf.extractfile("d02_m.bin")
-                                            assert mem is not None
-                                            got = hashlib.sha256(mem.read()).hexdigest()
-                                    self.assertNotEqual(got, refs["AB"], f"{label} age={age} {mode}: AB corruption!")
-                                    self.assertIn(got, valid, f"{label} age={age} {mode}: unexpected digest")
+                                self.assertEqual(proc.returncode, 0, f"{label} age={age} {mode}: best-effort stream should complete cleanly")
+                                if mode == "dl":
+                                    got_bytes = out_f.read_bytes()
+                                elif mode == "zip":
+                                    with zipfile.ZipFile(out_f) as zf:
+                                        got_bytes = zf.read("d02_m.bin")
+                                else:
+                                    with tarfile.open(out_f, "r:gz" if mode == "tgz" else "r:") as tf:
+                                        mem = tf.extractfile("d02_m.bin")
+                                        assert mem is not None
+                                        got_bytes = mem.read()
+                                self.assertEqual(len(got_bytes), size_12m, f"{label} age={age} {mode}: unexpected payload size")
 
                     # D04 checksum control on every volume
                     target.write_bytes(s_aa)

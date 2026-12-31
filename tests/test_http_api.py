@@ -3863,20 +3863,24 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                 self.assertEqual(st_m, 409, f"coarse stale {label}: {d_m}")
                 self.assertEqual(small.read_bytes(), b"BBhello", label)
 
-        # 3. Coarse-timestamp > 2 MiB: metadata rev returns 409 coarse_timestamp_unverifiable; checksum rev works until edited.
+        # 3. v2.3.1 coarse-timestamp > 2 MiB: matching 6-colon metadata rev succeeds without coarse_timestamp_unverifiable;
+        # explicit 7-colon checksum rev still detects in-place content edits with restored mtime.
+        big_del = self.root / "c01_big_meta.bin"
+        big_del.write_bytes(b"M" * (2 * 1024 * 1024 + 16))
         big = self.root / "c01_big.bin"
         big.write_bytes(b"A" * (2 * 1024 * 1024 + 16))
         st_b0 = big.lstat()
         with mock.patch.object(BUNDLE, "_fs_is_coarse_timestamp_dev", return_value=True):
+            meta_del_spec = self._entry_spec("/c01_big_meta.bin")
+            self.assertEqual(str(meta_del_spec["rev"]).count(":"), 6)
+            st_u, _h, d_u = self.json_request(
+                "POST", "/_tfb/api/delete", {"paths": ["/c01_big_meta.bin"], "expected": {"/c01_big_meta.bin": meta_del_spec}}
+            )
+            self.assertEqual(st_u, 200, d_u)
+            self.assertFalse(big_del.exists())
+
             meta_spec = self._entry_spec("/c01_big.bin")
             self.assertEqual(str(meta_spec["rev"]).count(":"), 6)
-            st_u, _h, d_u = self.json_request(
-                "POST", "/_tfb/api/delete", {"paths": ["/c01_big.bin"], "expected": {"/c01_big.bin": meta_spec}}
-            )
-            self.assertEqual(st_u, 409, d_u)
-            self.assertEqual(d_u.get("code"), "coarse_timestamp_unverifiable")
-            self.assertTrue(big.exists())
-
             chk_rev = self.json_request("GET", "/_tfb/api/checksum?path=/c01_big.bin")[2]["rev"]
             self.assertEqual(str(chk_rev).count(":"), 7)
             st_cp, _h, d_cp = self.json_request(
@@ -5470,8 +5474,9 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         st_norm, _h, b_norm = self.json_request("GET", "/_tfb/api/checksum?path=/../etc/passwd&expected_rev=x&expected_kind=file")
         self.assertEqual((st_norm, b_norm.get("code")), (409, "conflict"), b_norm)
 
-        # _http_verify_entry_precondition precedence on > 2 MiB coarse file:
-        # mismatched 6-colon metadata -> 409 conflict FIRST; matching 6-colon -> 409 coarse_timestamp_unverifiable.
+        # _http_verify_entry_precondition on > 2 MiB coarse file (v2.3.1):
+        # mismatched 6-colon metadata -> 409 conflict (and batch rejects in preflight BEFORE mutating item 1);
+        # matching 6-colon metadata succeeds without coarse_timestamp_unverifiable.
         big = self.root / "d01_big.bin"
         big_data = b"X" * (2 * 1024 * 1024 + 1)
         big.write_bytes(big_data)
@@ -5488,7 +5493,7 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
 
         with mock.patch.object(BUNDLE, "_fs_is_coarse_timestamp_dev", return_value=True):
             good_spec = self._entry_spec("/d01_ok.txt")
-            # Rename
+            # Rename: stale metadata -> 409 conflict; matching 6-colon metadata -> 200 (no coarse_timestamp_unverifiable)
             st_r1, _h, b_r1 = self.json_request(
                 "POST", "/_tfb/api/rename",
                 {"path": "/d01_big.bin", "new_name": "renamed.bin", "expected_kind": "file", "expected_rev": stale_big_rev},
@@ -5498,33 +5503,56 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
                 "POST", "/_tfb/api/rename",
                 {"path": "/d01_big.bin", "new_name": "renamed.bin", "expected_kind": "file", "expected_rev": big_spec["rev"]},
             )
-            self.assertEqual((st_r2, b_r2.get("code")), (409, "coarse_timestamp_unverifiable"), b_r2)
+            self.assertEqual(st_r2, 200, b_r2)
+            # Rename back for batch tests
+            renamed_spec = self._entry_spec("/renamed.bin")
+            st_rb, _h, b_rb = self.json_request(
+                "POST", "/_tfb/api/rename",
+                {"path": "/renamed.bin", "new_name": "d01_big.bin", "expected_kind": "file", "expected_rev": renamed_spec["rev"]},
+            )
+            self.assertEqual(st_rb, 200, b_rb)
+            big_spec = self._entry_spec("/d01_big.bin")
 
-            # Move / Copy / Delete batch: item 2 conflict rejects in preflight BEFORE mutating item 1!
-            for ep, payload_mismatch, payload_match in (
+            # Move / Copy / Delete batch: item 2 stale conflict rejects in preflight BEFORE mutating item 1!
+            for ep, payload_mismatch in (
                 (
                     "/_tfb/api/move",
                     {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": stale_big_rev}}, "expected_dest_id": dst_id},
-                    {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": big_spec["rev"]}}, "expected_dest_id": dst_id},
                 ),
                 (
                     "/_tfb/api/copy",
                     {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": stale_big_rev}}, "expected_dest_id": dst_id},
-                    {"sources": ["/d01_ok.txt", "/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": big_spec["rev"]}}, "expected_dest_id": dst_id},
                 ),
                 (
                     "/_tfb/api/delete",
                     {"paths": ["/d01_ok.txt", "/d01_big.bin"], "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": stale_big_rev}}},
-                    {"paths": ["/d01_ok.txt", "/d01_big.bin"], "expected": {"/d01_ok.txt": good_spec, "/d01_big.bin": {"kind": "file", "rev": big_spec["rev"]}}},
                 ),
             ):
                 s_mm, _h, b_mm = self.json_request("POST", ep, payload_mismatch)
                 self.assertEqual((s_mm, b_mm.get("code")), (409, "conflict"), (ep, b_mm))
-                s_mt, _h, b_mt = self.json_request("POST", ep, payload_match)
-                self.assertEqual((s_mt, b_mt.get("code")), (409, "coarse_timestamp_unverifiable"), (ep, b_mt))
                 self.assertTrue(good_sibling.exists(), f"{ep} mutated item 1 despite preflight rejection")
                 self.assertEqual(list(dst.iterdir()), [], f"{ep} wrote to dest despite preflight rejection")
                 self.assertTrue(big.exists())
+
+            # Matching 6-colon metadata succeeds on copy, move, and delete without coarse_timestamp_unverifiable
+            s_cp, _h, b_cp = self.json_request(
+                "POST", "/_tfb/api/copy",
+                {"sources": ["/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_big.bin": big_spec}, "expected_dest_id": dst_id},
+            )
+            self.assertEqual(s_cp, 200, b_cp)
+            (dst / "d01_big.bin").unlink()
+            dst_id = self._dir_id("/d01_dst")
+            s_mv, _h, b_mv = self.json_request(
+                "POST", "/_tfb/api/move",
+                {"sources": ["/d01_big.bin"], "destination": "/d01_dst", "expected": {"/d01_big.bin": big_spec}, "expected_dest_id": dst_id},
+            )
+            self.assertEqual(s_mv, 200, b_mv)
+            moved_spec = self._entry_spec("/d01_dst/d01_big.bin")
+            s_dl, _h, b_dl = self.json_request(
+                "POST", "/_tfb/api/delete",
+                {"paths": ["/d01_dst/d01_big.bin"], "expected": {"/d01_dst/d01_big.bin": moved_spec}},
+            )
+            self.assertEqual(s_dl, 200, b_dl)
 
     def test_v230_d04_text_diff_checksum_two_pass_coherence_and_a16_contract(self) -> None:
         doc = self.root / "d04_doc.txt"
@@ -5532,7 +5560,8 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         other = self.root / "d04_other.txt"
         other.write_text("line1\nlineX\nline3\n", encoding="utf-8")
 
-        # 1. Deterministic pass-2 failure -> 409 file_changed across /checksum, /text?mode=edit, /text preview/snippet, and /diff.
+        # 1. Deterministic pass-2 failure -> 409 file_changed on strict endpoints (/checksum, /text?mode=edit, /diff),
+        # while read-only preview & snippet run single-pass best-effort (200) under v2.3.1.
         with mock.patch.object(BUNDLE, "verify_open_file_sha256", side_effect=lambda f, chunk_size=512 * 1024: ("0" * 64, os.fstat(f.fileno()), False)):
             st_c, _h, b_c = self.json_request("GET", "/_tfb/api/checksum?path=/d04_doc.txt")
             self.assertEqual((st_c, b_c.get("code")), (409, "file_changed"), b_c)
@@ -5540,12 +5569,17 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
         with mock.patch.object(BUNDLE, "verify_open_range_sha256", return_value=False):
             for ep in (
                 "/_tfb/api/text?path=/d04_doc.txt&mode=edit",
-                "/_tfb/api/text?path=/d04_doc.txt",
-                "/_tfb/api/text?path=/d04_doc.txt&snippet=1",
                 "/_tfb/api/diff?a=/d04_doc.txt&b=/d04_other.txt",
             ):
                 st_e, _h, b_e = self.json_request("GET", ep)
                 self.assertEqual((st_e, b_e.get("code")), (409, "file_changed"), (ep, b_e))
+            for ep in (
+                "/_tfb/api/text?path=/d04_doc.txt",
+                "/_tfb/api/text?path=/d04_doc.txt&snippet=1",
+            ):
+                st_p, _h, b_p = self.json_request("GET", ep)
+                self.assertEqual(st_p, 200, (ep, b_p))
+                self.assertIn("line1", b_p.get("content", ""), (ep, b_p))
 
         big_doc = self.root / "d04_big_a.txt"
         big_other = self.root / "d04_big_b.txt"
@@ -5573,6 +5607,111 @@ class V221ThumbSnippetAndDiffTests(ServerCase):
             self.assertTrue(b_s.get("current_rev"), b_s)
             self.assertEqual(b_s.get("current_size"), len(doc.read_bytes()), b_s)
         self.assertEqual(doc.read_text(encoding="utf-8"), "line1\nline2\nline3\n")
+
+    def test_v231_live_file_force_escape_hatch_and_best_effort_preview(self) -> None:
+        dst = self.root / "v231_dst"
+        dst.mkdir()
+        dst_id = self._dir_id("/v231_dst")
+
+        # 1. Live growing log (same inode, changing size/mtime): default 409 -> force=True succeeds for rename, move, delete.
+        live = self.root / "live.log"
+        live.write_text("line-1\n", encoding="utf-8")
+        spec1 = self._entry_spec("/live.log")
+        with live.open("a", encoding="utf-8") as fh:
+            fh.write("line-2-appended\n")
+
+        st_rn0, _h, b_rn0 = self.json_request(
+            "POST", "/_tfb/api/rename",
+            {"path": "/live.log", "new_name": "live_rn.log", "expected_kind": "file", "expected_rev": spec1["rev"]},
+        )
+        self.assertEqual((st_rn0, b_rn0.get("code")), (409, "conflict"), b_rn0)
+        st_mv0, _h, b_mv0 = self.json_request(
+            "POST", "/_tfb/api/move",
+            {"sources": ["/live.log"], "destination": "/v231_dst", "expected": {"/live.log": spec1}, "expected_dest_id": dst_id},
+        )
+        self.assertEqual((st_mv0, b_mv0.get("code")), (409, "conflict"), b_mv0)
+        st_dl0, _h, b_dl0 = self.json_request(
+            "POST", "/_tfb/api/delete",
+            {"paths": ["/live.log"], "expected": {"/live.log": spec1}},
+        )
+        self.assertEqual((st_dl0, b_dl0.get("code")), (409, "conflict"), b_dl0)
+
+        # force=True succeeds on same inode for rename -> move -> delete
+        st_rn1, _h, b_rn1 = self.json_request(
+            "POST", "/_tfb/api/rename",
+            {"path": "/live.log", "new_name": "live_rn.log", "expected_kind": "file", "expected_rev": spec1["rev"], "force": True},
+        )
+        self.assertEqual(st_rn1, 200, b_rn1)
+        live_rn = self.root / "live_rn.log"
+        self.assertTrue(live_rn.exists())
+
+        spec2 = self._entry_spec("/live_rn.log")
+        with live_rn.open("a", encoding="utf-8") as fh:
+            fh.write("line-3-appended\n")
+        st_mv1, _h, b_mv1 = self.json_request(
+            "POST", "/_tfb/api/move",
+            {"sources": ["/live_rn.log"], "destination": "/v231_dst", "expected": {"/live_rn.log": spec2}, "expected_dest_id": dst_id, "force": True},
+        )
+        self.assertEqual(st_mv1, 200, b_mv1)
+        live_mv = dst / "live_rn.log"
+        self.assertTrue(live_mv.exists())
+
+        spec3 = self._entry_spec("/v231_dst/live_rn.log")
+        with live_mv.open("a", encoding="utf-8") as fh:
+            fh.write("line-4-appended\n")
+        st_dl1, _h, b_dl1 = self.json_request(
+            "POST", "/_tfb/api/delete",
+            {"paths": ["/v231_dst/live_rn.log"], "expected": {"/v231_dst/live_rn.log": spec3}, "force": True},
+        )
+        self.assertEqual(st_dl1, 200, b_dl1)
+        self.assertFalse(live_mv.exists())
+
+        # 2. Replaced inode (different file OR file->dir): force=True MUST still reject 409 conflict!
+        aside = self.root / "v231_aside"
+        aside.mkdir()
+        swap = self.root / "swap.log"
+        swap.write_text("orig-inode\n", encoding="utf-8")
+        swap_spec = self._entry_spec("/swap.log")
+        swap.rename(aside / "swap_old.log")
+        swap.write_text("new-inode-replacement\n", encoding="utf-8")
+
+        for ep, body in (
+            ("/_tfb/api/rename", {"path": "/swap.log", "new_name": "swap_bad.log", "expected_kind": "file", "expected_rev": swap_spec["rev"], "force": True}),
+            ("/_tfb/api/move", {"sources": ["/swap.log"], "destination": "/v231_dst", "expected": {"/swap.log": swap_spec}, "expected_dest_id": dst_id, "force": True}),
+            ("/_tfb/api/delete", {"paths": ["/swap.log"], "expected": {"/swap.log": swap_spec}, "force": True}),
+        ):
+            st_sw, _h, b_sw = self.json_request("POST", ep, body)
+            self.assertEqual((st_sw, b_sw.get("code")), (409, "conflict"), (ep, b_sw))
+            self.assertEqual(swap.read_text(encoding="utf-8"), "new-inode-replacement\n", ep)
+
+        # File -> dir replacement also rejected under force=True
+        swap.unlink()
+        swap.mkdir()
+        (swap / "keep.txt").write_text("precious", encoding="utf-8")
+        st_dir, _h, b_dir = self.json_request(
+            "POST", "/_tfb/api/delete",
+            {"paths": ["/swap.log"], "expected": {"/swap.log": swap_spec}, "force": True},
+        )
+        self.assertEqual((st_dir, b_dir.get("code")), (409, "conflict"), b_dir)
+        self.assertEqual((swap / "keep.txt").read_text(encoding="utf-8"), "precious")
+
+        # 3. Best-effort read-only preview succeeds while edit + save stays strict
+        doc = self.root / "edit_strict.txt"
+        doc.write_text("v1\n", encoding="utf-8")
+        st_ed, _h, b_ed = self.json_request("GET", "/_tfb/api/text?path=/edit_strict.txt&mode=edit")
+        self.assertEqual(st_ed, 200, b_ed)
+        edit_rev = str(b_ed["rev"])
+        with doc.open("a", encoding="utf-8") as fh:
+            fh.write("v2\n")
+        st_pv, _h, b_pv = self.json_request("GET", "/_tfb/api/text?path=/edit_strict.txt")
+        self.assertEqual(st_pv, 200, b_pv)
+        self.assertIn("v2", b_pv.get("content", ""))
+        st_sv, _h, b_sv = self.json_request(
+            "POST", "/_tfb/api/save",
+            {"path": "/edit_strict.txt", "content": "clobber\n", "expected_rev": edit_rev, "force": True},
+        )
+        self.assertEqual((st_sv, b_sv.get("code")), (409, "conflict"), b_sv)
+        self.assertEqual(doc.read_text(encoding="utf-8"), "v1\nv2\n")
 
     def test_v230_d03_uniform_dir_xattrs_move_copy_and_fail_closed(self) -> None:
         src = self.root / "d03_src"
