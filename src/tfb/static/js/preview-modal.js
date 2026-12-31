@@ -427,7 +427,7 @@ async function _saveDraftAsCopy(entry, text, eol, bom) {
     return (data.saved && data.saved[0]) || copyName;
 }
 
-async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, snapshotText = null, expectedSessionId = null } = {}) {
+async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, ignoreSecondaryData = false, snapshotText = null, expectedSessionId = null } = {}) {
     const entry = state.previewEntry;
     const ta = document.getElementById("preview-editor-textarea");
     if (!entry || !ta || !isEditorActive()) return false;
@@ -455,7 +455,8 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
         if (
             state.previewQueuedSave &&
             state.previewQueuedSave.snapshotText === submittedText &&
-            state.previewQueuedSave.breakHardLinks === Boolean(breakHardLinks)
+            state.previewQueuedSave.breakHardLinks === Boolean(breakHardLinks) &&
+            state.previewQueuedSave.ignoreSecondaryData === Boolean(ignoreSecondaryData)
         ) {
             return state.previewInFlightPromise || false;
         }
@@ -463,6 +464,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
             snapshotText: submittedText,
             exitAfterSave: Boolean(exitAfterSave),
             breakHardLinks: Boolean(breakHardLinks),
+            ignoreSecondaryData: Boolean(ignoreSecondaryData),
             expectedSessionId: state.previewSessionId,
         };
         return state.previewInFlightPromise || false;
@@ -483,6 +485,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
                 eol,
                 bom,
                 break_hard_links: breakHardLinks,
+                ignore_secondary_data: ignoreSecondaryData,
             });
             if (sessionId !== state.previewSessionId) return true;
             state.previewRawText = submittedText;
@@ -546,7 +549,17 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, s
                 });
                 if (sessionId !== state.previewSessionId) return false;
                 if (ok) {
-                    return saveTextPreview({ exitAfterSave, breakHardLinks: true, snapshotText: submittedText, expectedSessionId: sessionId });
+                    return saveTextPreview({ exitAfterSave, breakHardLinks: true, ignoreSecondaryData, snapshotText: submittedText, expectedSessionId: sessionId });
+                }
+                _setEditorPhase("editing");
+                return false;
+            }
+            if (err && err.status === 409 && code === "secondary_data_unsupported" && !ignoreSecondaryData) {
+                _setEditorPhase("conflict");
+                const ok = await _confirmIgnoreSecondaryData("Save", err);
+                if (sessionId !== state.previewSessionId) return false;
+                if (ok) {
+                    return saveTextPreview({ exitAfterSave, breakHardLinks, ignoreSecondaryData: true, snapshotText: submittedText, expectedSessionId: sessionId });
                 }
                 _setEditorPhase("editing");
                 return false;

@@ -406,104 +406,93 @@ async function submitPicker() {
         return;
     }
     const op = pickerState.op;
+    const verb = op === "move" ? "Move" : "Copy";
     const dest = _pickerTargetDest();
     const destId = _pickerTargetDestId();
     pickerState.submitting = true;
     el.pickerSubmitBtn.disabled = true;
-    try {
-        const body = { sources: pickerState.paths, destination: dest };
-        if (destId) body.expected_dest_id = destId;
-        const expected = {};
-        for (const item of pickerState.items) {
-            if (item && item.path && (item.kind || item.rev)) {
-                expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
-            }
+    const extraFlags = {};
+    const doneSet = new Set();
+    let totalPartial = 0;
+    while (true) {
+        const remPaths = pickerState.paths.filter((p) => !doneSet.has(p));
+        const remItems = pickerState.items.filter((it) => it && !doneSet.has(it.path));
+        if (!remPaths.length) {
+            pickerState.submitting = false;
+            el.pickerDialog.close();
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+            return;
         }
-        if (Object.keys(expected).length) body.expected = expected;
-        const res = await apiPost("/_tfb/api/" + op, body);
-        pickerState.submitting = false;
-        el.pickerDialog.close();
-        if (Array.isArray(res.results)) applyBatchResults(res.results);
-        else clearSelection();
-        const past = op === "move" ? "Moved" : "Copied";
-        let note = `${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`;
-        if (Array.isArray(res.results) && res.results.length === 1 && res.results[0].destination) {
-            const actualName = _pickerBaseName(res.results[0].destination);
-            const origName = _pickerBaseName(res.results[0].source);
-            if (actualName && origName && actualName !== origName) {
-                note = `${note} as "${actualName}"`;
-            }
-        }
-        toast(note, "ok");
-        await loadDirectory(state.currentPath, { preserveScroll: true });
-    } catch (err) {
-        pickerState.submitting = false;
-        const resList = err && err.data && err.data.results;
-        const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
-        if (op === "move" && _isForceableConflict(err)) {
-            const doneSet = new Set((summary ? summary.completed : []).map((r) => r.source));
-            const remPaths = pickerState.paths.filter((p) => !doneSet.has(p));
-            const remItems = pickerState.items.filter((it) => it && !doneSet.has(it.path));
-            if (remPaths.length) {
-                const forceOk = await _confirmForceAction("Move", false);
-                if (forceOk) {
-                    const fBody = { sources: remPaths, destination: dest, force: true };
-                    if (destId) fBody.expected_dest_id = destId;
-                    const fExpected = {};
-                    for (const item of remItems) {
-                        if (item && item.path && (item.kind || item.rev)) {
-                            fExpected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
-                        }
-                    }
-                    if (Object.keys(fExpected).length) fBody.expected = fExpected;
-                    try {
-                        const fres = await apiPost("/_tfb/api/move", fBody);
-                        el.pickerDialog.close();
-                        if (Array.isArray(fres.results)) applyBatchResults(fres.results);
-                        else clearSelection();
-                        const totalMoved = (summary ? summary.completed.length : 0) + (fres.count || 0);
-                        toast(`Moved ${totalMoved} item${totalMoved === 1 ? "" : "s"} to ${dest}`, "ok");
-                        await loadDirectory(state.currentPath, { preserveScroll: true });
-                        return;
-                    } catch (forceErr) {
-                        const fList = forceErr && forceErr.data && forceErr.data.results;
-                        const fSummary = Array.isArray(fList) ? applyBatchResults(fList) : null;
-                        const allDone = new Set([
-                            ...(summary ? summary.completed : []).map((r) => r.source),
-                            ...(fSummary ? fSummary.completed : []).map((r) => r.source),
-                        ]);
-                        const totalDone = allDone.size;
-                        const totalPartial = (summary ? summary.partial.length : 0) + (fSummary ? fSummary.partial.length : 0);
-                        if (totalDone || totalPartial) {
-                            pickerState.paths = pickerState.paths.filter((p) => !allDone.has(p));
-                            pickerState.items = pickerState.items.filter((it) => it && !allDone.has(it.path));
-                            const statusMsg = `${totalDone} done${totalPartial ? ", " + totalPartial + " partial (source kept)" : ""}: ${formatApiError(forceErr, "Operation stopped")}`;
-                            setPickerStatus(statusMsg, "error");
-                        } else {
-                            setPickerStatus(formatApiError(forceErr, "Move failed"), "error");
-                        }
-                        updatePickerFooter(true);
-                        await loadDirectory(state.currentPath, { preserveScroll: true });
-                        return;
-                    }
+        try {
+            const body = { sources: remPaths, destination: dest, ...extraFlags };
+            if (destId) body.expected_dest_id = destId;
+            const expected = {};
+            for (const item of remItems) {
+                if (item && item.path && (item.kind || item.rev)) {
+                    expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
                 }
             }
-        }
-        const errMsg = formatApiError(err, "Operation failed");
-        if (summary && (summary.completed.length || summary.partial.length)) {
-            const doneSet = new Set(summary.completed.map((r) => r.source));
-            pickerState.paths = pickerState.paths.filter((p) => !doneSet.has(p));
-            pickerState.items = pickerState.items.filter((it) => it && !doneSet.has(it.path));
-            const statusMsg = `${summary.completed.length} done${summary.partial.length ? ", " + summary.partial.length + " partial (source kept)" : ""}: ${formatApiError(err, "Operation stopped")}`;
-            setPickerStatus(statusMsg, "error");
-            updatePickerFooter(true);
-            await loadDirectory(state.currentPath, { preserveScroll: true });
-        } else {
-            setPickerStatus(errMsg, "error");
-            updatePickerFooter(true);
-            if (err && err.status === 409) {
-                await loadDirectory(state.currentPath, { preserveScroll: true });
+            if (Object.keys(expected).length) body.expected = expected;
+            const res = await apiPost("/_tfb/api/" + op, body);
+            pickerState.submitting = false;
+            el.pickerDialog.close();
+            if (Array.isArray(res.results)) applyBatchResults(res.results);
+            else clearSelection();
+            const past = op === "move" ? "Moved" : "Copied";
+            const totalCount = doneSet.size + (res.count || 0);
+            let note = `${past} ${totalCount} item${totalCount === 1 ? "" : "s"} to ${dest}`;
+            if (doneSet.size === 0 && Array.isArray(res.results) && res.results.length === 1 && res.results[0].destination) {
+                const actualName = _pickerBaseName(res.results[0].destination);
+                const origName = _pickerBaseName(res.results[0].source);
+                if (actualName && origName && actualName !== origName) {
+                    note = `${note} as "${actualName}"`;
+                }
             }
+            toast(note, "ok");
+            await loadDirectory(state.currentPath, { preserveScroll: true });
+            return;
+        } catch (err) {
+            const resList = err && err.data && err.data.results;
+            const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+            if (summary) {
+                for (const r of summary.completed) doneSet.add(r.source);
+                totalPartial += summary.partial.length;
+            }
+            const code = err && err.data && err.data.code;
+            const stillLeft = pickerState.paths.some((p) => !doneSet.has(p));
+            if (stillLeft && op === "move" && !extraFlags.force && _isForceableConflict(err)) {
+                if (await _confirmForceAction("Move", false)) {
+                    extraFlags.force = true;
+                    continue;
+                }
+            } else if (stillLeft && err && err.status === 409 && code === "secondary_data_unsupported" && !extraFlags.ignore_secondary_data) {
+                if (await _confirmIgnoreSecondaryData(verb, err)) {
+                    extraFlags.ignore_secondary_data = true;
+                    continue;
+                }
+            } else if (stillLeft && op === "move" && err && err.status === 409 && code === "hard_link_cross_volume_unsupported" && !extraFlags.break_hard_links) {
+                if (await _confirmBreakCrossVolumeHardLinks(err)) {
+                    extraFlags.break_hard_links = true;
+                    continue;
+                }
+            }
+            pickerState.submitting = false;
+            const errMsg = formatApiError(err, "Operation failed");
+            if (doneSet.size || totalPartial) {
+                pickerState.paths = pickerState.paths.filter((p) => !doneSet.has(p));
+                pickerState.items = pickerState.items.filter((it) => it && !doneSet.has(it.path));
+                const statusMsg = `${doneSet.size} done${totalPartial ? ", " + totalPartial + " partial (source kept)" : ""}: ${formatApiError(err, "Operation stopped")}`;
+                setPickerStatus(statusMsg, "error");
+                updatePickerFooter(true);
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+            } else {
+                setPickerStatus(errMsg, "error");
+                updatePickerFooter(true);
+                if (err && err.status === 409) {
+                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                }
+            }
+            return;
         }
     }
 }

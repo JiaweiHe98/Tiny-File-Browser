@@ -42,6 +42,34 @@ async function _confirmForceAction(verb, danger = false) {
     });
 }
 
+async function _confirmIgnoreSecondaryData(verb, err) {
+    const attrs = Array.isArray(err && err.data && err.data.failed_attrs) ? err.data.failed_attrs : [];
+    const attrNote = attrs.length
+        ? `Unsupported attributes: ${attrs.slice(0, 4).join(", ")}${attrs.length > 4 ? ` (+${attrs.length - 4} more)` : ""}.`
+        : "The destination filesystem does not support preserving extended attributes or resource forks.";
+    return openConfirm({
+        title: "Extended Attributes Unsupported",
+        message: `${verb} could not preserve extended attributes on the destination storage. Continue without them?`,
+        hint: `${attrNote} File contents will still be copied and verified.`,
+        confirmText: "Continue without attributes",
+        danger: false,
+    });
+}
+
+async function _confirmBreakCrossVolumeHardLinks(err) {
+    const groups = Array.isArray(err && err.data && err.data.hard_link_groups) ? err.data.hard_link_groups : [];
+    const countNote = groups.length
+        ? `Detected ${groups.length} hard-linked file group${groups.length === 1 ? "" : "s"}.`
+        : "The folder contains hard-linked files.";
+    return openConfirm({
+        title: "Hard Links Unsupported on Destination",
+        message: "Destination storage does not support hard links. Move these files as independent copies instead?",
+        hint: `${countNote} Each linked path will become a separate copy on the destination volume.`,
+        confirmText: "Move as independent copies",
+        danger: false,
+    });
+}
+
 function formatCoarseVerificationNotice(verifiedList) {
     if (!Array.isArray(verifiedList) || !verifiedList.length) return "";
     if (verifiedList.length === 1) {

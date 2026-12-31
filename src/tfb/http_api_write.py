@@ -349,6 +349,7 @@ class _HttpWriteApiMixin:
             )
             return
         break_hard_links = bool(payload.get("break_hard_links", False))
+        ignore_secondary_data = bool(payload.get("ignore_secondary_data", False))
 
         saved_ok = False
         self._begin_transfer()
@@ -461,7 +462,11 @@ class _HttpWriteApiMixin:
                                     out.write(encoded)
                                     out.flush()
                                     scope.bind_inode(os.fstat(out.fileno()))
-                                    write_and_verify_secondary_data(scope.path, orig_secondary, entry)
+                                    try:
+                                        write_and_verify_secondary_data(scope.path, orig_secondary, entry)
+                                    except SecondaryDataUnsupportedError:
+                                        if not ignore_secondary_data:
+                                            raise
                                     if os.name == "posix":
                                         os.fchmod(out.fileno(), st_cur.st_mode & 0o777)
                                     fsync_file_and_parent(out.fileno(), entry.parent)
@@ -813,6 +818,8 @@ class _HttpWriteApiMixin:
         expected_map = payload.get("expected")
         expected_dest_id = str(payload.get("expected_dest_id") or "").strip()
         force = bool(payload.get("force", False))
+        ignore_secondary_data = bool(payload.get("ignore_secondary_data", False))
+        break_hard_links = bool(payload.get("break_hard_links", False))
         if not isinstance(sources_raw, list) or not sources_raw:
             self.send_json({"ok": False, "error": "sources must be a non-empty list"}, HTTPStatus.BAD_REQUEST)
             return
@@ -979,7 +986,12 @@ class _HttpWriteApiMixin:
                         if active_err is not None:
                             _fail_move(HTTPStatus.CONFLICT, active_err[0], active_err[1])
                             break
-                        with _fs_move_context(self.root, self.cfg.chunk_size):
+                        with _fs_move_context(
+                            self.root,
+                            self.cfg.chunk_size,
+                            ignore_secondary_data=ignore_secondary_data,
+                            break_hard_links=break_hard_links,
+                        ):
                             move_entry_no_clobber(entry, target)
                         if _stat.S_ISREG(cur_lstat.st_mode):
                             ino_key = (cur_lstat.st_dev, cur_lstat.st_ino)
@@ -1081,6 +1093,7 @@ class _HttpWriteApiMixin:
         dest_raw = str(payload.get("destination", ""))
         expected_map = payload.get("expected")
         expected_dest_id = str(payload.get("expected_dest_id") or "").strip()
+        ignore_secondary_data = bool(payload.get("ignore_secondary_data", False))
         if not isinstance(sources_raw, list) or not sources_raw:
             self.send_json({"ok": False, "error": "sources must be a non-empty list"}, HTTPStatus.BAD_REQUEST)
             return
@@ -1233,15 +1246,16 @@ class _HttpWriteApiMixin:
                         if not _http_dest_matches_id(self.root, dest_raw, self.cfg.follow_symlinks, pinned_dest_id):
                             _fail_copy(HTTPStatus.CONFLICT, "dest_changed", "destination folder changed on disk; copy stopped")
                             break
-                        target = copy_tree_staged(
-                            entry,
-                            dest_dir,
-                            entry.name,
-                            allow_rename=True,
-                            strict_no_clobber=True,
-                            chunk_size=self.cfg.chunk_size,
-                            root=self.root,
-                        )
+                        with _fs_move_context(self.root, self.cfg.chunk_size, ignore_secondary_data=ignore_secondary_data):
+                            target = copy_tree_staged(
+                                entry,
+                                dest_dir,
+                                entry.name,
+                                allow_rename=True,
+                                strict_no_clobber=True,
+                                chunk_size=self.cfg.chunk_size,
+                                root=self.root,
+                            )
                     else:
                         with StagingScope(
                             dest_dir,
@@ -1253,17 +1267,18 @@ class _HttpWriteApiMixin:
                             defer_create=True,
                         ) as scope:
                             try:
-                                _st, _sha, _sec, _tmp_ino = copy_file_verified(
-                                    entry,
-                                    scope.path,
-                                    chunk_size=self.cfg.chunk_size,
-                                    expected_st=cur_lstat,
-                                    max_retries=0,
-                                    register_staging=True,
-                                    parent_fd=scope.parent_fd,
-                                    staged_name=scope.name,
-                                    manage_staging=False,
-                                )
+                                with _fs_move_context(self.root, self.cfg.chunk_size, ignore_secondary_data=ignore_secondary_data):
+                                    _st, _sha, _sec, _tmp_ino = copy_file_verified(
+                                        entry,
+                                        scope.path,
+                                        chunk_size=self.cfg.chunk_size,
+                                        expected_st=cur_lstat,
+                                        max_retries=0,
+                                        register_staging=True,
+                                        parent_fd=scope.parent_fd,
+                                        staged_name=scope.name,
+                                        manage_staging=False,
+                                    )
                                 scope.bind_inode(scope.path.lstat())
                                 if scope.parent_fd >= 0:
                                     try:
