@@ -91,31 +91,46 @@ class E2ECrossStorageTests(E2EBaseCase):
                 page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
                 self.assertFalse(page.locator('tr[data-path="/g1_small.txt"] input[type="checkbox"]').is_checked(), label)
 
-                # D01 + D04: stationary coarse > 2 MiB verifies SHA-256 via /checksum?expected_rev=...; swap rejects 409 without opening confirm.
+                # D01 + D04 (v2.3.1): coarse > 2 MiB opens confirm directly without forced /checksum pre-hashing;
+                # swapped inode rejects 409 on both normal Delete and Force Delete while preserving big_b.
                 caps = BUNDLE.get_volume_capabilities(work)
                 if label == "local" or caps["coarse_timestamps"]:
-                    page.locator('tr[data-path="/g1_big.bin"] .row-btn[aria-haspopup="menu"]').click()
-                    page.wait_for_selector("#row-menu:not([hidden])")
-                    with page.expect_response(lambda r: "/_tfb/api/checksum" in r.url and r.status == 200) as chk:
+                    chk_reqs: list[str] = []
+                    on_chk = lambda req: chk_reqs.append(req.url) if "/_tfb/api/checksum" in req.url else None
+                    page.on("request", on_chk)
+                    try:
+                        page.locator('tr[data-path="/g1_big.bin"] .row-btn[aria-haspopup="menu"]').click()
+                        page.wait_for_selector("#row-menu:not([hidden])")
                         page.locator('#row-menu button:has-text("Delete")').click()
-                    self.assertIn("expected_rev=", chk.value.url, label)
-                    page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
-                    self.assertIn(sha_a, page.locator("#confirm-hint").text_content() or "", label)
-                    page.click("#confirm-cancel-btn")
-                    page.wait_for_selector("#confirm-dialog", state="hidden")
+                        page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
+                        self.assertEqual(chk_reqs, [], f"{label}: unexpected /checksum pre-hash: {chk_reqs}")
+                        page.click("#confirm-cancel-btn")
+                        page.wait_for_selector("#confirm-dialog", state="hidden")
 
-                    page.locator('tr[data-path="/g1_big.bin"] input[type="checkbox"]').check()
-                    (work / "g1_big.bin").rename(aside / "g1_big_orig.bin")
-                    (work / "g1_big.bin").write_bytes(big_b)
-                    with (
-                        page.expect_response(lambda r: "/_tfb/api/checksum" in r.url) as chk_sw,
-                        page.expect_response(lambda r: "/_tfb/api/list" in r.url),
-                    ):
+                        page.locator('tr[data-path="/g1_big.bin"] input[type="checkbox"]').check()
+                        (work / "g1_big.bin").rename(aside / "g1_big_orig.bin")
+                        (work / "g1_big.bin").write_bytes(big_b)
                         page.click("#bulk-delete-btn")
-                    self.assertEqual(chk_sw.value.status, 409, label)
-                    self.assertEqual((work / "g1_big.bin").read_bytes(), big_b, label)
+                        page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
+                        with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as del_sw:
+                            page.click("#confirm-submit-btn")
+                        self.assertEqual(del_sw.value.status, 409, label)
+                        page.wait_for_function(
+                            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')",
+                            timeout=5000,
+                        )
+                        with (
+                            page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as fdel_sw,
+                            page.expect_response(lambda r: "/_tfb/api/list" in r.url),
+                        ):
+                            page.click("#confirm-submit-btn")
+                        self.assertEqual(fdel_sw.value.status, 409, label)
+                        page.wait_for_selector("#confirm-dialog", state="hidden", timeout=5000)
+                        self.assertEqual((work / "g1_big.bin").read_bytes(), big_b, label)
+                    finally:
+                        page.remove_listener("request", on_chk)
             finally:
-                page.unroute("**/_tfb/api/list*", maybe_coarse_handler)
+                page.unroute_all(behavior="ignoreErrors")
 
     def test_v230_e2e_cross_storage_d03_d07_d08_picker_move_and_copy(self) -> None:
         vols = dict(_e2e_mounted_volumes())
