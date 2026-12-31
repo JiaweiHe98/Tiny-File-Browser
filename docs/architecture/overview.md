@@ -19,6 +19,7 @@
 - Native TLS/HTTPS termination or ACME certificate management.
 - Direct exposure to untrusted public networks without a VPN or reverse proxy.
 - Multi-user accounts, RBAC, or persistent server-side databases.
+- Database-style snapshot isolation or POSIX ACID transactions across external writers (see [File Operation Semantics & Explicit Non-Goals](file-semantics.md)).
 
 ---
 
@@ -37,7 +38,7 @@ Tiny-File-Browser/
 ├── docs/
 │   ├── README.md                # Documentation index & task-routing guide
 │   ├── design.md                # Stable entry point linking to architecture specs
-│   ├── upgrade-v2.3.0.md        # Active upgrade plan (archived when superseded)
+│   ├── upgrade-v2.3.1.md        # Active upgrade plan (archived when superseded)
 │   ├── waivers.json             # Canonical approved-exception registry
 │   ├── architecture/            # Living subsystem specs & budgets.json
 │   ├── audits/                  # Immutable independent audit reports (verbatim)
@@ -116,6 +117,7 @@ flowchart TD
 ## 4. Related Living Documents
 
 - [Documentation Index](../README.md) — master guide to all living docs, screenshots, and archives
+- [File Operation Semantics & Non-Goals](file-semantics.md) — hard guarantees, best-effort defaults, escape hatches, and explicit non-goals
 - [Backend Modules & HTTP/WS API](backend-and-api.md) — module catalog, flat namespace rules, and `/_tfb/*` contract
 - [Frontend UI & Responsive Architecture](frontend-ui.md) — SPA subsystems, state/interaction model, and z-index contract
 - [Security Model](security-model.md) — VPN trust boundary, confinement, CSRF, token auth, CSP, and atomic writes

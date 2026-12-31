@@ -127,18 +127,36 @@ function formatSelectionSummary(items) {
     };
 }
 
+function _revInodeKey(rev) {
+    const parts = String(rev || "").split(":");
+    if (parts.length < 4 || parts[0] !== "v1") return "";
+    if (parts[1] !== "file" && parts[1] !== "dir" && parts[1] !== "symlink") return "";
+    return `${parts[1]}:${parts[2]}:${parts[3]}`;
+}
+
 function reconcileSelection(freshMap, { fallbackMap = null, notify = true } = {}) {
     const invalidated = [];
     for (const p of Array.from(state.selected)) {
         const pinned = state.selectedMeta.get(p);
         const fresh = (freshMap && freshMap.get(p)) || (fallbackMap && fallbackMap.get(p)) || null;
-        const unchanged = Boolean(
+        const exactMatch = Boolean(
             pinned &&
             fresh &&
             fresh.kind === pinned.kind &&
             fresh.rev === pinned.rev
         );
-        if (!unchanged) {
+        const sameInode = Boolean(
+            !exactMatch &&
+            pinned &&
+            fresh &&
+            fresh.kind === pinned.kind &&
+            _revInodeKey(pinned.rev) &&
+            _revInodeKey(fresh.rev) === _revInodeKey(pinned.rev)
+        );
+        if (sameInode) {
+            const refreshed = freezePinnedEntry(fresh);
+            if (refreshed) state.selectedMeta.set(p, refreshed);
+        } else if (!exactMatch) {
             const label = (pinned && pinned.name) || (fresh && fresh.name) || (p.split("/").pop() || p);
             deselectPath(p);
             invalidated.push(label);

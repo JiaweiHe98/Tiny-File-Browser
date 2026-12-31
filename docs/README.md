@@ -10,6 +10,7 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | :--- | :--- |
 | [design.md](design.md) | Stable architecture entry point and release/branching summary |
 | [architecture/overview.md](architecture/overview.md) | Product identity, design principles, non-goals, repo layout, and runtime topology |
+| [architecture/file-semantics.md](architecture/file-semantics.md) | File operation behavioral contract: hard guarantees, best-effort/escape hatches, and explicit non-goals |
 | [architecture/backend-and-api.md](architecture/backend-and-api.md) | 20-module backend inventory, flat namespace rules, HTTP/1.1, `/_tfb/*` contract, WS/watcher |
 | [architecture/frontend-ui.md](architecture/frontend-ui.md) | Static asset inventory, SPA subsystems, responsive/theme invariants, z-index contract |
 | [architecture/security-model.md](architecture/security-model.md) | VPN trust boundary, confinement, CSRF, token auth, read-only mode, CSP, atomic writes |
@@ -25,11 +26,12 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | If you are working on... | Start with... |
 | :--- | :--- |
 | Adding or modifying a backend route or module | [architecture/backend-and-api.md](architecture/backend-and-api.md) + [architecture/security-model.md](architecture/security-model.md) |
+| Checking file-operation guarantees, escape hatches, or non-goals | [architecture/file-semantics.md](architecture/file-semantics.md) |
 | Modifying UI layout, modals, themes, or mobile responsiveness | [architecture/frontend-ui.md](architecture/frontend-ui.md) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
 | Rebuilding `file_browser.py` or checking size/context caps | [architecture/build-and-budget.md](architecture/build-and-budget.md) + [architecture/budgets.json](architecture/budgets.json) |
 | Running feature dev, independent QA, PRs, or releases | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) |
 | Requesting a test/budget/security exception | [waivers.json](waivers.json) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
-| Checking `v2.3.0` File Integrity Engine v2 refactor plan | [upgrade-v2.3.0.md](upgrade-v2.3.0.md) |
+| Checking `v2.3.1` / `v2.3.2` active & planned usability plans | [upgrade-v2.3.1.md](upgrade-v2.3.1.md) · [upgrade-v2.3.2.md](upgrade-v2.3.2.md) |
 | Reviewing independent audit findings & evidence | [Independent Audits](#6-independent-audits-docsaudits) |
 | Researching why a past version made a specific choice | [Historical Archive](#7-historical-archive-docsarchive) |
 
@@ -64,9 +66,10 @@ All 4 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated
 
 ---
 
-## 5. Active Upgrade Plan
+## 5. Active & Planned Upgrade Docs
 
-- [upgrade-v2.3.0.md](upgrade-v2.3.0.md) — `v2.3.0` File Integrity Engine v2 single-wave holistic refactor (`10` audit scenarios `D01`–`D10` + `5` Section-4 boundaries across `4` parallel `/teamwork` tracks) *(archived to `docs/archive/` when the next release starts)*
+- [upgrade-v2.3.1.md](upgrade-v2.3.1.md) — `v2.3.1` active-file ergonomics, best-effort defaults, inode-stable selection, and dedicated file-semantics contract *(active)*
+- [upgrade-v2.3.2.md](upgrade-v2.3.2.md) — `v2.3.2` cross-storage and heterogeneous mount escape hatches *(planned next)*
 
 ---
 
@@ -84,6 +87,7 @@ Immutable independent audit and handoff reports preserved verbatim for baseline 
 
 These documents are preserved verbatim as **immutable historical records**. Do not treat their paths, metrics, or checklists as current architecture specifications.
 
+- [archive/upgrade-v2.3.0.md](archive/upgrade-v2.3.0.md) — `v2.2.5 -> v2.3.0` File Integrity Engine v2 single-wave holistic refactor (`10` audit scenarios `D01`–`D10` + `5` Section-4 boundaries)
 - [archive/upgrade-v2.2.5.md](archive/upgrade-v2.2.5.md) — `v2.2.4 -> v2.2.5` cross-storage data integrity, snapshot consistency, and reliability release (`26` A/C findings + `6` remaining risks across `5` workstreams)
 - [archive/upgrade-v2.2.4.md](archive/upgrade-v2.2.4.md) — `v2.2.3 -> v2.2.4` data integrity, concurrency safety, and lossless operations release (`47` findings + `6` risk investigations across `7` workstreams)
 - [archive/upgrade-v2.2.3.md](archive/upgrade-v2.2.3.md) — `v2.2.2 -> v2.2.3` functional code modularization (backend `http_*.py`, shared static manifest, JS/CSS split, zero forward refs, and Playwright E2E split)

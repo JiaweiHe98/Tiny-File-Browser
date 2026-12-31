@@ -263,6 +263,43 @@ document.addEventListener("drop", async (ev) => {
         } catch (err) {
             const resList = err && err.data && err.data.results;
             const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+            if (!copyMode && _isForceableConflict(err)) {
+                const doneSet = new Set((summary ? summary.completed : []).map((r) => r.source));
+                const remPaths = paths.filter((p) => !doneSet.has(p));
+                const remItems = pinnedItems.filter((it) => it && !doneSet.has(it.path));
+                if (remPaths.length) {
+                    const forceOk = await _confirmForceAction("Move", false);
+                    if (forceOk) {
+                        const fBody = { sources: remPaths, destination: dest, force: true };
+                        if (dropDestId) fBody.expected_dest_id = dropDestId;
+                        const fExpected = {};
+                        for (const item of remItems) {
+                            if (item.kind || item.rev) {
+                                fExpected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
+                            }
+                        }
+                        if (Object.keys(fExpected).length) fBody.expected = fExpected;
+                        try {
+                            const fres = await apiPost("/_tfb/api/move", fBody);
+                            if (Array.isArray(fres.results)) applyBatchResults(fres.results);
+                            else if (remPaths.some((p) => state.selected.has(p))) {
+                                for (const p of remPaths) deselectPath(p);
+                                syncSelectionDom();
+                            }
+                            const totalMoved = (summary ? summary.completed.length : 0) + (fres.count || 0);
+                            toast(`Moved ${totalMoved} item${totalMoved === 1 ? "" : "s"} to ${dest}`, "ok");
+                            await loadDirectory(state.currentPath, { preserveScroll: true });
+                            return;
+                        } catch (forceErr) {
+                            toast(formatApiError(forceErr, "Move failed"), "error");
+                            await loadDirectory(state.currentPath, { preserveScroll: true });
+                            return;
+                        }
+                    }
+                }
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+                return;
+            }
             const errMsg = formatApiError(err, "Operation failed");
             if (summary && (summary.completed.length || summary.partial.length)) {
                 toast(`${summary.completed.length} done: ${formatApiError(err, "Operation stopped")}`, "error");

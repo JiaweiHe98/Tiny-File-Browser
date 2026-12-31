@@ -22,7 +22,8 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 
 ## Active Plan & Historical Archive
 
-- **Active Upgrade Plan:** [upgrade-v2.3.0.md](upgrade-v2.3.0.md) — `v2.3.0` File Integrity Engine v2 single-wave holistic refactor (implemented across `Prep-A/B/C` + `Wave 1a/1b`; `Release-A` synced)
+- **File Semantics & Non-Goals:** [architecture/file-semantics.md](architecture/file-semantics.md) — hard guarantees, best-effort defaults, escape hatches, and explicit non-goals
+- **Active & Planned Upgrade Docs:** [upgrade-v2.3.1.md](upgrade-v2.3.1.md) (`v2.3.1` active-file ergonomics) · [upgrade-v2.3.2.md](upgrade-v2.3.2.md) (`v2.3.2` cross-storage escape hatches, planned)
 - **Independent Audits:** [docs/audits/](README.md#6-independent-audits-docsaudits) — verbatim independent audit reports (`v2.2.2`, `v2.2.4`, `v2.2.5`)
 - **Historical Archive:** [docs/archive/](README.md#7-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.2.5`)
 - **Release History:** `CHANGELOG.md`
