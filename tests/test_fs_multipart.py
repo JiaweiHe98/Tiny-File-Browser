@@ -738,10 +738,13 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertEqual((copied3 / "a.txt").read_text(encoding="utf-8"), "hello")
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
 
-            # Verify strict_no_clobber=True refuses when atomic rename-noreplace is unavailable
+            # v2.3.2: when atomic rename-noreplace is unavailable, dir-locked fallback advances without clobbering
             with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.copy_tree_staged(src, root, "myfolder", allow_rename=True, strict_no_clobber=True)
+                copied4 = BUNDLE.copy_tree_staged(src, root, "myfolder", allow_rename=True, strict_no_clobber=True)
+            self.assertEqual(copied4, root / "myfolder (2)")
+            self.assertEqual((copied4 / "a.txt").read_text(encoding="utf-8"), "hello")
+            self.assertEqual((copied / "a.txt").read_text(encoding="utf-8"), "hello")
+            self.assertEqual((copied3 / "a.txt").read_text(encoding="utf-8"), "hello")
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
 
     def test_v224_defect_plan_move_overlaps_and_duplicates_order_independent(self) -> None:
@@ -1306,7 +1309,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 self.assertFalse(BUNDLE._fs_try_rename_noreplace(s2, root / "dw_unsup.txt"))
             self.assertEqual(darwin_calls, [(-2, -2, 4), (-2, -2, 4), (-2, -2, 4)])
 
-            # 3. publish_file_no_clobber refuses (no os.replace fallback) when linkless + rename-noreplace absent
+            # 3. v2.3.2: publish_file_no_clobber falls back under dir lock to os.replace when linkless + rename-noreplace absent
             replace_calls: list[tuple[str, str]] = []
             real_replace = os.replace
 
@@ -1321,14 +1324,14 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
                 mock.patch.object(os, "replace", side_effect=_trap_replace),
             ):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError) as ctx_s:
-                    BUNDLE.publish_file_no_clobber(tmp_skip_absent, root / "absent.txt", conflict="skip")
-            self.assertEqual(ctx_s.exception.errno, errno.ENOTSUP)
+                pub_absent = BUNDLE.publish_file_no_clobber(tmp_skip_absent, root / "absent.txt", conflict="skip")
+            self.assertEqual(pub_absent, root / "absent.txt")
             self.assertFalse(tmp_skip_absent.exists())
-            self.assertFalse((root / "absent.txt").exists())
-            self.assertEqual(replace_calls, [])
+            self.assertEqual((root / "absent.txt").read_bytes(), b"skip-absent")
+            self.assertEqual(len(replace_calls), 1)
+            replace_calls.clear()
 
-            # Existing target under conflict="skip" still returns None cleanly and preserves existing file
+            # Existing target under conflict="skip" still returns None cleanly and preserves existing file (zero os.replace)
             existing = root / "taken.txt"
             existing.write_bytes(b"winner")
             tmp_skip_hit = BUNDLE.make_staging_path(root)
@@ -1343,7 +1346,7 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"winner")
             self.assertEqual(replace_calls, [])
 
-            # conflict="rename" reaches unused "taken (1).txt" and raises NoClobberUnsupportedError
+            # conflict="rename" advances to unused "taken (1).txt" via dir-locked fallback without clobbering existing
             tmp_ren = BUNDLE.make_staging_path(root)
             tmp_ren.write_bytes(b"ren-bytes")
             with (
@@ -1351,14 +1354,14 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
                 mock.patch.object(os, "replace", side_effect=_trap_replace),
             ):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.publish_file_no_clobber(tmp_ren, existing, conflict="rename")
+                pub_ren = BUNDLE.publish_file_no_clobber(tmp_ren, existing, conflict="rename")
+            self.assertEqual(pub_ren, root / "taken (1).txt")
             self.assertFalse(tmp_ren.exists())
             self.assertEqual(existing.read_bytes(), b"winner")
-            self.assertFalse((root / "taken (1).txt").exists())
-            self.assertEqual(replace_calls, [])
+            self.assertEqual((root / "taken (1).txt").read_bytes(), b"ren-bytes")
+            self.assertEqual(len(replace_calls), 1)
 
-            # 4. rename_dir_no_clobber: ok, FileExistsError, NoClobberUnsupportedError
+            # 4. rename_dir_no_clobber: ok, FileExistsError, and dir-locked fallback when rename-noreplace absent
             d_src = root / "d_src"
             d_src.mkdir()
             (d_src / "f.txt").write_bytes(b"dir")
@@ -1368,30 +1371,39 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             self.assertEqual((d_dst / "f.txt").read_bytes(), b"dir")
             d_src2 = root / "d_src2"
             d_src2.mkdir()
-            with self.assertRaises(FileExistsError):
-                BUNDLE.rename_dir_no_clobber(d_src2, d_dst)
+            (d_src2 / "g.txt").write_bytes(b"dir2")
             with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.rename_dir_no_clobber(d_src2, root / "d_unsup")
-            self.assertTrue(d_src2.is_dir())
-
-            # 5. move_entry_no_clobber on regular file refuses when atomic primitives absent
+                with self.assertRaises(FileExistsError):
+                    BUNDLE.rename_dir_no_clobber(d_src2, d_dst)
+                self.assertTrue(d_src2.is_dir())
+                self.assertEqual((d_dst / "f.txt").read_bytes(), b"dir")
+                BUNDLE.rename_dir_no_clobber(d_src2, root / "d_unsup")
+            self.assertFalse(d_src2.exists())
+            self.assertEqual((root / "d_unsup" / "g.txt").read_bytes(), b"dir2")
+            # 5. v2.3.2: move_entry_no_clobber on regular file falls back under dir lock when atomic primitives absent
             mv_f = root / "mv_nc.txt"
             mv_f.write_bytes(b"keep-me")
+            mv_taken = root / "mv_nc_taken.txt"
+            mv_taken.write_bytes(b"do-not-clobber")
             with (
                 mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
                 mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
             ):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.move_entry_no_clobber(mv_f, root / "mv_nc_dst.txt")
-            self.assertEqual(mv_f.read_bytes(), b"keep-me")
-            self.assertFalse((root / "mv_nc_dst.txt").exists())
+                with self.assertRaises(FileExistsError):
+                    BUNDLE.move_entry_no_clobber(mv_f, mv_taken)
+                self.assertEqual(mv_f.read_bytes(), b"keep-me")
+                self.assertEqual(mv_taken.read_bytes(), b"do-not-clobber")
+                BUNDLE.move_entry_no_clobber(mv_f, root / "mv_nc_dst.txt")
+            self.assertFalse(mv_f.exists())
+            self.assertEqual((root / "mv_nc_dst.txt").read_bytes(), b"keep-me")
 
-            # 6. copy_tree_staged(..., allow_rename=False, strict_no_clobber=True) cleans staging on refusal
+            # 6. v2.3.2: copy_tree_staged(..., allow_rename=False) falls back when target absent and refuses existing
             with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.copy_tree_staged(d_dst, root, "d_copy_strict", allow_rename=False, strict_no_clobber=True)
-            self.assertFalse((root / "d_copy_strict").exists())
+                with self.assertRaises(FileExistsError):
+                    BUNDLE.copy_tree_staged(d_dst, root, "d_dst", allow_rename=False, strict_no_clobber=True)
+                pub_cp = BUNDLE.copy_tree_staged(d_dst, root, "d_copy_strict", allow_rename=False, strict_no_clobber=True)
+            self.assertEqual(pub_cp, root / "d_copy_strict")
+            self.assertEqual((root / "d_copy_strict" / "f.txt").read_bytes(), b"dir")
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
 
     def test_v225_wave2_c08_secondary_data_linux_and_darwin_unit(self) -> None:
@@ -1952,29 +1964,25 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             def _trap_rename(s, d):
                 raise AssertionError(f"os.rename fallback must not be called: {s} -> {d}")
 
-            with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_trap_rename),
-            ):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.copy_tree_staged(d_src, root, "def_ren", allow_rename=True)
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.copy_tree_staged(d_src, root, "def_noren", allow_rename=False)
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.copy_tree_staged(d_src, root, "exp_false_ren", allow_rename=True, strict_no_clobber=False)
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE.copy_tree_staged(d_src, root, "exp_false_noren", allow_rename=False, strict_no_clobber=False)
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE._fs_copy_tree_staged_with_manifest(d_src, root, "priv_false", allow_rename=False, strict_no_clobber=False)
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
+                pub_ren = BUNDLE.copy_tree_staged(d_src, root, "def_ren", allow_rename=True)
+                self.assertEqual(pub_ren, root / "def_ren")
+                pub_noren = BUNDLE.copy_tree_staged(d_src, root, "def_noren", allow_rename=False)
+                self.assertEqual(pub_noren, root / "def_noren")
+                pub_exp_ren = BUNDLE.copy_tree_staged(d_src, root, "exp_false_ren", allow_rename=True, strict_no_clobber=False)
+                self.assertEqual(pub_exp_ren, root / "exp_false_ren")
+                pub_exp_noren = BUNDLE.copy_tree_staged(d_src, root, "exp_false_noren", allow_rename=False, strict_no_clobber=False)
+                self.assertEqual(pub_exp_noren, root / "exp_false_noren")
+                pub_priv, _m, _dp = BUNDLE._fs_copy_tree_staged_with_manifest(d_src, root, "priv_false", allow_rename=False, strict_no_clobber=False)
+                self.assertEqual(pub_priv, root / "priv_false")
 
                 # Broken symlink occupying destination preserves link and raises FileExistsError / advances rename candidate
                 broken = root / "broken_slot"
                 broken.symlink_to(root / "does_not_exist")
                 with self.assertRaises(FileExistsError):
                     BUNDLE.copy_tree_staged(d_src, root, "broken_slot", allow_rename=False)
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError) as ctx_adv:
-                    BUNDLE.copy_tree_staged(d_src, root, "broken_slot", allow_rename=True)
-                self.assertIn("broken_slot (1)", str(ctx_adv.exception))
+                pub_adv = BUNDLE.copy_tree_staged(d_src, root, "broken_slot", allow_rename=True)
+                self.assertEqual(pub_adv, root / "broken_slot (1)")
                 self.assertTrue(broken.is_symlink())
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()))
 
@@ -2044,14 +2052,17 @@ class FilesystemAndMultipartTests(unittest.TestCase):
             d_nc = root / "same_dev_nc"
             d_nc.mkdir()
             (d_nc / "k.txt").write_bytes(b"keep-nc")
-            with (
-                mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                mock.patch.object(os, "rename", side_effect=_trap_rename),
-            ):
-                with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                    BUNDLE._fs_move_exdev_no_clobber(d_nc, ex_dst / "same_dev_nc")
-            self.assertEqual((d_nc / "k.txt").read_bytes(), b"keep-nc")
-            self.assertFalse((ex_dst / "same_dev_nc").exists())
+            d_nc_taken = ex_dst / "same_dev_nc_taken"
+            d_nc_taken.mkdir()
+            (d_nc_taken / "orig.txt").write_bytes(b"stay-taken")
+            with mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False):
+                with self.assertRaises(FileExistsError):
+                    BUNDLE._fs_move_exdev_no_clobber(d_nc, d_nc_taken)
+                self.assertEqual((d_nc / "k.txt").read_bytes(), b"keep-nc")
+                self.assertEqual((d_nc_taken / "orig.txt").read_bytes(), b"stay-taken")
+                BUNDLE._fs_move_exdev_no_clobber(d_nc, ex_dst / "same_dev_nc")
+            self.assertFalse(d_nc.exists())
+            self.assertEqual((ex_dst / "same_dev_nc" / "k.txt").read_bytes(), b"keep-nc")
             self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in ex_dst.iterdir()))
 
             # 4. move_entry_no_clobber direct EXDEV & distinct-st_dev routing + error propagation outside try/except
@@ -2156,47 +2167,47 @@ class FilesystemAndMultipartTests(unittest.TestCase):
         import ast
         from tfb import fs as tfb_fs
 
+        # v2.3.2: os.rename fallback is permitted ONLY inside the dir-locked non-atomic mount fallback functions.
         fs_src_text = (REPO_ROOT / "src" / "tfb" / "fs.py").read_text(encoding="utf-8")
         tree = ast.parse(fs_src_text)
-        os_rename_calls = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "os"
-            and node.func.attr == "rename"
-        ]
-        self.assertEqual(os_rename_calls, [], f"unexpected os.rename() calls in src/tfb/fs.py lines: {os_rename_calls}")
-
-        def _trap_rename(s, d):
-            raise AssertionError(f"os.rename fallback must never be invoked: {s} -> {d}")
+        allowed_funcs = {"_fs_copy_tree_staged_with_manifest", "rename_dir_no_clobber", "move_entry_no_clobber"}
+        unexpected_os_rename: list[tuple[str, int]] = []
+        for fn in tree.body:
+            if isinstance(fn, ast.FunctionDef):
+                for node in ast.walk(fn):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "os"
+                        and node.func.attr == "rename"
+                        and fn.name not in allowed_funcs
+                    ):
+                        unexpected_os_rename.append((fn.name, node.lineno))
+        self.assertEqual(unexpected_os_rename, [], f"unexpected os.rename() calls in src/tfb/fs.py: {unexpected_os_rename}")
 
         base_dir = "/dev/shm" if (Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)) else None
         for label, mod in (("bundle", BUNDLE), ("modular", tfb_fs)):
             with tempfile.TemporaryDirectory(dir=base_dir) as tmp:
                 root = Path(tmp).resolve()
-                # Same-device directory
+                # Same-device directory: refuses existing occupant, falls back on absent target
                 d_src = root / "d_src"
                 d_src.mkdir()
                 (d_src / "inside.txt").write_bytes(b"keep-dir")
                 d_dst_absent = root / "d_dst_absent"
                 d_dst_exists = root / "d_dst_exists"
                 d_dst_exists.mkdir()
-                with (
-                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
-                    mock.patch.object(os, "rename", side_effect=_trap_rename),
-                ):
-                    with self.assertRaises(mod.NoClobberUnsupportedError):
-                        mod.move_entry_no_clobber(d_src, d_dst_absent)
-                    self.assertTrue(d_src.is_dir(), label)
-                    self.assertEqual((d_src / "inside.txt").read_bytes(), b"keep-dir", label)
-                    self.assertFalse(d_dst_absent.exists(), label)
+                (d_dst_exists / "stay.txt").write_bytes(b"stay-dir")
+                with mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False):
                     with self.assertRaises(FileExistsError):
                         mod.move_entry_no_clobber(d_src, d_dst_exists)
                     self.assertTrue(d_src.is_dir(), label)
+                    self.assertEqual((d_dst_exists / "stay.txt").read_bytes(), b"stay-dir", label)
+                    mod.move_entry_no_clobber(d_src, d_dst_absent)
+                    self.assertFalse(d_src.exists(), label)
+                    self.assertEqual((d_dst_absent / "inside.txt").read_bytes(), b"keep-dir", label)
 
-                # Same-device symlink
+                # Same-device symlink: refuses existing occupant, falls back on absent target
                 target_f = root / "target.txt"
                 target_f.write_bytes(b"target-bytes")
                 sym_src = root / "sym_src"
@@ -2205,21 +2216,17 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 sym_dst_exists = root / "sym_dst_exists"
                 sym_dst_exists.write_bytes(b"existing-occupant")
                 self.assertEqual(sym_src.lstat().st_dev, sym_dst_absent.parent.stat().st_dev, f"{label}: expected single st_dev dir")
-                with (
-                    mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
-                    mock.patch.object(os, "rename", side_effect=_trap_rename),
-                ):
-                    with self.assertRaises(mod.NoClobberUnsupportedError):
-                        mod.move_entry_no_clobber(sym_src, sym_dst_absent)
-                    self.assertTrue(sym_src.is_symlink(), label)
-                    self.assertEqual(os.readlink(sym_src), "target.txt", label)
-                    self.assertFalse(sym_dst_absent.exists() or sym_dst_absent.is_symlink(), label)
+                with mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False):
                     with self.assertRaises(FileExistsError):
                         mod.move_entry_no_clobber(sym_src, sym_dst_exists)
                     self.assertTrue(sym_src.is_symlink(), label)
                     self.assertEqual(sym_dst_exists.read_bytes(), b"existing-occupant", label)
+                    mod.move_entry_no_clobber(sym_src, sym_dst_absent)
+                    self.assertFalse(sym_src.is_symlink(), label)
+                    self.assertTrue(sym_dst_absent.is_symlink(), label)
+                    self.assertEqual(os.readlink(sym_dst_absent), "target.txt", label)
 
-                # Same-device regular file with os.link returning ENOTSUP
+                # Same-device regular file with os.link returning ENOTSUP: refuses existing occupant, falls back on absent
                 f_src = root / "f_src.txt"
                 f_src.write_bytes(b"file-bytes")
                 f_dst_absent = root / "f_dst_absent.txt"
@@ -2229,16 +2236,14 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                 with (
                     mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False),
                     mock.patch.object(os, "link", side_effect=OSError(no_link_err, "not supported")),
-                    mock.patch.object(os, "rename", side_effect=_trap_rename),
                 ):
-                    with self.assertRaises(mod.NoClobberUnsupportedError):
-                        mod.move_entry_no_clobber(f_src, f_dst_absent)
-                    self.assertEqual(f_src.read_bytes(), b"file-bytes", label)
-                    self.assertFalse(f_dst_absent.exists(), label)
                     with self.assertRaises(FileExistsError):
                         mod.move_entry_no_clobber(f_src, f_dst_exists)
                     self.assertEqual(f_src.read_bytes(), b"file-bytes", label)
                     self.assertEqual(f_dst_exists.read_bytes(), b"existing-file", label)
+                    mod.move_entry_no_clobber(f_src, f_dst_absent)
+                    self.assertFalse(f_src.exists(), label)
+                    self.assertEqual(f_dst_absent.read_bytes(), b"file-bytes", label)
 
     def test_v225_wave3_diff_split_lines_unicode_separators_unit(self) -> None:
         self.assertEqual(BUNDLE._diff_split_lines(""), ([], []))

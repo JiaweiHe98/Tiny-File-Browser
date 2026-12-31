@@ -403,10 +403,12 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
             (d_src / "file.txt").write_bytes(b"tree-parity")
             for mod, label in ((tfb_fs, "dev"), (BUNDLE, "bundle")):
                 with mock.patch.object(mod, "_fs_try_rename_noreplace", return_value=False):
-                    with self.assertRaises(mod.NoClobberUnsupportedError, msg=f"{label} default"):
+                    pub1 = mod.copy_tree_staged(d_src, root, f"out_def_{label}", allow_rename=False)
+                    self.assertEqual(pub1, root / f"out_def_{label}", label)
+                    with self.assertRaises(FileExistsError, msg=f"{label} existing"):
                         mod.copy_tree_staged(d_src, root, f"out_def_{label}", allow_rename=False)
-                    with self.assertRaises(mod.NoClobberUnsupportedError, msg=f"{label} explicit False"):
-                        mod.copy_tree_staged(d_src, root, f"out_f_{label}", allow_rename=False, strict_no_clobber=False)
+                    pub2 = mod.copy_tree_staged(d_src, root, f"out_f_{label}", allow_rename=False, strict_no_clobber=False)
+                    self.assertEqual(pub2, root / f"out_f_{label}", label)
                 self.assertFalse(any(p.name.startswith(".tfb-tmp-dir-") for p in root.iterdir()), label)
 
             real_rmtree = shutil.rmtree

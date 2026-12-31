@@ -1340,14 +1340,17 @@ class CrossStorageAndCliTests(ServerCase):
                 g_rn_d, g_rm_d = _make_guards(d_src)
                 dst_caps = BUNDLE.get_volume_capabilities(d_root)
                 if not dst_caps["supports_rename_noreplace"]:
-                    with (
-                        mock.patch.object(os, "rename", side_effect=g_rn_d),
-                        mock.patch.object(shutil, "rmtree", side_effect=g_rm_d),
-                    ):
-                        with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                            BUNDLE.move_entry_no_clobber(d_src, d_root / "dir_ex")
-                    self.assertEqual((d_src / "nested.txt").read_bytes(), b"nested-ex", pair_label)
-                    self.assertFalse((d_root / "dir_ex").exists(), pair_label)
+                    # v2.3.2: non-atomic volume falls back safely under dir lock (refuses existing, succeeds on absent)
+                    taken_d = d_root / "dir_ex_taken"
+                    taken_d.mkdir()
+                    (taken_d / "stay.txt").write_bytes(b"stay-ex")
+                    with mock.patch.object(shutil, "rmtree", side_effect=g_rm_d):
+                        with self.assertRaises(FileExistsError):
+                            BUNDLE.move_entry_no_clobber(d_src, taken_d)
+                        self.assertEqual((taken_d / "stay.txt").read_bytes(), b"stay-ex", pair_label)
+                        BUNDLE.move_entry_no_clobber(d_src, d_root / "dir_ex")
+                    self.assertFalse(d_src.exists(), pair_label)
+                    self.assertEqual((d_root / "dir_ex" / "nested.txt").read_bytes(), b"nested-ex", pair_label)
                 else:
                     f_src = s_root / "file_ex.txt"
                     f_src.write_bytes(b"file-ex")
@@ -1369,20 +1372,24 @@ class CrossStorageAndCliTests(ServerCase):
                     if not pair_label.endswith("fat32"):
                         self.assertEqual(os.readlink(d_root / "sym_ex"), "file_ex.txt", pair_label)
 
-                    # Patching _fs_try_rename_noreplace to False on dst still refuses without os.rename fallback
+                    # v2.3.2: Patching _fs_try_rename_noreplace to False falls back safely (refuses existing, succeeds on absent)
                     fb_src = s_root / "fallback_dir"
                     fb_src.mkdir()
                     (fb_src / "keep.txt").write_bytes(b"keep-fallback")
-                    g_rn_f, g_rm_f = _make_guards(fb_src)
+                    fb_taken = d_root / "fallback_taken"
+                    fb_taken.mkdir()
+                    (fb_taken / "stay.txt").write_bytes(b"stay-fb")
+                    _g_rn_f, g_rm_f = _make_guards(fb_src)
                     with (
                         mock.patch.object(BUNDLE, "_fs_try_rename_noreplace", return_value=False),
-                        mock.patch.object(os, "rename", side_effect=g_rn_f),
                         mock.patch.object(shutil, "rmtree", side_effect=g_rm_f),
                     ):
-                        with self.assertRaises(BUNDLE.NoClobberUnsupportedError):
-                            BUNDLE.move_entry_no_clobber(fb_src, d_root / "fallback_dir")
-                    self.assertEqual((fb_src / "keep.txt").read_bytes(), b"keep-fallback", pair_label)
-                    self.assertFalse((d_root / "fallback_dir").exists(), pair_label)
+                        with self.assertRaises(FileExistsError):
+                            BUNDLE.move_entry_no_clobber(fb_src, fb_taken)
+                        self.assertEqual((fb_taken / "stay.txt").read_bytes(), b"stay-fb", pair_label)
+                        BUNDLE.move_entry_no_clobber(fb_src, d_root / "fallback_dir")
+                    self.assertFalse(fb_src.exists(), pair_label)
+                    self.assertEqual((d_root / "fallback_dir" / "keep.txt").read_bytes(), b"keep-fallback", pair_label)
 
                     # Late child added after staged copy on real cross-device move stays retained (rmdir-only)
                     late_d = s_root / "late_dir"
