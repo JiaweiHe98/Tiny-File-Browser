@@ -5,6 +5,24 @@ All notable changes to **Tiny File Browser** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-12-30
+
+### Changed / Improved
+- **Cross-filesystem `xattr` / resource-fork escape hatch (`ignore_secondary_data: true`):**
+  - Preserved default detection (`409 secondary_data_unsupported` with `failed_attrs` and `failed_paths`) when destination storage cannot store user xattrs or macOS resource forks, while allowing user-confirmed opt-in (`ignore_secondary_data: true`) across `/_tfb/api/copy`, `/_tfb/api/move`, and `/_tfb/api/save` (`src/tfb/fs.py`, `src/tfb/http_api_write.py`).
+  - Added themed `<dialog>` confirmation (**"Continue without attributes"**) in `uploads-core.js`, `picker.js`, `dnd.js`, and `preview-modal.js`.
+- **Cross-filesystem hard-link move escape hatch (`break_hard_links: true`):**
+  - Preserved default detection (`409 hard_link_cross_volume_unsupported` with `hard_link_groups`) when moving folders containing intra-tree hard links onto volumes without hard-link support (e.g., FAT32/exFAT), while allowing user-confirmed opt-in (`break_hard_links: true`) to materialize independent verified copies and retire source directories cleanly (`src/tfb/fs.py`, `src/tfb/http_api_write.py`).
+  - Added themed `<dialog>` confirmation (**"Move as independent copies"**) in `uploads-core.js`, `picker.js`, and `dnd.js` with cumulative retry flags and partial-batch accounting.
+- **Non-atomic mount fallback (FUSE / SMB / NFS):**
+  - Updated `_fs_publish_file_once_no_clobber()`, `_fs_copy_tree_staged_with_manifest()`, `rename_dir_no_clobber()`, and `move_entry_no_clobber()` in `src/tfb/fs.py` to fall back to a directory-locked existence check + `os.replace`/`os.rename` when destination mounts lack both `RENAME_NOREPLACE`/`RENAME_EXCL` and hard-link support, eliminating permanent `409 no_clobber_unsupported` dead-ends while still preventing overwrites of existing targets (`FileExistsError`).
+- **Behavioral contract & roadmap sync:**
+  - Promoted all three cross-storage ergonomics items to Active in `docs/architecture/file-semantics.md` and archived `docs/upgrade-v2.3.1.md` to `docs/archive/upgrade-v2.3.1.md`.
+
+### Tests & Documentation
+- **Independent Test PR (`test -> dev`, Merge Commit `--no-ff`):** PR `#36` (`bcd14ef`, `fa6d2f2`), updating legacy `no_clobber_unsupported` assertions in-place to the `v2.3.2` fallback contract and adding unit, HTTP/API, cross-storage, and Playwright E2E coverage for `ignore_secondary_data`, `break_hard_links`, and non-atomic mount fallback (Linux + macOS 4-volume `APFS`/`HFSX`/`FAT32`/`exFAT` Playwright CI green, `0 skipped`).
+- **Release sync (`Release-A`):** Synchronized `VERSION`, `src/tfb/config.py`, and `src/tfb/http_handler.py` docstring to `2.3.2`; rebuilt `file_browser.py` (`525,551 B` / `513.2 KiB` disk, `11,617` lines, `152,305 B` / `148.7 KiB` `gzip -9` wire; cold shell `66,625 B` / `65.1 KiB` gzipped; plain shell `251,981 B` / `246.1 KiB`; SHA-256 `059e2e44416482917bd993d1fc190720294ae9c3d2caaddd9a642752c3e68788`); regenerated all 4 `1280×800` screenshots in `docs/screenshots/`; updated `README.md`, `docs/design.md`, `docs/architecture/overview.md`, and `docs/upgrade-v2.3.2.md`.
+
 ## [2.3.1] - 2026-12-30
 
 ### Changed / Improved

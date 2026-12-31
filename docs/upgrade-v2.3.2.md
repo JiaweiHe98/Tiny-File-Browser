@@ -1,6 +1,6 @@
 # Tiny File Browser v2.3.2 — Cross-Storage & Heterogeneous Mount Ergonomics
 
-> **Current Step:** `Wave 1a` (Dev) | **Progress:** `Prep-A ✓` · `Wave 1a ▶` · `Wave 1b ○` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
+> **Current Step:** `Release-A` (synced, ready for `Release-B`/`Release-C`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ✓` · `Release-A ✓` · `Release-B ▶` · `Release-C ○`  
 > **Baseline:** `v2.3.1` (`4513f84`) | **Delivery:** Single-pass (`1 Dev` → `1 Test` → `Release`)  
 > **Canonical Contract:** [architecture/file-semantics.md](architecture/file-semantics.md)
 
