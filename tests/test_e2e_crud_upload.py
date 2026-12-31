@@ -2465,34 +2465,160 @@ class E2ECrudUploadTests(E2EBaseCase):
         batch_a.write_text("ba\n", encoding="utf-8")
         batch_b.write_text("bb\n", encoding="utf-8")
 
+        dst2 = root / "dst2"
+        dst2.mkdir()
+        force_a = root / "force_a.txt"
+        force_b = root / "force_b.txt"
+        force_a.write_text("fa\n", encoding="utf-8")
+        force_b.write_text("fb\n", encoding="utf-8")
+
+        dst3 = root / "dst3"
+        dst3.mkdir()
+        pre_a = root / "pre_a.txt"
+        pre_b = root / "pre_b.txt"
+        pre_a.write_text("pa\n", encoding="utf-8")
+        pre_b.write_text("pb\n", encoding="utf-8")
+
         srv = self._start_bundle_server(root)
         page = self._open_page(viewport=(1280, 800), color_scheme="dark", expected_http_error_statuses=(409,))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
         page.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(page)
 
-        page.locator('tr[data-path="/batch_a.txt"] input[type="checkbox"]').check()
-        page.locator('tr[data-path="/batch_b.txt"] input[type="checkbox"]').check()
+        def _clear_toasts() -> None:
+            page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
+
+        # Case 1: Pass-2 partial-batch 409 + Cancel leaves only batch_b.txt remaining and names it explicitly.
+        def _pass2_cancel_409(route) -> None:
+            if batch_a.exists():
+                batch_a.rename(dst / "batch_a.txt")
+            route.fulfill(
+                status=409,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({
+                    "ok": False,
+                    "code": "conflict",
+                    "error": "'batch_b.txt' changed on disk",
+                    "results": [
+                        {"source": "/batch_a.txt", "destination": "/dst/batch_a.txt", "status": "completed"},
+                        {
+                            "source": "/batch_b.txt",
+                            "destination": "/dst/batch_b.txt",
+                            "status": "conflict",
+                            "error": "'batch_b.txt' changed on disk",
+                        },
+                    ],
+                }).encode("utf-8"),
+            )
+
+        page.route("**/_tfb/api/move*", _pass2_cancel_409)
+        try:
+            _clear_toasts()
+            page.locator('tr[data-path="/batch_a.txt"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/batch_b.txt"] input[type="checkbox"]').check()
+            page.click("#bulk-move-btn")
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+            self.assertEqual(
+                page.locator("#confirm-message").text_content(),
+                '"batch_b.txt" was modified. Force move anyway?',
+            )
+            page.click("#confirm-cancel-btn")
+            page.wait_for_selector("#picker-dialog", state="hidden")
+            page.wait_for_selector('#toast-container .toast:has-text("1 moved; remaining canceled")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+            self.assertTrue((dst / "batch_a.txt").exists())
+            self.assertTrue((root / "batch_b.txt").exists())
+            page.wait_for_selector('tr[data-path="/batch_a.txt"]', state="detached")
+            self.assertTrue(page.locator('tr[data-path="/batch_b.txt"] input[type="checkbox"]').is_checked())
+        finally:
+            page.unroute("**/_tfb/api/move*", _pass2_cancel_409)
+        page.click("#bulk-clear-btn")
+
+        # Case 2: Pass-2 partial-batch 409 + Force retry forwarded to real unmodified backend.
+        seen_bodies: list[dict] = []
+
+        def _pass2_force_then_real(route) -> None:
+            body = json.loads(route.request.post_data or "{}")
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                if force_a.exists():
+                    force_a.rename(dst2 / "force_a.txt")
+                force_b.write_text("fb-mutated-inplace\n", encoding="utf-8")
+                route.fulfill(
+                    status=409,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({
+                        "ok": False,
+                        "code": "conflict",
+                        "error": "'force_b.txt' changed on disk",
+                        "results": [
+                            {"source": "/force_a.txt", "destination": "/dst2/force_a.txt", "status": "completed"},
+                            {
+                                "source": "/force_b.txt",
+                                "destination": "/dst2/force_b.txt",
+                                "status": "conflict",
+                                "error": "'force_b.txt' changed on disk",
+                            },
+                        ],
+                    }).encode("utf-8"),
+                )
+                return
+            route.continue_()
+
+        page.route("**/_tfb/api/move*", _pass2_force_then_real)
+        try:
+            _clear_toasts()
+            page.locator('tr[data-path="/force_a.txt"] input[type="checkbox"]').check()
+            page.locator('tr[data-path="/force_b.txt"] input[type="checkbox"]').check()
+            page.click("#bulk-move-btn")
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst2"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
+            self.assertEqual(
+                page.locator("#confirm-message").text_content(),
+                '"force_b.txt" was modified. Force move anyway?',
+            )
+            page.click("#confirm-submit-btn")
+            page.wait_for_selector("#picker-dialog", state="hidden")
+            page.wait_for_selector('#toast-container .toast.ok:has-text("Moved 2 items to /dst2")', timeout=5000)
+            self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
+            self.assertEqual(len(seen_bodies), 2)
+            self.assertEqual(seen_bodies[1].get("sources"), ["/force_b.txt"])
+            self.assertIs(seen_bodies[1].get("force"), True)
+            self.assertTrue((dst2 / "force_a.txt").exists())
+            self.assertTrue((dst2 / "force_b.txt").exists())
+            self.assertEqual((dst2 / "force_b.txt").read_text(encoding="utf-8"), "fb-mutated-inplace\n")
+        finally:
+            page.unroute("**/_tfb/api/move*", _pass2_force_then_real)
+
+        # Case 3: Pass-1 preflight 409 + Cancel against real unmodified backend (0 moved, both remain).
+        _clear_toasts()
+        page.locator('tr[data-path="/pre_a.txt"] input[type="checkbox"]').check()
+        page.locator('tr[data-path="/pre_b.txt"] input[type="checkbox"]').check()
         page.click("#bulk-move-btn")
         page.wait_for_selector("#picker-dialog[open]")
-
-        # Externally modify only batch_b.txt after the picker has pinned both entries.
-        # Real backend moves batch_a.txt and returns HTTP 409 partial batch conflict leaving only batch_b.txt.
-        batch_b.write_text("bb-modified-after-pin\n", encoding="utf-8")
-
-        page.locator('.picker-row[data-path="/dst"]').click()
+        pre_b.write_text("pb-modified-before-submit\n", encoding="utf-8")
+        page.locator('.picker-row[data-path="/dst3"]').click()
         page.click("#picker-submit-btn")
         page.wait_for_selector("#confirm-dialog[open]")
         self.assertEqual(page.locator("#confirm-title").text_content(), "File Modified")
         self.assertEqual(
             page.locator("#confirm-message").text_content(),
-            '"batch_b.txt" was modified. Force move anyway?',
+            "This file was modified. Force move anyway?",
         )
         page.click("#confirm-cancel-btn")
         page.wait_for_selector("#picker-dialog", state="hidden")
-        page.wait_for_selector('#toast-container .toast:has-text("1 moved; remaining canceled")', timeout=5000)
+        page.wait_for_selector('#toast-container .toast:has-text("Move canceled")', timeout=5000)
         self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
-        self.assertTrue((dst / "batch_a.txt").exists())
-        self.assertTrue((root / "batch_b.txt").exists())
+        self.assertTrue((root / "pre_a.txt").exists())
+        self.assertTrue((root / "pre_b.txt").exists())
+        self.assertFalse((dst3 / "pre_a.txt").exists())
 
 
 
