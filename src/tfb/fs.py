@@ -162,13 +162,19 @@ def _fs_scope_owns_path(path: Path) -> bool:
 
 
 @contextlib.contextmanager
-def _fs_move_context(root: Path | None, chunk_size: int = 512 * 1024):
-    """Bind root and chunk_size for move_entry_no_clobber EXDEV paths without breaking 2-arg mocks."""
-    stack: list[tuple[Path | None, int]] = getattr(_FS_OP_CONTEXT_TLS, "move_ctx", None)
+def _fs_move_context(
+    root: Path | None,
+    chunk_size: int = 512 * 1024,
+    *,
+    ignore_secondary_data: bool = False,
+    break_hard_links: bool = False,
+):
+    """Bind root, chunk_size, and opt-in cross-storage escape hatches without breaking 2-arg mocks."""
+    stack: list[tuple[Path | None, int, bool, bool]] = getattr(_FS_OP_CONTEXT_TLS, "move_ctx", None)
     if stack is None:
         stack = []
         _FS_OP_CONTEXT_TLS.move_ctx = stack
-    stack.append((root, chunk_size))
+    stack.append((root, chunk_size, bool(ignore_secondary_data), bool(break_hard_links)))
     try:
         yield
     finally:
@@ -176,10 +182,29 @@ def _fs_move_context(root: Path | None, chunk_size: int = 512 * 1024):
 
 
 def _fs_current_move_context() -> tuple[Path | None, int]:
-    stack: list[tuple[Path | None, int]] | None = getattr(_FS_OP_CONTEXT_TLS, "move_ctx", None)
+    stack: list[tuple[Path | None, int, bool, bool]] | None = getattr(_FS_OP_CONTEXT_TLS, "move_ctx", None)
     if stack:
-        return stack[-1]
+        r, cs, _ig, _bh = stack[-1]
+        return r, cs
     return None, 512 * 1024
+
+
+def _fs_ctx_ignore_secondary_data() -> bool:
+    stack: list[tuple[Path | None, int, bool, bool]] | None = getattr(_FS_OP_CONTEXT_TLS, "move_ctx", None)
+    return bool(stack and stack[-1][2])
+
+
+def _fs_ctx_break_hard_links() -> bool:
+    stack: list[tuple[Path | None, int, bool, bool]] | None = getattr(_FS_OP_CONTEXT_TLS, "move_ctx", None)
+    return bool(stack and stack[-1][3])
+
+
+def _fs_write_secondary_data(dst: Path, secondary: dict[str, bytes], source_path: Path | None = None) -> None:
+    try:
+        write_and_verify_secondary_data(dst, secondary, source_path)
+    except SecondaryDataUnsupportedError:
+        if not _fs_ctx_ignore_secondary_data():
+            raise
 
 
 @contextlib.contextmanager
@@ -688,7 +713,7 @@ def _fs_try_rename_noreplace(src: Path, dest: Path) -> bool:
 
 
 def _fs_publish_file_once_no_clobber(tmp_path: Path, target: Path) -> None:
-    """Publish tmp_path to target via atomic no-clobber primitives; refuse if unsupported."""
+    """Publish tmp_path to target via atomic no-clobber primitives, with dir-locked fallback on FUSE/SMB/NFS."""
     if _fs_try_rename_noreplace(tmp_path, target):
         return
     try:
@@ -699,11 +724,10 @@ def _fs_publish_file_once_no_clobber(tmp_path: Path, target: Path) -> None:
     except OSError as exc:
         if exc.errno not in _FS_NO_LINK_ERRNOS:
             raise
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
-        raise NoClobberUnsupportedError(
-            f"destination filesystem does not support atomic no-clobber publication for '{target.name}'"
-        ) from exc
+        with get_dir_lock(target.parent):
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
+            os.replace(tmp_path, target)
 
 
 def publish_file_no_clobber(
@@ -846,7 +870,7 @@ def copy_file_verified(
                         if stable and read_secondary_data(src) != sec_before:
                             stable = False
                         if stable:
-                            write_and_verify_secondary_data(dst, sec_before, src)
+                            _fs_write_secondary_data(dst, sec_before, src)
                             try:
                                 os.utime(dst, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
                             except OSError:
@@ -1058,7 +1082,7 @@ def _fs_copy_tree_contents(
             )
             if read_secondary_data(src_child) != dir_sec:
                 raise CopyCoherenceError(src_child, f"'{src_child.name}' attributes changed during copy; output discarded")
-            write_and_verify_secondary_data(dst_child, dir_sec, src_child)
+            _fs_write_secondary_data(dst_child, dir_sec, src_child)
             try:
                 os.utime(dst_child, ns=(st.st_atime_ns, st.st_mtime_ns))
             except OSError:
@@ -1147,7 +1171,7 @@ def _fs_copy_tree_staged_with_manifest(
             )
             if read_secondary_data(src_dir) != root_sec:
                 raise CopyCoherenceError(src_dir, f"'{src_dir.name}' attributes changed during copy; output discarded")
-            write_and_verify_secondary_data(scope.path, root_sec, src_dir)
+            _fs_write_secondary_data(scope.path, root_sec, src_dir)
             try:
                 os.utime(scope.path, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
             except OSError:
@@ -1171,18 +1195,18 @@ def _fs_copy_tree_staged_with_manifest(
                             continue
                         if cand.exists() or cand.is_symlink():
                             continue
-                        raise NoClobberUnsupportedError(
-                            f"destination filesystem does not support atomic no-clobber directory publication for '{cand.name}'"
-                        )
+                        os.rename(scope.path, cand)
+                        scope.commit_published()
+                        return cand, manifest, dir_postorder
                     raise OSError(f"cannot choose a unique name for {base_name}")
                 if _fs_try_rename_noreplace(scope.path, base):
                     scope.commit_published()
                     return base, manifest, dir_postorder
                 if base.exists() or base.is_symlink():
                     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(base))
-                raise NoClobberUnsupportedError(
-                    f"destination filesystem does not support atomic no-clobber directory publication for '{base.name}'"
-                )
+                os.rename(scope.path, base)
+                scope.commit_published()
+                return base, manifest, dir_postorder
         except OSError as exc:
             if not scope.verify_parent_unchanged() and (
                 isinstance(exc, SecondaryDataUnsupportedError)
@@ -1292,7 +1316,8 @@ def _fs_move_file_exdev_verified(
             "source file changed during cross-device move; destination published and modified source retained; compare source and destination before retrying",
             retained_sources=[str(src)],
         )
-    if not verify_published_dest_intact(dest, staged_st, src_sha, src_sec, is_dir=False, chunk_size=chunk_size):
+    exp_pub_sec = {} if _fs_ctx_ignore_secondary_data() else src_sec
+    if not verify_published_dest_intact(dest, staged_st, src_sha, exp_pub_sec, is_dir=False, chunk_size=chunk_size):
         raise CrossDevicePartialMoveError(
             src,
             dest,
@@ -1313,7 +1338,8 @@ def _fs_move_dir_exdev_verified(
     root: Path | None = None,
 ) -> None:
     hl_groups = plan_tree_hard_links(src, exclude_fn=is_active_staging_path)
-    if hl_groups and not get_volume_capabilities(dest.parent)["supports_hardlink"]:
+    dest_supports_hl = bool(get_volume_capabilities(dest.parent)["supports_hardlink"])
+    if hl_groups and not dest_supports_hl and not _fs_ctx_break_hard_links():
         rel_groups = [
             [p.relative_to(src).as_posix() for p in group]
             for group in hl_groups.values()
@@ -1328,7 +1354,7 @@ def _fs_move_dir_exdev_verified(
         strict_no_clobber=True,
         chunk_size=chunk_size,
         root=root,
-        preserve_hard_links=bool(hl_groups),
+        preserve_hard_links=bool(hl_groups) and dest_supports_hl,
     )
     dir_meta: dict[Path, tuple[os.stat_result, dict[str, bytes]]] = getattr(dir_postorder, "dir_meta", {})
     dest_stats: dict[str, os.stat_result] = getattr(dir_postorder, "dest_stats", {})
@@ -1400,7 +1426,7 @@ def _fs_move_dir_exdev_verified(
                     pub_leaf,
                     exp_pub_st,
                     sha_or_target,
-                    sec_copied,
+                    {} if _fs_ctx_ignore_secondary_data() else sec_copied,
                     is_dir=False,
                     chunk_size=chunk_size,
                 )
@@ -1444,7 +1470,7 @@ def _fs_move_dir_exdev_verified(
                 pub_d,
                 exp_dest_dir_st,
                 None,
-                expected_dir_sec,
+                {} if _fs_ctx_ignore_secondary_data() else expected_dir_sec,
                 is_dir=True,
                 chunk_size=chunk_size,
             )
@@ -1543,15 +1569,13 @@ def _fs_move_exdev_no_clobber(
 
 
 def rename_dir_no_clobber(src: Path, dest: Path) -> None:
-    """Atomically rename directory src to dest without clobbering; refuse if unsupported."""
+    """Rename directory src to dest without clobbering, with dir-locked fallback on FUSE/SMB/NFS."""
     with get_dir_lock(dest.parent):
         if _fs_try_rename_noreplace(src, dest):
             return
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
-        raise NoClobberUnsupportedError(
-            f"destination filesystem does not support atomic no-clobber directory rename for '{dest.name}'"
-        )
+        os.rename(src, dest)
 
 
 def move_entry_no_clobber(
@@ -1593,9 +1617,14 @@ def move_entry_no_clobber(
                     raise
                 if dest.exists() or dest.is_symlink():
                     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
-                raise NoClobberUnsupportedError(
-                    f"destination filesystem does not support atomic no-clobber move for '{dest.name}'"
-                ) from exc
+                try:
+                    os.replace(src, dest)
+                except OSError as rep_exc:
+                    if rep_exc.errno == errno.EXDEV:
+                        _run_exdev()
+                        return
+                    raise
+                return
         try:
             is_cross_dev = src.lstat().st_dev != dest.parent.stat().st_dev
         except OSError:
@@ -1605,9 +1634,13 @@ def move_entry_no_clobber(
             return
         if dest.exists() or dest.is_symlink():
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
-        raise NoClobberUnsupportedError(
-            f"destination filesystem does not support atomic no-clobber move for '{dest.name}'"
-        )
+        try:
+            os.rename(src, dest)
+        except OSError as ren_exc:
+            if ren_exc.errno == errno.EXDEV:
+                _run_exdev()
+                return
+            raise
 
 
 def inspect_entry(

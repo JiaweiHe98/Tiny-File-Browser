@@ -221,100 +221,77 @@ document.addEventListener("drop", async (ev) => {
             }
             pinnedItems.push(pinned);
         }
-        try {
-            const op = copyMode ? "copy" : "move";
-            const body = { sources: paths, destination: dest };
-            if (dropDestId) body.expected_dest_id = dropDestId;
-            const expected = {};
-            const verifiedCoarse = [];
-            for (const item of pinnedItems) {
-                if (item.kind || item.rev) {
-                    const verified = await _verifyCoarseFileContinuity(item);
-                    expected[item.path] = { kind: item.kind || "", rev: verified.rev };
-                    if (verified.verifiedCoarse) verifiedCoarse.push(verified);
-                }
+        const op = copyMode ? "copy" : "move";
+        const verb = copyMode ? "Copy" : "Move";
+        const extraFlags = {};
+        const doneSet = new Set();
+        let totalPartial = 0;
+        while (true) {
+            const remPaths = paths.filter((p) => !doneSet.has(p));
+            const remItems = pinnedItems.filter((it) => it && !doneSet.has(it.path));
+            if (!remPaths.length) {
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+                return;
             }
-            if (Object.keys(expected).length) body.expected = expected;
-            if (verifiedCoarse.length > 0) {
-                const verb = copyMode ? "Copy" : "Move";
-                const selSummary = formatSelectionSummary(pinnedItems);
-                const itemDesc = pinnedItems.length === 1
-                    ? `"${pinnedItems[0].name || paths[0].split("/").pop()}"`
-                    : `${pinnedItems.length} items${selSummary.kindBreakdown ? " (" + selSummary.kindBreakdown + ")" : ""}: ${selSummary.namedPreview}`;
-                const confirmed = await openConfirm({
-                    title: `Confirm ${verb}`,
-                    message: `${verb} ${itemDesc} to "${dest}"?`,
-                    hint: formatCoarseVerificationNotice(verifiedCoarse),
-                    confirmText: verb,
-                    danger: false,
-                });
-                if (!confirmed) return;
-            }
-            const res = await apiPost("/_tfb/api/" + op, body);
-            if (Array.isArray(res.results)) {
-                applyBatchResults(res.results);
-            } else if (paths.some((p) => state.selected.has(p))) {
-                for (const p of paths) deselectPath(p);
-                syncSelectionDom();
-            }
-            const past = copyMode ? "Copied" : "Moved";
-            toast(`${past} ${res.count} item${res.count === 1 ? "" : "s"} to ${dest}`, "ok");
-            await loadDirectory(state.currentPath, { preserveScroll: true });
-        } catch (err) {
-            const resList = err && err.data && err.data.results;
-            const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
-            if (!copyMode && _isForceableConflict(err)) {
-                const doneSet = new Set((summary ? summary.completed : []).map((r) => r.source));
-                const remPaths = paths.filter((p) => !doneSet.has(p));
-                const remItems = pinnedItems.filter((it) => it && !doneSet.has(it.path));
-                if (remPaths.length) {
-                    const forceOk = await _confirmForceAction("Move", false);
-                    if (forceOk) {
-                        const fBody = { sources: remPaths, destination: dest, force: true };
-                        if (dropDestId) fBody.expected_dest_id = dropDestId;
-                        const fExpected = {};
-                        for (const item of remItems) {
-                            if (item.kind || item.rev) {
-                                fExpected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
-                            }
-                        }
-                        if (Object.keys(fExpected).length) fBody.expected = fExpected;
-                        try {
-                            const fres = await apiPost("/_tfb/api/move", fBody);
-                            if (Array.isArray(fres.results)) applyBatchResults(fres.results);
-                            else if (remPaths.some((p) => state.selected.has(p))) {
-                                for (const p of remPaths) deselectPath(p);
-                                syncSelectionDom();
-                            }
-                            const totalMoved = (summary ? summary.completed.length : 0) + (fres.count || 0);
-                            toast(`Moved ${totalMoved} item${totalMoved === 1 ? "" : "s"} to ${dest}`, "ok");
-                            await loadDirectory(state.currentPath, { preserveScroll: true });
-                            return;
-                        } catch (forceErr) {
-                            const fList = forceErr && forceErr.data && forceErr.data.results;
-                            const fSummary = Array.isArray(fList) ? applyBatchResults(fList) : null;
-                            const totalDone = (summary ? summary.completed.length : 0) + (fSummary ? fSummary.completed.length : 0);
-                            const totalPartial = (summary ? summary.partial.length : 0) + (fSummary ? fSummary.partial.length : 0);
-                            if (totalDone || totalPartial) {
-                                toast(`${totalDone} done: ${formatApiError(forceErr, "Operation stopped")}`, "error");
-                            } else {
-                                toast(formatApiError(forceErr, "Move failed"), "error");
-                            }
-                            await loadDirectory(state.currentPath, { preserveScroll: true });
-                            return;
-                        }
+            try {
+                const body = { sources: remPaths, destination: dest, ...extraFlags };
+                if (dropDestId) body.expected_dest_id = dropDestId;
+                const expected = {};
+                for (const item of remItems) {
+                    if (item.kind || item.rev) {
+                        const verified = await _verifyCoarseFileContinuity(item);
+                        expected[item.path] = { kind: item.kind || "", rev: verified.rev };
                     }
                 }
-            }
-            const errMsg = formatApiError(err, "Operation failed");
-            if (summary && (summary.completed.length || summary.partial.length)) {
-                toast(`${summary.completed.length} done: ${formatApiError(err, "Operation stopped")}`, "error");
-                await loadDirectory(state.currentPath, { preserveScroll: true });
-            } else {
-                toast(errMsg, "error");
-                if (err && err.status === 409) {
-                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                if (Object.keys(expected).length) body.expected = expected;
+                const res = await apiPost("/_tfb/api/" + op, body);
+                if (Array.isArray(res.results)) {
+                    applyBatchResults(res.results);
+                } else if (remPaths.some((p) => state.selected.has(p))) {
+                    for (const p of remPaths) deselectPath(p);
+                    syncSelectionDom();
                 }
+                const past = copyMode ? "Copied" : "Moved";
+                const totalCount = doneSet.size + (res.count || 0);
+                toast(`${past} ${totalCount} item${totalCount === 1 ? "" : "s"} to ${dest}`, "ok");
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+                return;
+            } catch (err) {
+                const resList = err && err.data && err.data.results;
+                const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
+                if (summary) {
+                    for (const r of summary.completed) doneSet.add(r.source);
+                    totalPartial += summary.partial.length;
+                }
+                const code = err && err.data && err.data.code;
+                const stillLeft = paths.some((p) => !doneSet.has(p));
+                if (stillLeft && !copyMode && !extraFlags.force && _isForceableConflict(err)) {
+                    if (await _confirmForceAction("Move", false)) {
+                        extraFlags.force = true;
+                        continue;
+                    }
+                } else if (stillLeft && err && err.status === 409 && code === "secondary_data_unsupported" && !extraFlags.ignore_secondary_data) {
+                    if (await _confirmIgnoreSecondaryData(verb, err)) {
+                        extraFlags.ignore_secondary_data = true;
+                        continue;
+                    }
+                } else if (stillLeft && !copyMode && err && err.status === 409 && code === "hard_link_cross_volume_unsupported" && !extraFlags.break_hard_links) {
+                    if (await _confirmBreakCrossVolumeHardLinks(err)) {
+                        extraFlags.break_hard_links = true;
+                        continue;
+                    }
+                }
+                const errMsg = formatApiError(err, "Operation failed");
+                if (doneSet.size || totalPartial) {
+                    toast(`${doneSet.size} done: ${formatApiError(err, "Operation stopped")}`, "error");
+                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                } else {
+                    toast(errMsg, "error");
+                    if (err && err.status === 409) {
+                        await loadDirectory(state.currentPath, { preserveScroll: true });
+                    }
+                }
+                return;
             }
         }
         return;

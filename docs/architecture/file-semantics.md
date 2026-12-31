@@ -1,6 +1,6 @@
 # File Operation Semantics & Explicit Non-Goals
 
-> **Baseline:** `v2.3.1`  
+> **Baseline:** `v2.3.2`  
 > **Scope:** Single Source of Truth for what Tiny File Browser strictly guarantees, what operates on practical POSIX best-effort / escape-hatch semantics, and what is explicitly a Non-Goal.
 
 Tiny File Browser is a **fast, ergonomic SFTP replacement over VPN/SSH**, not a transactional database. Like `sftp`, `scp`, Finder, and Nautilus, it follows practical POSIX file semantics: protect user data against silent corruption and path traversal, while never letting theoretical concurrency edge cases lock out everyday operations (such as deleting or downloading a live log file).
@@ -33,11 +33,11 @@ These invariants are never relaxed:
 | **Read-Only Text Preview (`mode=preview`)** | Single-pass **best-effort** snapshot of the current preview slice. | Never returns `409 file_changed` just because a log file appended while opening preview. |
 | **Directory Selection (`PinnedSelection`)** | Tracks selected entries by `(kind, dev, ino)`. | Refresh keeps an item selected if the **same inode** merely changed `size`/`mtime`. Auto-deselects only when an entry vanishes, changes kind, or is replaced by a different inode. |
 
-### Planned for `v2.3.2` (Cross-Storage & Heterogeneous Mount Escape Hatches)
+### Active in `v2.3.2` (Cross-Storage & Heterogeneous Mount Escape Hatches)
 
-- **Cross-FS `xattr` / Resource-Fork Loss (`409 secondary_data_unsupported`):** Keep default detection/warning on Copy & Move, while adding an explicit user-confirmed escape hatch to continue without unsupported secondary attributes.
-- **Cross-FS Hard-Link Move (`409 hard_link_cross_volume_unsupported`):** Provide a clear user-confirmed path to proceed as independent copies when moving to volumes without hard-link support (e.g., FAT32/exFAT).
-- **Non-Atomic Mounts (`409 no_clobber_unsupported`):** Provide a documented fallback for FUSE/SMB/NFS mounts that lack both `RENAME_NOREPLACE` and hard-link support.
+- **Cross-FS `xattr` / Resource-Fork Loss (`409 secondary_data_unsupported`):** Default behavior warns when destination storage cannot store user xattrs or macOS resource forks; the UI offers a user-confirmed **"Continue without attributes"** escape hatch (`ignore_secondary_data: true`) on Copy, Move, and Save.
+- **Cross-FS Hard-Link Move (`409 hard_link_cross_volume_unsupported`):** Default behavior warns when moving a folder with intra-tree hard links onto a volume without hard-link support (e.g., FAT32/exFAT); the UI offers **"Move as independent copies"** (`break_hard_links: true`).
+- **Non-Atomic Mounts (FUSE / SMB / NFS):** When destination storage lacks both `RENAME_NOREPLACE`/`RENAME_EXCL` and hard-link support, Upload, Rename, Copy, and Move fall back safely to an existence check + `os.replace`/`os.rename` under the directory lock instead of failing with `409 no_clobber_unsupported`.
 
 ---
 

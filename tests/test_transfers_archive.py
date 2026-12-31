@@ -3729,7 +3729,7 @@ class TransferAndArchiveTests(ServerCase):
         def _raise_enotsup(*_args, **_kwargs):
             raise OSError(errno.ENOTSUP, "Operation not supported")
 
-        # 1. Raw single-file upload on linkless storage -> 409 no_clobber_unsupported, no residue/leak.
+        # 1. Raw single-file upload on linkless storage -> v2.3.2 fallback succeeds (200), no residue/leak; abort also cleans up.
         with self.subTest(case="raw_upload"):
             preexisting_inos.clear()
             preexisting_inos.update(_snapshot_inos())
@@ -3754,12 +3754,30 @@ class TransferAndArchiveTests(ServerCase):
                 )
             leftovers = _unlink_leftovers()
             leaked = _leaked_placeholders(before)
-            self.assertEqual(status, 409, body)
-            self.assertEqual(body.get("code"), "no_clobber_unsupported", body)
+            self.assertEqual(status, 200, body)
+            self.assertEqual((self.root / "exfat_raw.bin").read_bytes(), b"RAW-EXFAT-PAYLOAD" * 64)
             self.assertEqual(leftovers, [], f"raw upload left staging residue: {leftovers}")
             self.assertEqual(leaked, [], f"raw upload leaked placeholder inode(s): {leaked}")
 
-        # 2. Multipart upload on linkless storage -> 409 no_clobber_unsupported, no residue/leak.
+            # Also verify aborted publish on renumbering filesystem leaves zero residue/leak
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before_ab = set(injected_placeholders)
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(BUNDLE, "publish_file_no_clobber", side_effect=BUNDLE.NoClobberUnsupportedError("abort")),
+            ):
+                st_ab, _rh_ab, b_ab = self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/&conflict=rename",
+                    body=b"RAW-ABORT-PAYLOAD" * 16,
+                    headers=self._upload_headers("/", {"Content-Type": "application/octet-stream", "X-TFB-Filename": "exfat_raw_ab.bin"}),
+                )
+            self.assertEqual(st_ab, 409, b_ab)
+            self.assertEqual(_unlink_leftovers(), [], "raw upload abort left staging residue")
+            self.assertEqual(_leaked_placeholders(before_ab), [], "raw upload abort leaked placeholder inode(s)")
+
+        # 2. Multipart upload on linkless storage -> v2.3.2 fallback succeeds (200), no residue/leak; abort also cleans up.
         with self.subTest(case="multipart_upload"):
             preexisting_inos.clear()
             preexisting_inos.update(_snapshot_inos())
@@ -3787,10 +3805,28 @@ class TransferAndArchiveTests(ServerCase):
                 )
             leftovers = _unlink_leftovers()
             leaked = _leaked_placeholders(before)
-            self.assertEqual(status, 409, body)
-            self.assertEqual(body.get("code"), "no_clobber_unsupported", body)
+            self.assertEqual(status, 200, body)
+            self.assertEqual((self.root / "exfat_mp.bin").read_bytes(), b"MP-EXFAT-PAYLOAD" * 64)
             self.assertEqual(leftovers, [], f"multipart upload left staging residue: {leftovers}")
             self.assertEqual(leaked, [], f"multipart upload leaked placeholder inode(s): {leaked}")
+
+            # Also verify aborted multipart publish on renumbering filesystem leaves zero residue/leak
+            preexisting_inos.clear()
+            preexisting_inos.update(_snapshot_inos())
+            before_ab = set(injected_placeholders)
+            with (
+                mock.patch("os.fstat", side_effect=_renumbering_fstat),
+                mock.patch.object(BUNDLE, "publish_file_no_clobber", side_effect=BUNDLE.NoClobberUnsupportedError("abort")),
+            ):
+                st_ab, _rh_ab, b_ab = self.json_request(
+                    "POST",
+                    "/_tfb/api/upload?path=/&conflict=rename",
+                    body=mp_body,
+                    headers=hdrs,
+                )
+            self.assertEqual(st_ab, 409, b_ab)
+            self.assertEqual(_unlink_leftovers(), [], "multipart upload abort left staging residue")
+            self.assertEqual(_leaked_placeholders(before_ab), [], "multipart upload abort leaked placeholder inode(s)")
 
         # 3. api_save_text aborted on secondary_data_unsupported -> no residue/leak, original intact.
         with self.subTest(case="api_save_text"):

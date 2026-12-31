@@ -1984,4 +1984,150 @@ class E2ECrudUploadTests(E2EBaseCase):
                 page.unroute("**/_tfb/api/rename*", err_handler)
         self.assertEqual(proxy.hook_errors, [])
 
+    def test_v232_cross_storage_escape_hatch_dialogs_and_retry(self) -> None:
+        root = self._make_temp_dir()
+        (root / "sec_copy.txt").write_text("copy-payload\n", encoding="utf-8")
+        (root / "sec_edit.txt").write_text("before-edit\n", encoding="utf-8")
+        hl_dir = root / "hl_move_dir"
+        hl_dir.mkdir()
+        (hl_dir / "a.txt").write_text("hl-content\n", encoding="utf-8")
+        (root / "dst_box").mkdir()
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), expected_http_error_statuses=(409,))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.wait_for_selector('tr[data-path="/sec_copy.txt"]')
+
+        # 1. Picker Copy -> 409 secondary_data_unsupported -> themed confirm dialog -> retry with ignore_secondary_data=true
+        copy_payloads: list[dict] = []
+
+        def _copy_route(route) -> None:
+            body = json.loads(route.request.post_data or "{}")
+            copy_payloads.append(body)
+            if not body.get("ignore_secondary_data"):
+                route.fulfill(
+                    status=409,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({
+                        "ok": False,
+                        "error": "destination does not support xattrs",
+                        "code": "secondary_data_unsupported",
+                        "failed_attrs": ["user.tfb.demo"],
+                    }).encode("utf-8"),
+                )
+            else:
+                route.continue_()
+
+        page.route("**/_tfb/api/copy*", _copy_route)
+        try:
+            page.locator('tr[data-path="/sec_copy.txt"] .row-btn[aria-haspopup="menu"]').click()
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator('#row-menu .menu-item:has-text("Copy...")').click()
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst_box"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertIn("Extended Attributes Unsupported", page.locator("#confirm-title").text_content() or "")
+            self.assertEqual(page.locator("#confirm-submit-btn").text_content(), "Continue without attributes")
+            self.assertIn("user.tfb.demo", page.locator("#confirm-hint").text_content() or "")
+            with page.expect_response(lambda r: "/_tfb/api/copy" in r.url and r.status == 200):
+                page.click("#confirm-submit-btn")
+            page.wait_for_function("() => !document.getElementById('picker-dialog').open")
+        finally:
+            page.unroute("**/_tfb/api/copy*", _copy_route)
+        self.assertEqual(len(copy_payloads), 2, copy_payloads)
+        self.assertFalse(bool(copy_payloads[0].get("ignore_secondary_data")))
+        self.assertTrue(bool(copy_payloads[1].get("ignore_secondary_data")))
+        self.assertEqual((root / "dst_box" / "sec_copy.txt").read_text(encoding="utf-8"), "copy-payload\n")
+
+        # 2. Picker Move -> 409 hard_link_cross_volume_unsupported -> Cancel stops, Confirm retries with break_hard_links=true
+        move_payloads: list[dict] = []
+
+        def _move_route(route) -> None:
+            body = json.loads(route.request.post_data or "{}")
+            move_payloads.append(body)
+            if not body.get("break_hard_links"):
+                route.fulfill(
+                    status=409,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({
+                        "ok": False,
+                        "error": "hard links unsupported on destination",
+                        "code": "hard_link_cross_volume_unsupported",
+                        "hard_link_groups": [["a.txt", "b.txt"]],
+                    }).encode("utf-8"),
+                )
+            else:
+                route.continue_()
+
+        page.route("**/_tfb/api/move*", _move_route)
+        try:
+            page.locator('tr[data-path="/hl_move_dir"] .row-btn[aria-haspopup="menu"]').click()
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator('#row-menu .menu-item:has-text("Move...")').click()
+            page.wait_for_selector("#picker-dialog[open]")
+            page.locator('.picker-row[data-path="/dst_box"]').click()
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertIn("Hard Links Unsupported on Destination", page.locator("#confirm-title").text_content() or "")
+            self.assertEqual(page.locator("#confirm-submit-btn").text_content(), "Move as independent copies")
+            # Cancel must not retry
+            page.click("#confirm-cancel-btn")
+            page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+            self.assertEqual(len(move_payloads), 1, move_payloads)
+            # Retry and confirm
+            page.click("#picker-submit-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            with page.expect_response(lambda r: "/_tfb/api/move" in r.url and r.status == 200):
+                page.click("#confirm-submit-btn")
+            page.wait_for_function("() => !document.getElementById('picker-dialog').open")
+        finally:
+            page.unroute("**/_tfb/api/move*", _move_route)
+        self.assertEqual(len(move_payloads), 3, move_payloads)
+        self.assertTrue(bool(move_payloads[-1].get("break_hard_links")))
+        self.assertFalse(hl_dir.exists())
+        self.assertEqual((root / "dst_box" / "hl_move_dir" / "a.txt").read_text(encoding="utf-8"), "hl-content\n")
+
+        # 3. Preview Editor Save -> 409 secondary_data_unsupported -> themed confirm dialog -> retry with ignore_secondary_data=true
+        save_payloads: list[dict] = []
+
+        def _save_route(route) -> None:
+            body = json.loads(route.request.post_data or "{}")
+            save_payloads.append(body)
+            if not body.get("ignore_secondary_data"):
+                route.fulfill(
+                    status=409,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({
+                        "ok": False,
+                        "error": "xattr unsupported on save",
+                        "code": "secondary_data_unsupported",
+                        "failed_attrs": ["user.edit.attr"],
+                    }).encode("utf-8"),
+                )
+            else:
+                route.continue_()
+
+        page.route("**/_tfb/api/save*", _save_route)
+        try:
+            page.locator('.name-link:has-text("sec_edit.txt")').dblclick()
+            page.wait_for_selector("#preview-dialog[open]")
+            page.wait_for_selector("#preview-edit-btn:not([hidden])")
+            page.click("#preview-edit-btn")
+            page.fill("#preview-editor-textarea", "after-edit-v232\n")
+            page.click("#preview-save-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(page.locator("#confirm-submit-btn").text_content(), "Continue without attributes")
+            with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 200):
+                page.click("#confirm-submit-btn")
+            page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
+        finally:
+            page.unroute("**/_tfb/api/save*", _save_route)
+        self.assertEqual(len(save_payloads), 2, save_payloads)
+        self.assertFalse(bool(save_payloads[0].get("ignore_secondary_data")))
+        self.assertTrue(bool(save_payloads[1].get("ignore_secondary_data")))
+        self.assertEqual((root / "sec_edit.txt").read_text(encoding="utf-8"), "after-edit-v232\n")
+
+
 
