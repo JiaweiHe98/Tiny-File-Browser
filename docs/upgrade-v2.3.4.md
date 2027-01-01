@@ -1,6 +1,6 @@
 # Tiny File Browser v2.3.4 — UI Bug Fixes (#39, #40, #48) & Unified File-Type Icons (#49)
 
-> **Current Step:** `Wave 1a` (complete, ready for `Wave 1b`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ▶` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
+> **Current Step:** `Release-A` (synced, ready for `Release-B`/`Release-C`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ✓` · `Release-A ✓` · `Release-B ▶` · `Release-C ○`  
 > **Baseline:** `v2.3.3` (`b635da9`; `dev` at `4a909ac`) | **Delivery:** Single-pass (`1 Dev` → `1 Test` → `Release`; no `Prep-B`)  
 > **Canonical Contracts:** [architecture/frontend-ui.md](architecture/frontend-ui.md) · [architecture/file-semantics.md](architecture/file-semantics.md) · [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md)
 
