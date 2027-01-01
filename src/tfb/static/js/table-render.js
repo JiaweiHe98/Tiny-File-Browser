@@ -82,9 +82,7 @@ function renderTable() {
         a.draggable = false;
         a.title = entry.symlink_target ? (entry.name + " -> " + entry.symlink_target) : entry.name;
 
-        const icon = document.createElement("span");
-        icon.className = "item-icon " + (entry.is_dir ? "icon-dir" : (entry.kind === "symlink" ? "icon-symlink" : "icon-file"));
-        a.appendChild(icon);
+        a.appendChild(createEntryIcon(entry));
 
         const nameSpan = document.createElement("span");
         nameSpan.className = "entry-text";

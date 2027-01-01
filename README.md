@@ -2,7 +2,7 @@
 
 **A single-file, zero-runtime-dependency Python 3 web file manager** built exclusively on the standard library. Browse local directories instantly or replace slow SFTP workflows over trusted VPN/SSH tunnels (**WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
-**`v2.3.3`** · Single file (`~512.4 KiB` / `~148.2 KiB` gzipped) · Zero runtime deps · `~64.6 KiB` cold SPA load · Python 3 stdlib
+**`v2.3.4`** · Single file (`~517.2 KiB` / `~151.7 KiB` gzipped) · Zero runtime deps · `~68.2 KiB` cold SPA load · Python 3 stdlib
 
 [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Highlights](#highlights) · [CLI Arguments](#cli-arguments) · [Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
@@ -117,7 +117,7 @@ Every view below is served directly out of the standalone `file_browser.py` bund
 
 ## Highlights
 
-- **Zero-Install & VPN-First Ergonomics:** Stream `file_browser.py` (`~512.4 KiB` on disk, `~148.2 KiB` gzipped) straight into `python3 -` or run locally with zero dependencies. Cold SPA loads in 2 RTTs (`~64.6 KiB` pre-gzipped shell, `0 B` `304` warm reload). Bind directly by interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6, with auto port fallback and optional `--idle-timeout`.
+- **Zero-Install & VPN-First Ergonomics:** Stream `file_browser.py` (`~517.2 KiB` on disk, `~151.7 KiB` gzipped) straight into `python3 -` or run locally with zero dependencies. Cold SPA loads in 2 RTTs (`~68.2 KiB` pre-gzipped shell, `0 B` `304` warm reload). Bind directly by interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6, with auto port fallback and optional `--idle-timeout`.
 - **Modern Dual-View File Management:** Switch between **List** and Google Drive-style **Card** views (`v`) with lazy EXIF IFD1 thumbnails and text snippets. Unified address bar with `···` breadcrumb overflow, Copy Path, and `Ctrl+L` jump; drag-and-drop uploads and in-UI Move / `Alt`-Copy; blank-space Marquee selection; fixed-height Move/Copy folder picker; and responsive `360px` mobile layouts with zero horizontal overflow.
 - **Built-In Preview, Editor, Diff & Hex Suite:** Fullscreen modal preview (`f`) with Image Viewer Pro (smooth zoom/pan, circular Gallery, lazy EXIF/GPS drawer with `Pin`), opt-in `16 KB` Range-paginated Hex viewer (`xxd` 8+8 layout, `Go to offset`, `Copy Hex`), pure-stdlib Split/Unified Diff (word-level marks, minimap, lossless `.patch` export, large-file Head/Tail defense), and conflict-safe UTF-8 Text Editor (`<= 2 MiB`, `Unsaved` badge, `Ctrl+S`).
 - **Fast Transfers, Streaming Archives & Upload Dock:** Full HTTP/1.1 `HEAD`, `Range`/`206`, `ETag`/`304`, `If-Match`/`If-Range`, and POSIX `os.sendfile()` fast path for eligible large downloads; copyable `curl` commands; zero-temp-disk streaming `.zip` and `.tar`/`.tar.gz` archives with smart names; and a collapsible bottom-right upload dock with FIFO batching, speed/ETA, cancel, conflict policy (`Rename` / `Overwrite` / `Skip`), and `Ctrl+V` clipboard paste upload.
@@ -252,12 +252,13 @@ python3 -BP -m unittest test_file_browser.py
 - [Documentation Index](docs/README.md) — master index of living architecture docs, screenshots, budgets, waivers, and archives
 - [Design Document](docs/design.md) — stable architecture entry point linking to living specs under `docs/architecture/`
 - [File Operation Semantics & Non-Goals](docs/architecture/file-semantics.md) — hard guarantees, best-effort defaults, escape hatches, and explicit non-goals
-- [v2.3.3 Upgrade Plan](docs/upgrade-v2.3.3.md) — UI bug fixes (#23–#26) and friendly integrity UX polish
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0` – `v2.3.3`)
+- [v2.3.4 Upgrade Plan](docs/upgrade-v2.3.4.md) — UI bug fixes (#39, #40, #48) and unified file-type icons (#49)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0` – `v2.3.4`)
 
 <details>
-<summary>Archived Upgrade Plans (v1.0.0 – v2.3.2)</summary>
+<summary>Archived Upgrade Plans (v1.0.0 – v2.3.3)</summary>
 
+- [v2.3.3 Upgrade Plan](docs/archive/upgrade-v2.3.3.md) — UI bug fixes (#23–#26) and friendly integrity UX polish
 - [v2.3.2 Upgrade Plan](docs/archive/upgrade-v2.3.2.md) — cross-storage and heterogeneous mount escape hatches
 - [v2.3.1 Upgrade Plan](docs/archive/upgrade-v2.3.1.md) — active-file ergonomics, best-effort defaults, and inode-stable selection
 - [v2.2.5 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.5.md) — cross-storage data integrity, snapshot consistency, and reliability plan

@@ -293,6 +293,235 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         self.assertEqual(rebuilt_src, bundle_src)
         self.assertEqual(stats["shell_gzip"], len(gz_payload))
 
+    def test_v234_icon_classification_unit_and_css_bundle_parity(self) -> None:
+        import re
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            if os.environ.get("TFB_REQUIRE_NODE") == "1":
+                self.fail("node is required when TFB_REQUIRE_NODE=1")
+            self.fail("node is required to execute JS icon classification unit assertions")
+
+        core_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "core.js").read_text(encoding="utf-8")
+        ss_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "state-selection.js").read_text(encoding="utf-8")
+        ext_match = re.search(r"function entryExt\(name\) \{[\s\S]*?\n\}", core_js)
+        self.assertIsNotNone(ext_match, "entryExt helper not found in core.js")
+        block_start = ss_js.index("const FILE_SPECIAL_NAMES = {")
+        block_end = ss_js.index("let justFinishedMarquee")
+        icon_js = ext_match.group(0) + "\n" + ss_js[block_start:block_end]
+
+        cases = [
+            # Empty / missing entry fallback
+            (None, "file", "FILE"),
+            ({}, "file", "FILE"),
+            ({"name": ""}, "file", "FILE"),
+            # Directory -> Symlink precedence
+            ({"name": "docs", "kind": "dir", "is_dir": True}, "dir", "DIR"),
+            ({"name": "report.pdf", "kind": "dir", "is_dir": True}, "dir", "DIR"),
+            ({"name": "dir_link", "kind": "symlink", "is_dir": True}, "dir", "DIR"),
+            ({"name": "secret.pdf", "kind": "symlink", "is_dir": False}, "symlink", "LINK"),
+            ({"name": "Dockerfile", "kind": "symlink", "is_dir": False}, "symlink", "LINK"),
+            ({"name": "broken", "kind": "symlink", "is_dir": False, "broken": True}, "symlink", "LINK"),
+            # 11 spec code special filenames + variants
+            ({"name": "Dockerfile", "kind": "file", "is_dir": False}, "code", "DOCKER"),
+            ({"name": "dockerfile.prod", "kind": "file", "is_dir": False}, "code", "DOCKER"),
+            ({"name": "Containerfile", "kind": "file", "is_dir": False}, "code", "DOCKER"),
+            ({"name": "Containerfile.dev", "kind": "file", "is_dir": False}, "code", "DOCKER"),
+            ({"name": "Makefile", "kind": "file", "is_dir": False}, "code", "MAKE"),
+            ({"name": "GNUmakefile", "kind": "file", "is_dir": False}, "code", "MAKE"),
+            ({"name": "Justfile", "kind": "file", "is_dir": False}, "code", "JUST"),
+            ({"name": "CMakeLists.txt", "kind": "file", "is_dir": False}, "code", "CMAKE"),
+            ({"name": "Jenkinsfile", "kind": "file", "is_dir": False}, "code", "JENKINS"),
+            ({"name": "Vagrantfile", "kind": "file", "is_dir": False}, "code", "VAGRANT"),
+            ({"name": "Procfile", "kind": "file", "is_dir": False}, "code", "PROC"),
+            ({"name": "Rakefile", "kind": "file", "is_dir": False}, "code", "RAKE"),
+            ({"name": "Gemfile", "kind": "file", "is_dir": False}, "code", "GEM"),
+            # 6 spec doc special filenames
+            ({"name": "README", "kind": "file", "is_dir": False}, "doc", "README"),
+            ({"name": "readme", "kind": "file", "is_dir": False}, "doc", "README"),
+            ({"name": "LICENSE", "kind": "file", "is_dir": False}, "doc", "LICENSE"),
+            ({"name": "CHANGELOG", "kind": "file", "is_dir": False}, "doc", "LOG"),
+            ({"name": "AUTHORS", "kind": "file", "is_dir": False}, "doc", "AUTHORS"),
+            ({"name": "NOTICE", "kind": "file", "is_dir": False}, "doc", "NOTICE"),
+            ({"name": "COPYING", "kind": "file", "is_dir": False}, "doc", "COPY"),
+            # 17 spec config dotfiles
+            ({"name": ".gitignore", "kind": "file", "is_dir": False}, "config", "GIT"),
+            ({"name": ".gitattributes", "kind": "file", "is_dir": False}, "config", "GIT"),
+            ({"name": ".gitmodules", "kind": "file", "is_dir": False}, "config", "GIT"),
+            ({"name": ".dockerignore", "kind": "file", "is_dir": False}, "config", "DOCKER"),
+            ({"name": ".editorconfig", "kind": "file", "is_dir": False}, "config", "CONFIG"),
+            ({"name": ".npmrc", "kind": "file", "is_dir": False}, "config", "NPMRC"),
+            ({"name": ".yarnrc", "kind": "file", "is_dir": False}, "config", "YARNRC"),
+            ({"name": ".nvmrc", "kind": "file", "is_dir": False}, "config", "NVMRC"),
+            ({"name": ".eslintrc", "kind": "file", "is_dir": False}, "config", "ESLINTRC"),
+            ({"name": ".prettierrc", "kind": "file", "is_dir": False}, "config", "PRETTIER"),
+            ({"name": ".babelrc", "kind": "file", "is_dir": False}, "config", "BABELRC"),
+            ({"name": ".bashrc", "kind": "file", "is_dir": False}, "config", "BASHRC"),
+            ({"name": ".zshrc", "kind": "file", "is_dir": False}, "config", "ZSHRC"),
+            ({"name": ".profile", "kind": "file", "is_dir": False}, "config", "PROFILE"),
+            ({"name": ".htaccess", "kind": "file", "is_dir": False}, "config", "HTACCESS"),
+            ({"name": ".env", "kind": "file", "is_dir": False}, "config", "ENV"),
+            ({"name": ".env.local", "kind": "file", "is_dir": False}, "config", "ENV"),
+            ({"name": ".env.production", "kind": "file", "is_dir": False}, "config", "ENV"),
+            # 6 archive compound extensions + uppercase
+            ({"name": "pkg.tar.gz", "kind": "file", "is_dir": False}, "archive", "TAR.GZ"),
+            ({"name": "ARCHIVE.TAR.GZ", "kind": "file", "is_dir": False}, "archive", "TAR.GZ"),
+            ({"name": "pkg.tar.bz2", "kind": "file", "is_dir": False}, "archive", "TAR.BZ2"),
+            ({"name": "pkg.tar.xz", "kind": "file", "is_dir": False}, "archive", "TAR.XZ"),
+            ({"name": "pkg.tar.zst", "kind": "file", "is_dir": False}, "archive", "TAR.ZST"),
+            ({"name": "pkg.tar.lz", "kind": "file", "is_dir": False}, "archive", "TAR.LZ"),
+            ({"name": "pkg.tar.lz4", "kind": "file", "is_dir": False}, "archive", "TAR.LZ4"),
+            # 7 spec code compound extensions
+            ({"name": "types.d.ts", "kind": "file", "is_dir": False}, "code", "D.TS"),
+            ({"name": "app.min.js", "kind": "file", "is_dir": False}, "code", "MIN.JS"),
+            ({"name": "app.min.css", "kind": "file", "is_dir": False}, "code", "MIN.CSS"),
+            ({"name": "app.spec.ts", "kind": "file", "is_dir": False}, "code", "SPEC.TS"),
+            ({"name": "app.test.js", "kind": "file", "is_dir": False}, "code", "TEST.JS"),
+            ({"name": "app.spec.js", "kind": "file", "is_dir": False}, "code", "SPEC.JS"),
+            ({"name": "app.test.ts", "kind": "file", "is_dir": False}, "code", "TEST.TS"),
+            # Representative single extensions for all 12 semantic types
+            ({"name": "report.pdf", "kind": "file", "is_dir": False}, "pdf", "PDF"),
+            ({"name": "notes.docx", "kind": "file", "is_dir": False}, "doc", "DOCX"),
+            ({"name": "notes.md", "kind": "file", "is_dir": False}, "doc", "MD"),
+            ({"name": "notes.txt", "kind": "file", "is_dir": False}, "doc", "TXT"),
+            ({"name": "sheet.xlsx", "kind": "file", "is_dir": False}, "sheet", "XLSX"),
+            ({"name": "sheet.csv", "kind": "file", "is_dir": False}, "sheet", "CSV"),
+            ({"name": "deck.pptx", "kind": "file", "is_dir": False}, "slide", "PPTX"),
+            ({"name": "deck.odp", "kind": "file", "is_dir": False}, "slide", "ODP"),
+            ({"name": "pic.png", "kind": "file", "is_dir": False}, "image", "PNG"),
+            ({"name": "vec.svg", "kind": "file", "is_dir": False}, "image", "SVG"),
+            ({"name": "pic.webp", "kind": "file", "is_dir": False}, "image", "WEBP"),
+            ({"name": "vid.mp4", "kind": "file", "is_dir": False}, "video", "MP4"),
+            ({"name": "vid.mkv", "kind": "file", "is_dir": False}, "video", "MKV"),
+            ({"name": "snd.mp3", "kind": "file", "is_dir": False}, "audio", "MP3"),
+            ({"name": "snd.flac", "kind": "file", "is_dir": False}, "audio", "FLAC"),
+            ({"name": "arc.zip", "kind": "file", "is_dir": False}, "archive", "ZIP"),
+            ({"name": "arc.7z", "kind": "file", "is_dir": False}, "archive", "7Z"),
+            ({"name": "main.py", "kind": "file", "is_dir": False}, "code", "PY"),
+            ({"name": "lib.rs", "kind": "file", "is_dir": False}, "code", "RS"),
+            ({"name": "srv.go", "kind": "file", "is_dir": False}, "code", "GO"),
+            ({"name": "cfg.json", "kind": "file", "is_dir": False}, "config", "JSON"),
+            ({"name": "cfg.yaml", "kind": "file", "is_dir": False}, "config", "YAML"),
+            ({"name": "cfg.toml", "kind": "file", "is_dir": False}, "config", "TOML"),
+            ({"name": "cert.pem", "kind": "file", "is_dir": False}, "config", "PEM"),
+            ({"name": "schema.sql", "kind": "file", "is_dir": False}, "db", "SQL"),
+            ({"name": "data.sqlite3", "kind": "file", "is_dir": False}, "db", "SQLITE3"),
+            ({"name": "tbl.parquet", "kind": "file", "is_dir": False}, "db", "PARQUET"),
+            ({"name": "fw.bin", "kind": "file", "is_dir": False}, "binary", "BIN"),
+            ({"name": "mod.wasm", "kind": "file", "is_dir": False}, "binary", "WASM"),
+            ({"name": "tool.exe", "kind": "file", "is_dir": False}, "binary", "EXE"),
+            # .ts / .mts disambiguation
+            ({"name": "app.ts", "kind": "file", "is_dir": False, "preview": "text"}, "code", "TS"),
+            ({"name": "app.ts", "kind": "file", "is_dir": False, "preview": None, "mime": "video/mp2t"}, "code", "TS"),
+            ({"name": "clip.ts", "kind": "file", "is_dir": False, "preview": "video"}, "video", "TS"),
+            ({"name": "clip.mts", "kind": "file", "is_dir": False, "preview": "video"}, "video", "MTS"),
+            ({"name": "mod.mts", "kind": "file", "is_dir": False, "preview": None}, "code", "MTS"),
+            # entry.preview and entry.mime fallbacks on extensionless files
+            ({"name": "blob", "kind": "file", "is_dir": False, "preview": "pdf"}, "pdf", "FILE"),
+            ({"name": "blob", "kind": "file", "is_dir": False, "preview": "image"}, "image", "FILE"),
+            ({"name": "blob", "kind": "file", "is_dir": False, "preview": "video"}, "video", "FILE"),
+            ({"name": "blob", "kind": "file", "is_dir": False, "preview": "audio"}, "audio", "FILE"),
+            ({"name": "blob", "kind": "file", "is_dir": False, "mime": "application/pdf"}, "pdf", "FILE"),
+            ({"name": "blob", "kind": "file", "is_dir": False, "mime": "image/png"}, "image", "FILE"),
+            ({"name": "blob", "kind": "file", "is_dir": False, "mime": "video/mp4"}, "video", "FILE"),
+            ({"name": "blob", "kind": "file", "is_dir": False, "mime": "audio/mpeg"}, "audio", "FILE"),
+            # Generic fallback
+            ({"name": "mystery.unknownext", "kind": "file", "is_dir": False}, "file", "UNKNOWNE"),
+            ({"name": "noext", "kind": "file", "is_dir": False}, "file", "FILE"),
+        ]
+
+        runner = (
+            icon_js
+            + "\nconst cases = "
+            + json.dumps([c[0] for c in cases])
+            + ";\nconst out = cases.map((e) => { const t = resolveFileType(e); const b = getFileTypeBadge(e, t); return [typeof t, t, typeof b, b]; });\n"
+            + "process.stdout.write(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run([node_bin, "-e", runner], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = json.loads(proc.stdout)
+        self.assertEqual(len(results), len(cases))
+        for (entry, exp_type, exp_badge), (t_typeof, actual_type, b_typeof, actual_badge) in zip(cases, results):
+            with self.subTest(entry=entry):
+                self.assertEqual(t_typeof, "string")
+                self.assertEqual(actual_type, exp_type)
+                self.assertEqual(b_typeof, "string")
+                self.assertEqual(actual_badge, exp_badge)
+
+        # Manifest must remain unchanged (9 CSS, 20 JS)
+        manifest = json.loads((REPO_ROOT / "src" / "tfb" / "static" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["css"]), 9)
+        self.assertEqual(len(manifest["js"]), 20)
+
+        # All 12 semantic --icon-* tokens defined in both Light (:root) and Dark (:root[data-theme="dark"])
+        tokens_css = (REPO_ROOT / "src" / "tfb" / "static" / "css" / "tokens-base.css").read_text(encoding="utf-8")
+        light_match = re.search(r":root\s*\{([^}]*)\}", tokens_css)
+        dark_match = re.search(r':root\[data-theme="dark"\]\s*\{([^}]*)\}', tokens_css)
+        self.assertIsNotNone(light_match)
+        self.assertIsNotNone(dark_match)
+        icon_types = ("pdf", "doc", "sheet", "slide", "image", "video", "audio", "archive", "code", "config", "db", "binary")
+        for kind in icon_types:
+            tok = f"--icon-{kind}:"
+            self.assertIn(tok, light_match.group(1), f"missing light token {tok}")
+            self.assertIn(tok, dark_match.group(1), f"missing dark token {tok}")
+
+        # Dev and bundled SPA shells both carry v2.3.4 CSS contracts
+        if str(REPO_ROOT / "src") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "src"))
+        from tfb import assets as dev_assets
+
+        dev_html = dev_assets.get_shell_asset(BUNDLE.APP_NAME, BUNDLE.__version__).plain.decode("utf-8")
+        bundle_html = BUNDLE.get_shell_asset(BUNDLE.APP_NAME, BUNDLE.__version__).plain.decode("utf-8")
+        for label, html_src in (("dev", dev_html), ("bundle", bundle_html)):
+            with self.subTest(shell=label):
+                for kind in icon_types:
+                    self.assertIn(f"--icon-{kind}:", html_src)
+                self.assertRegex(html_src, r"#diff-context-btn\s*\{\s*min-width:\s*76px")
+                self.assertRegex(html_src, r"#diff-wrap-btn\s*\{\s*min-width:\s*96px")
+                self.assertIn("tabular-nums", html_src)
+                self.assertIn("modalShake", html_src)
+                self.assertIn("is-shaking", html_src)
+
+    def test_v234_defect_issue49_resolve_file_type_prototype_keys(self) -> None:
+        import re
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            if os.environ.get("TFB_REQUIRE_NODE") == "1":
+                self.fail("node is required when TFB_REQUIRE_NODE=1")
+            self.fail("node is required to execute DEF-v2.3.4-01 repro assertions")
+
+        core_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "core.js").read_text(encoding="utf-8")
+        ss_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "state-selection.js").read_text(encoding="utf-8")
+        ext_match = re.search(r"function entryExt\(name\) \{[\s\S]*?\n\}", core_js)
+        self.assertIsNotNone(ext_match)
+        block_start = ss_js.index("const FILE_SPECIAL_NAMES = {")
+        block_end = ss_js.index("let justFinishedMarquee")
+        icon_js = ext_match.group(0) + "\n" + ss_js[block_start:block_end]
+
+        proto_names = ("constructor", "Constructor", "__proto__", "toString", "valueOf", "hasOwnProperty")
+        runner = (
+            icon_js
+            + "\nconst names = "
+            + json.dumps(list(proto_names))
+            + ";\nconst out = names.map((name) => {"
+            + " const e = { name, kind: 'file', is_dir: false };"
+            + " const t = resolveFileType(e);"
+            + " const b = getFileTypeBadge(e, t);"
+            + " return { name, tType: typeof t, tStr: String(t), bType: typeof b, bStr: String(b) };"
+            + " });\nprocess.stdout.write(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run([node_bin, "-e", runner], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = json.loads(proc.stdout)
+        for row in rows:
+            with self.subTest(name=row["name"]):
+                self.assertEqual(row["tType"], "string", f"{row['name']} resolved type to {row['tType']}: {row['tStr']}")
+                self.assertEqual(row["tStr"], "file", f"{row['name']} resolved type to {row['tStr']!r}")
+                self.assertEqual(row["bType"], "string", f"{row['name']} resolved badge to {row['bType']}: {row['bStr']}")
+                self.assertEqual(row["bStr"], "FILE", f"{row['name']} resolved badge to {row['bStr']!r}")
+
+
 
 class HttpNegotiationCachingAndBootTests(ServerCase):
     def test_shell_gzip_identity_q0_head_and_etag_304(self) -> None:

@@ -35,8 +35,11 @@
     gap: 5px;
     flex-wrap: wrap;
 }
+#diff-context-btn { min-width: 76px; }
+#diff-wrap-btn { min-width: 96px; }
 .diff-hunk-pos {
     font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
     color: var(--muted);
     min-width: 34px;
     text-align: center;
@@ -354,7 +357,12 @@ col.diff-meta-col-prop { width: 124px; }
 @media (prefers-reduced-motion: reduce) {
     .bulk-bar,
     .upload-status,
-    .name-tooltip { animation: none !important; }
+    .name-tooltip,
+    #preview-dialog.is-shaking { animation: none !important; }
+    #preview-dialog.is-shaking {
+        border-color: var(--warn);
+        box-shadow: 0 0 0 2px var(--warn), var(--shadow);
+    }
     .upload-chevron,
     .preview-modal,
     #preview-image,

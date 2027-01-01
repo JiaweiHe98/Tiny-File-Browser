@@ -3104,4 +3104,556 @@ class E2EPreviewDiffTests(E2EBaseCase):
             page.unroute("**/_tfb/api/diff*", _hold_init)
         page.wait_for_function("() => document.getElementById('diff-hunk-pos')?.textContent === '0/3'")
 
+    def test_v234_issue39_backdrop_click_dismissal_clean_protected_dragout_nested_and_reduced_motion(self) -> None:
+        png_1x1 = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+            "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+        )
+        root = self._make_temp_dir()
+        (root / "note.txt").write_text("alpha line\nbeta line\n", encoding="utf-8")
+        (root / "other.txt").write_text("alpha line\ngamma line\n", encoding="utf-8")
+        (root / "photo.png").write_bytes(png_1x1)
+        (root / "blob.bin").write_bytes(b"\x00\x01\x02\x03" * 128)
+        (root / "editable.txt").write_text("initial text\n", encoding="utf-8")
+        reload_file = root / "reload_me.txt"
+        reload_file.write_text("base v1\n", encoding="utf-8")
+        (root / "sub_dir").mkdir()
+
+        srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        proxy = self._start_delaying_proxy(srv.port)
+
+        def _outside_point(page, dialog_id: str) -> tuple[float, float]:
+            rect = page.evaluate(
+                """(id) => {
+                    const r = document.getElementById(id).getBoundingClientRect();
+                    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height };
+                }""",
+                dialog_id,
+            )
+            px = max(1.0, rect["left"] / 2.0) if rect["left"] >= 4 else max(1.0, rect["top"] / 2.0)
+            py = max(1.0, rect["top"] / 2.0) if rect["top"] >= 4 else max(1.0, rect["left"] / 2.0)
+            is_out = (
+                px < rect["left"]
+                or px > rect["right"]
+                or py < rect["top"]
+                or py > rect["bottom"]
+            )
+            self.assertTrue(is_out, f"computed point ({px},{py}) not outside {dialog_id} rect={rect}")
+            return (px, py)
+
+        def _center_point(page, selector: str) -> tuple[float, float]:
+            rect = page.evaluate(
+                """(sel) => {
+                    const r = document.querySelector(sel).getBoundingClientRect();
+                    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+                }""",
+                selector,
+            )
+            return (rect["x"], rect["y"])
+
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Clean text preview -> backdrop click closes
+        page.locator('.name-link[title="note.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] pre.preview-code")
+        ox, oy = _outside_point(page, "preview-dialog")
+        page.mouse.click(ox, oy)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 2. Image drag-out guard (#23) -> stays open; clean backdrop click -> closes
+        page.locator('.name-link[title="photo.png"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] #preview-image")
+        page.keyboard.press("+")
+        page.keyboard.press("+")
+        ix, iy = _center_point(page, ".preview-image-stage")
+        iox, ioy = _outside_point(page, "preview-dialog")
+        page.mouse.move(ix, iy)
+        page.mouse.down()
+        page.mouse.move(iox, ioy, steps=4)
+        page.mouse.up()
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        page.mouse.click(iox, ioy)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 3. Binary card & Hex mode -> clean backdrop click closes
+        page.locator('.name-link[title="blob.bin"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] #preview-binary-card")
+        bx, by = _outside_point(page, "preview-dialog")
+        page.mouse.click(bx, by)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        page.locator('.name-link[title="blob.bin"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] #preview-binary-card")
+        page.click("#preview-hex-btn")
+        page.wait_for_selector("#preview-dialog[open] .hex-row")
+        hx, hy = _outside_point(page, "preview-dialog")
+        page.mouse.click(hx, hy)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 4. Clean Edit mode (zero unsaved edits) -> closes immediately without #confirm-dialog
+        page.locator('.name-link[title="note.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] #preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea", state="visible")
+        ex, ey = _outside_point(page, "preview-dialog")
+        page.mouse.click(ex, ey)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+        self.assertFalse(page.evaluate("() => document.getElementById('confirm-dialog').open"))
+
+        # 5. Fullscreen skip, non-primary buttons, text drag-out, reverse drag-in, .in-modal toast click, pointercancel
+        page.locator('.name-link[title="note.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] pre.preview-code")
+        page.keyboard.press("f")
+        page.wait_for_selector("#preview-dialog.is-fullscreen")
+        page.evaluate(
+            """() => {
+                const dlg = document.getElementById('preview-dialog');
+                for (const [cx, cy] of [[-5, -5], [2, 2]]) {
+                    dlg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: cx, clientY: cy, pointerType: 'mouse' }));
+                    dlg.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: cx, clientY: cy }));
+                }
+            }"""
+        )
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        page.keyboard.press("f")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').classList.contains('is-fullscreen')")
+        self._wait_raf(page, 2)
+
+        nx, ny = _outside_point(page, "preview-dialog")
+        page.mouse.click(nx, ny, button="right")
+        page.mouse.click(nx, ny, button="middle")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+
+        tx, ty = _center_point(page, "pre.preview-code")
+        page.mouse.move(tx, ty)
+        page.mouse.down()
+        page.mouse.move(nx, ny, steps=3)
+        page.mouse.up()
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+
+        # Reverse drag-in
+        page.mouse.move(nx, ny)
+        page.mouse.down()
+        page.mouse.move(tx, ty, steps=3)
+        page.mouse.up()
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+
+        # .in-modal toast click does not close
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#toast-container.in-modal .toast")
+        mx, my = _center_point(page, "#toast-container.in-modal .toast")
+        page.mouse.click(mx, my)
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+
+        # pointercancel resets armed state
+        page.evaluate(
+            """([cx, cy]) => {
+                const dlg = document.getElementById('preview-dialog');
+                dlg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: cx, clientY: cy, pointerType: 'mouse' }));
+                dlg.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerType: 'mouse' }));
+                dlg.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: cx, clientY: cy }));
+            }""",
+            [nx, ny],
+        )
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+
+        # Now clean backdrop click closes
+        page.mouse.click(nx, ny)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 6. Protected state: Dirty editor -> shake + badge flash + deduplicated .in-modal warn toast + focus kept
+        page.locator('.name-link[title="editable.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] #preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        ta = page.locator("#preview-editor-textarea")
+        ta.wait_for(state="visible")
+        ta.fill("unsaved draft text\n")
+        dx, dy = _outside_point(page, "preview-dialog")
+        page.mouse.click(dx, dy)
+        page.wait_for_selector("#preview-dialog.is-shaking")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        self.assertFalse(page.evaluate("() => document.getElementById('confirm-dialog').open"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dirty-badge').classList.contains('is-attention')"))
+        toast_check = page.evaluate(
+            """() => {
+                const tc = document.getElementById('toast-container');
+                const warns = Array.from(tc.querySelectorAll('.toast.warn')).map((t) => t.textContent);
+                return {
+                    inModal: tc.classList.contains('in-modal'),
+                    parentId: tc.parentElement ? tc.parentElement.id : '',
+                    warns,
+                    activeId: document.activeElement ? document.activeElement.id : '',
+                };
+            }"""
+        )
+        self.assertTrue(toast_check["inModal"])
+        self.assertEqual(toast_check["parentId"], "preview-dialog")
+        self.assertEqual(toast_check["warns"], ["Unsaved changes \u2014 save or discard before closing"])
+        self.assertEqual(toast_check["activeId"], "preview-editor-textarea")
+        self.assertEqual(ta.input_value(), "unsaved draft text\n")
+
+        # Rapid repeated backdrop clicks keep warn toast deduplicated at count === 1
+        page.mouse.click(dx, dy)
+        page.mouse.click(dx, dy)
+        self._wait_raf(page, 2)
+        self.assertEqual(page.locator("#toast-container.in-modal .toast.warn").count(), 1)
+
+        # Shake and dirty badge attention auto-clear
+        page.wait_for_function("() => !document.getElementById('preview-dialog').classList.contains('is-shaking')", timeout=3000)
+        page.wait_for_function("() => !document.getElementById('preview-dirty-badge').classList.contains('is-attention')", timeout=3000)
+
+        # Explicit Close (X) and Escape still route through 3-way #confirm-dialog, and nested confirm ignores backdrop click
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.mouse.click(dx, dy)
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('confirm-dialog').open"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        # Wait for the queued <dialog> close event (pre-existing openConfirmChoice race in core.js) before reopening.
+        self._wait_raf(page, 2)
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        self._wait_raf(page, 2)
+
+        # 7. Protected state: Save in flight via _DelayingHttpProxy
+        save_started = threading.Event()
+        save_release = threading.Event()
+
+        def _hold_save(_m, _t, _rb, _st, _resp):
+            save_started.set()
+            save_release.wait(timeout=10.0)
+            return None
+
+        proxy.clear_rules()
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hold_save)
+        try:
+            page.click("#preview-save-btn")
+            self.assertTrue(save_started.wait(timeout=5.0), "save request did not reach proxy")
+            page.wait_for_selector("#preview-save-btn[disabled]")
+            page.mouse.click(dx, dy)
+            page.wait_for_selector("#preview-dialog.is-shaking")
+            self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+            self.assertFalse(page.evaluate("() => document.getElementById('confirm-dialog').open"))
+            warns = page.evaluate("() => Array.from(document.querySelectorAll('#toast-container.in-modal .toast.warn')).map(t => t.textContent)")
+            self.assertEqual(warns, ["Save in progress \u2014 please wait"])
+            self.assertEqual(page.evaluate("() => document.activeElement?.id || ''"), "preview-editor-textarea")
+        finally:
+            save_release.set()
+            proxy.clear_rules()
+        page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
+        page.mouse.click(dx, dy)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 8. Protected state: Reload in progress via _DelayingHttpProxy
+        page.locator('.name-link[title="reload_me.txt"]').dblclick()
+        page.wait_for_selector("#preview-dialog[open] #preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        rta = page.locator("#preview-editor-textarea")
+        rta.wait_for(state="visible")
+        rta.fill("local draft\n")
+        reload_file.write_text("external v2\n", encoding="utf-8")
+        with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 409):
+            page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+
+        rel_started = threading.Event()
+        rel_release = threading.Event()
+
+        def _hold_reload(_m, _t, _rb, _st, _resp):
+            rel_started.set()
+            rel_release.wait(timeout=10.0)
+            return None
+
+        proxy.add_rule("GET", "/_tfb/api/text", hook=_hold_reload)
+        try:
+            page.click("#confirm-alt-btn")
+            self.assertTrue(rel_started.wait(timeout=5.0), "reload request did not reach proxy")
+            page.wait_for_selector("#preview-editor-textarea.is-reloading", timeout=3000)
+            rx, ry = _outside_point(page, "preview-dialog")
+            page.mouse.click(rx, ry)
+            page.wait_for_selector("#preview-dialog.is-shaking")
+            self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+            self.assertFalse(page.evaluate("() => document.getElementById('confirm-dialog').open"))
+            self.assertTrue(page.evaluate("() => document.getElementById('preview-editor-textarea').readOnly"))
+            warns = page.evaluate("() => Array.from(document.querySelectorAll('#toast-container.in-modal .toast.warn')).map(t => t.textContent)")
+            self.assertEqual(warns, ["Reload in progress \u2014 wait or click Close"])
+        finally:
+            rel_release.set()
+            proxy.clear_rules()
+        page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
+        page.mouse.click(rx, ry)
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 9. #diff-dialog backdrop click (drag-out & fullscreen guarded)
+        page.locator('input[aria-label="Select note.txt"]').click()
+        page.locator('input[aria-label="Select other.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        dfx, dfy = _outside_point(page, "diff-dialog")
+        dcx, dcy = _center_point(page, "#diff-body")
+        page.mouse.move(dcx, dcy)
+        page.mouse.down()
+        page.mouse.move(dfx, dfy, steps=3)
+        page.mouse.up()
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('diff-dialog').open"))
+        page.keyboard.press("f")
+        page.wait_for_selector("#diff-dialog.is-fullscreen")
+        page.evaluate(
+            """() => {
+                const dlg = document.getElementById('diff-dialog');
+                dlg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: -5, clientY: -5, pointerType: 'mouse' }));
+                dlg.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0, clientX: -5, clientY: -5 }));
+            }"""
+        )
+        self.assertTrue(page.evaluate("() => document.getElementById('diff-dialog').open"))
+        page.keyboard.press("f")
+        page.wait_for_function("() => !document.getElementById('diff-dialog').classList.contains('is-fullscreen')")
+        self._wait_raf(page, 2)
+        dfx, dfy = _outside_point(page, "diff-dialog")
+        page.mouse.click(dfx, dfy)
+        page.wait_for_selector("#diff-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        # 10. #help-dialog backdrop click (inside click & drag-out guarded)
+        page.click("#help-btn")
+        page.wait_for_selector("#help-dialog[open]")
+        hcx, hcy = _center_point(page, "#help-dialog .modal-body")
+        hox, hoy = _outside_point(page, "help-dialog")
+        page.mouse.click(hcx, hcy)
+        self.assertTrue(page.evaluate("() => document.getElementById('help-dialog').open"))
+        page.mouse.move(hcx, hcy)
+        page.mouse.down()
+        page.mouse.move(hox, hoy, steps=3)
+        page.mouse.up()
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('help-dialog').open"))
+        page.mouse.click(hox, hoy)
+        page.wait_for_selector("#help-dialog", state="hidden")
+
+        # 11. #prompt-dialog, #picker-dialog, and #confirm-dialog remain immune to backdrop clicks
+        page.click("#new-folder-btn")
+        page.wait_for_selector("#prompt-dialog[open]")
+        px, py = _outside_point(page, "prompt-dialog")
+        page.mouse.click(px, py)
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('prompt-dialog').open"))
+        page.click("#prompt-cancel-btn")
+        page.wait_for_selector("#prompt-dialog", state="hidden")
+
+        page.locator('input[aria-label="Select note.txt"]').click()
+        page.click("#bulk-move-btn")
+        page.wait_for_selector("#picker-dialog[open]")
+        pkx, pky = _outside_point(page, "picker-dialog")
+        page.mouse.click(pkx, pky)
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('picker-dialog').open"))
+        page.click("#picker-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+
+        page.click("#bulk-delete-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        cfx, cfy = _outside_point(page, "confirm-dialog")
+        page.mouse.click(cfx, cfy)
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('confirm-dialog').open"))
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        # 12. Reduced motion + Dark theme static var(--warn) ring
+        rm_page = self._open_page(viewport=(1280, 800), color_scheme="dark", reduced_motion="reduce")
+        rm_page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(rm_page)
+        rm_page.locator('.name-link[title="editable.txt"]').dblclick()
+        rm_page.wait_for_selector("#preview-dialog[open] #preview-edit-btn:not([hidden])")
+        rm_page.click("#preview-edit-btn")
+        rm_ta = rm_page.locator("#preview-editor-textarea")
+        rm_ta.wait_for(state="visible")
+        rm_ta.fill("reduced motion dirty\n")
+        rmx, rmy = _outside_point(rm_page, "preview-dialog")
+        rm_page.mouse.click(rmx, rmy)
+        rm_page.wait_for_selector("#preview-dialog.is-shaking")
+        rm_style = rm_page.evaluate(
+            """() => {
+                const dlg = document.getElementById('preview-dialog');
+                const probe = document.createElement('span');
+                probe.style.color = 'var(--warn)';
+                document.body.appendChild(probe);
+                const warnRgb = getComputedStyle(probe).color;
+                probe.remove();
+                const cs = getComputedStyle(dlg);
+                return { anim: cs.animationName, borderColor: cs.borderColor, boxShadow: cs.boxShadow, warnRgb };
+            }"""
+        )
+        self.assertEqual(rm_style["anim"], "none")
+        self.assertEqual(rm_style["borderColor"], rm_style["warnRgb"])
+        self.assertNotEqual(rm_style["boxShadow"], "none")
+        self.assertEqual(rm_page.locator("#toast-container.in-modal .toast.warn").count(), 1)
+        rm_page.wait_for_function("() => !document.getElementById('preview-dialog').classList.contains('is-shaking')", timeout=3000)
+
+        # 13. Mobile 360x740 Dark --read-only
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark")
+        mob.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('.name-link[title="note.txt"]').dblclick()
+        mob.wait_for_selector("#preview-dialog[open] pre.preview-code")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        mpx, mpy = _outside_point(mob, "preview-dialog")
+        mob.mouse.click(mpx, mpy)
+        mob.wait_for_selector("#preview-dialog", state="hidden")
+
+        mob.locator('input[aria-label="Select note.txt"]').click()
+        mob.locator('input[aria-label="Select other.txt"]').click()
+        mob.click("#bulk-diff-btn")
+        mob.wait_for_selector("#diff-dialog[open] .diff-table")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        mdx, mdy = _outside_point(mob, "diff-dialog")
+        mob.mouse.click(mdx, mdy)
+        mob.wait_for_selector("#diff-dialog", state="hidden")
+
+        mob.click("#help-btn")
+        mob.wait_for_selector("#help-dialog[open]")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        mhx, mhy = _outside_point(mob, "help-dialog")
+        mob.mouse.click(mhx, mhy)
+        mob.wait_for_selector("#help-dialog", state="hidden")
+
+    def test_v234_issue40_diff_toolbar_zero_horizontal_shift_desktop_mobile_and_themes(self) -> None:
+        root = self._make_temp_dir()
+        base = [f"line {i:02d}" for i in range(1, 31)]
+        mod = list(base)
+        mod[2] = "line 03 CHANGED_A"
+        mod[14] = "line 15 CHANGED_B"
+        mod[26] = "line 27 CHANGED_C"
+        (root / "a.txt").write_text("\n".join(base) + "\n", encoding="utf-8")
+        (root / "b.txt").write_text("\n".join(mod) + "\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        controls = (
+            "#diff-split-btn",
+            "#diff-unified-btn",
+            "#diff-context-btn",
+            "#diff-wrap-btn",
+            "#diff-ws-btn",
+            "#diff-prev-btn",
+            "#diff-hunk-pos",
+            "#diff-next-btn",
+            "#diff-copy-patch-btn",
+            "#diff-dl-patch-btn",
+        )
+
+        def _snapshot(page) -> dict[str, dict[str, float]]:
+            return page.evaluate(
+                """(sels) => {
+                    const out = {};
+                    for (const s of sels) {
+                        const el = document.querySelector(s);
+                        if (!el || el.hidden) continue;
+                        const r = el.getBoundingClientRect();
+                        out[s] = { x: r.x, y: r.y, width: r.width };
+                    }
+                    return out;
+                }""",
+                list(controls),
+            )
+
+        def _assert_no_shift(before: dict, after: dict, keys, ctx: str) -> None:
+            for k in keys:
+                self.assertIn(k, before, f"{ctx}: missing before {k}")
+                self.assertIn(k, after, f"{ctx}: missing after {k}")
+                for field in ("x", "y", "width"):
+                    self.assertLessEqual(
+                        abs(before[k][field] - after[k][field]),
+                        0.5,
+                        f"{ctx} {k}.{field}: {before[k]} -> {after[k]}",
+                    )
+
+        for label, url, vp, scheme, is_mobile in (
+            ("1280-light", srv.base_url, (1280, 800), "light", False),
+            ("1280-dark", srv.base_url, (1280, 800), "dark", False),
+            ("360-dark-ro", ro_srv.base_url, (360, 740), "dark", True),
+        ):
+            with self.subTest(env=label):
+                page = self._open_page(viewport=vp, color_scheme=scheme)
+                page.goto(f"{url}/", wait_until="networkidle")
+                self._wait_ready(page)
+                page.locator('input[aria-label="Select a.txt"]').click()
+                page.locator('input[aria-label="Select b.txt"]').click()
+                page.click("#bulk-diff-btn")
+                page.wait_for_selector("#diff-dialog[open] .diff-table")
+                page.wait_for_selector("#diff-next-btn:not([disabled])")
+                self._wait_raf(page, 2)
+
+                css_info = page.evaluate(
+                    """() => ({
+                        ctxMin: getComputedStyle(document.getElementById('diff-context-btn')).minWidth,
+                        wrapMin: getComputedStyle(document.getElementById('diff-wrap-btn')).minWidth,
+                        hunkFvn: getComputedStyle(document.getElementById('diff-hunk-pos')).fontVariantNumeric,
+                    })"""
+                )
+                self.assertEqual(css_info["ctxMin"], "76px")
+                self.assertEqual(css_info["wrapMin"], "96px")
+                self.assertIn("tabular-nums", css_info["hunkFvn"])
+
+                snap0 = _snapshot(page)
+
+                # Toggle Context -> Full -> Context
+                page.click("#diff-context-btn")
+                page.wait_for_function("() => document.getElementById('diff-context-btn')?.textContent === 'Full'")
+                page.wait_for_selector("#diff-next-btn:not([disabled])")
+                self._wait_raf(page, 2)
+                _assert_no_shift(snap0, _snapshot(page), controls, f"{label}:Full")
+
+                page.click("#diff-context-btn")
+                page.wait_for_function("() => document.getElementById('diff-context-btn')?.textContent === 'Context'")
+                page.wait_for_selector("#diff-next-btn:not([disabled])")
+                self._wait_raf(page, 2)
+                _assert_no_shift(snap0, _snapshot(page), controls, f"{label}:Context-back")
+
+                # Toggle Wrap: On -> Off -> On
+                page.click("#diff-wrap-btn")
+                page.wait_for_function("() => document.getElementById('diff-wrap-btn')?.textContent === 'Wrap: Off'")
+                self._wait_raf(page, 2)
+                _assert_no_shift(snap0, _snapshot(page), controls, f"{label}:Wrap-Off")
+
+                page.click("#diff-wrap-btn")
+                page.wait_for_function("() => document.getElementById('diff-wrap-btn')?.textContent === 'Wrap: On'")
+                self._wait_raf(page, 2)
+                _assert_no_shift(snap0, _snapshot(page), controls, f"{label}:Wrap-On-back")
+
+                # Step hunk counter 0/3 -> 1/3 -> 2/3 -> 3/3
+                for exp_pos in ("1/3", "2/3", "3/3"):
+                    page.click("#diff-next-btn")
+                    self.assertEqual(page.locator("#diff-hunk-pos").text_content(), exp_pos)
+                    self._wait_raf(page, 2)
+                    _assert_no_shift(
+                        snap0,
+                        _snapshot(page),
+                        ("#diff-next-btn", "#diff-copy-patch-btn", "#diff-dl-patch-btn"),
+                        f"{label}:pos-{exp_pos}",
+                    )
+
+                if is_mobile:
+                    self.assertLessEqual(page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+                    self.assertLessEqual(
+                        page.evaluate("() => { const d = document.getElementById('diff-dialog'); return d.scrollWidth - d.clientWidth; }"),
+                        1,
+                    )
+
+
 

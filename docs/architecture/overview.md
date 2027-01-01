@@ -1,6 +1,6 @@
 # Architecture Overview
 
-> **Baseline:** `v2.3.3` (`VERSION` is the single source of truth)  
+> **Baseline:** `v2.3.4` (`VERSION` is the single source of truth)  
 > **Scope:** Product identity, design principles, non-goals, repository layout, and runtime topology for Tiny File Browser.
 
 ---
@@ -38,12 +38,12 @@ Tiny-File-Browser/
 ├── docs/
 │   ├── README.md                # Documentation index & task-routing guide
 │   ├── design.md                # Stable entry point linking to architecture specs
-│   ├── upgrade-v2.3.3.md        # Active upgrade plan (archived when superseded)
+│   ├── upgrade-v2.3.4.md        # Active upgrade plan (archived when superseded)
 │   ├── waivers.json             # Canonical approved-exception registry
 │   ├── architecture/            # Living subsystem specs & budgets.json
 │   ├── audits/                  # Immutable independent audit reports (verbatim)
 │   ├── archive/                 # Immutable historical plans & upgrade notes
-│   └── screenshots/             # 4 README screenshots (1280x800 PNGs)
+│   └── screenshots/             # 8 README screenshots (1280x800 PNGs)
 ├── src/tfb/                     # 20 Python modules (17 bundled + 3 package/dev-only)
 │   ├── __init__.py              # Package metadata export
 │   ├── __main__.py              # `python3 -m tfb` entrypoint

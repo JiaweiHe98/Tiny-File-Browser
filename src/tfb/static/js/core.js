@@ -248,6 +248,35 @@ for (const dlg of MODAL_DIALOGS) {
     });
 }
 
+function bindDialogBackdropClick(dialog, onBackdropClick) {
+    if (!dialog || typeof onBackdropClick !== "function") return;
+    let armed = false;
+    const isOutsideRect = (ev) => {
+        const rect = dialog.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        return ev.clientX < rect.left
+            || ev.clientX > rect.right
+            || ev.clientY < rect.top
+            || ev.clientY > rect.bottom;
+    };
+    dialog.addEventListener("pointerdown", (ev) => {
+        armed = false;
+        if (!dialog.open || getTopOpenDialog() !== dialog) return;
+        if (ev.target !== dialog) return;
+        if (ev.button !== 0 && ev.pointerType !== "touch") return;
+        if (isOutsideRect(ev)) armed = true;
+    });
+    dialog.addEventListener("pointercancel", () => { armed = false; });
+    dialog.addEventListener("close", () => { armed = false; });
+    dialog.addEventListener("click", (ev) => {
+        const wasArmed = armed;
+        armed = false;
+        if (!wasArmed || !dialog.open || getTopOpenDialog() !== dialog) return;
+        if (ev.target !== dialog || !isOutsideRect(ev)) return;
+        onBackdropClick(ev);
+    });
+}
+
 function toast(message, kind = "") {
     syncToastHost();
     const node = document.createElement("div");

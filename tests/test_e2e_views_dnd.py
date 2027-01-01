@@ -1856,6 +1856,534 @@ class E2EViewsDndTests(E2EBaseCase):
         page.wait_for_function("() => !document.querySelector('tr[data-path=\"/live_app.log\"]')")
         self.assertFalse(live.exists())
 
+    def test_v234_issue48_select_all_list_card_alignment_all_states_viewports_and_themes(self) -> None:
+        root = self._make_temp_dir()
+        few = root / "few"
+        few.mkdir()
+        for i in range(1, 4):
+            (few / f"small_{i}.txt").write_text(f"s{i}\n", encoding="utf-8")
+
+        many = root / "many"
+        many.mkdir()
+        for i in range(1, 4):
+            (many / f"folder_{i}").mkdir()
+        for i in range(1, 46):
+            (many / f"item_{i:02d}.txt").write_text(f"row {i}\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+
+        def _rect(page, sel: str) -> dict[str, float]:
+            return page.evaluate(
+                """(s) => {
+                    const el = document.querySelector(s);
+                    if (!el) throw new Error('missing selector: ' + s);
+                    const r = el.getBoundingClientRect();
+                    return { x: r.x, y: r.y, width: r.width, height: r.height };
+                }""",
+                sel,
+            )
+
+        def _assert_select_all_aligned(page, label: str, *, expect_vscroll: bool | None = None) -> None:
+            if page.locator("#file-table").is_hidden():
+                page.click("#view-list-btn")
+            page.wait_for_selector("#file-table:not([hidden])")
+            self._wait_raf(page, 2)
+            list_cb = _rect(page, "#select-all")
+            th_rect = _rect(page, "th.check-cell")
+            row_cb = _rect(page, "tbody td.check-cell input")
+            list_overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+            if expect_vscroll is True:
+                has_vs = page.evaluate("() => { const w = document.getElementById('table-wrap'); return w.scrollHeight > w.clientHeight + 2; }")
+                self.assertTrue(has_vs, f"{label}: expected vertical scrollbar in list view")
+            elif expect_vscroll is False:
+                has_vs = page.evaluate("() => { const w = document.getElementById('table-wrap'); return w.scrollHeight > w.clientHeight + 2; }")
+                self.assertFalse(has_vs, f"{label}: expected no vertical scrollbar in list view")
+
+            page.click("#view-card-btn")
+            page.wait_for_selector("#card-grid-view:not([hidden])")
+            self._wait_raf(page, 2)
+            card_cb = _rect(page, "#card-select-all")
+            card_bar = _rect(page, ".card-header-bar")
+            card_slot = _rect(page, ".card-check-slot")
+            card_overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+
+            for key in ("x", "y", "width", "height"):
+                self.assertLessEqual(
+                    abs(list_cb[key] - card_cb[key]),
+                    0.5,
+                    f"{label}: {key} mismatch list={list_cb} card={card_cb}",
+                )
+            self.assertLessEqual(abs(th_rect["height"] - 39.0), 0.5, f"{label}: th height={th_rect['height']}")
+            self.assertLessEqual(abs(card_bar["height"] - 39.0), 0.5, f"{label}: card bar height={card_bar['height']}")
+            self.assertLessEqual(abs(th_rect["width"] - 38.0), 0.5, f"{label}: th width={th_rect['width']}")
+            self.assertLessEqual(abs(card_slot["width"] - 38.0), 0.5, f"{label}: card slot width={card_slot['width']}")
+
+            sa_cx = list_cb["x"] + list_cb["width"] / 2.0
+            row_cx = row_cb["x"] + row_cb["width"] / 2.0
+            self.assertLessEqual(abs(sa_cx - row_cx), 0.5, f"{label}: row checkbox center {row_cx} != select-all center {sa_cx}")
+            self.assertLessEqual(list_overflow, 0, f"{label}: list horizontal overflow={list_overflow}")
+            self.assertLessEqual(card_overflow, 0, f"{label}: card horizontal overflow={card_overflow}")
+
+            page.click("#view-list-btn")
+            page.wait_for_selector("#file-table:not([hidden])")
+            self._wait_raf(page, 2)
+
+        def _exercise_states(page, url: str, prefix: str, *, check_checked: bool = True, expect_vscroll: bool | None = None) -> None:
+            page.goto(url, wait_until="networkidle")
+            self._wait_ready(page)
+            if page.locator("#file-table").is_hidden():
+                page.click("#view-list-btn")
+                page.wait_for_selector("#file-table:not([hidden])")
+            _assert_select_all_aligned(page, f"{prefix}:unchecked", expect_vscroll=expect_vscroll)
+
+            # Indeterminate state (1 item selected, #bulk-bar visible)
+            page.locator("tbody td.check-cell input").first.check()
+            page.wait_for_selector("#bulk-bar:not([hidden])")
+            indet = page.evaluate("() => document.getElementById('select-all').indeterminate")
+            self.assertTrue(indet, f"{prefix}: expected indeterminate state")
+            _assert_select_all_aligned(page, f"{prefix}:indeterminate", expect_vscroll=expect_vscroll)
+
+            if check_checked:
+                page.click("#select-all")
+                self.assertTrue(page.evaluate("() => document.getElementById('select-all').checked"))
+                self.assertFalse(page.evaluate("() => document.getElementById('select-all').indeterminate"))
+                _assert_select_all_aligned(page, f"{prefix}:checked", expect_vscroll=expect_vscroll)
+
+            page.click("#bulk-clear-btn")
+            page.wait_for_selector("#bulk-bar[hidden]", state="attached")
+
+        # 1. Desktop 1280x800 Light: /few (no scrollbar) and /many (scrollbar)
+        d_light = self._open_page(viewport=(1280, 800), color_scheme="light")
+        _exercise_states(d_light, f"{srv.base_url}/few", "1280-light-few", expect_vscroll=False)
+        _exercise_states(d_light, f"{srv.base_url}/many", "1280-light-many", expect_vscroll=True)
+
+        # 2. Desktop 1280x800 Dark: /many
+        d_dark = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        _exercise_states(d_dark, f"{srv.base_url}/many", "1280-dark-many", expect_vscroll=True)
+
+        # 3. Breakpoint 680x800 Light: /many (unchecked, indeterminate)
+        mid = self._open_page(viewport=(680, 800), color_scheme="light")
+        _exercise_states(mid, f"{srv.base_url}/many", "680-light-many", check_checked=False, expect_vscroll=True)
+
+        # 4. Mobile 360x740 Dark --read-only: /many
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark")
+        _exercise_states(mob, f"{ro_srv.base_url}/many", "360-dark-ro-many", expect_vscroll=True)
+
+    def test_v234_issue49_unified_file_type_icons_four_surfaces_themes_mobile_and_readonly(self) -> None:
+        png_1x1 = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+            "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+        )
+        root = self._make_temp_dir()
+        outside = self._make_temp_dir()
+        outside_file = outside / "outside_secret.txt"
+        outside_file.write_text("outside\n", encoding="utf-8")
+
+        sub_dir = root / "sub_dir"
+        sub_dir.mkdir()
+        (sub_dir / "nested.txt").write_text("inside\n", encoding="utf-8")
+
+        # 12 semantic file types (binary bytes for non-text/non-image so .card-icon-well stays mounted)
+        (root / "report.pdf").write_bytes(b"%PDF-1.4\n\x00\x01")
+        (root / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        (root / "budget.xlsx").write_bytes(b"PK\x03\x04\x00\x01")
+        (root / "deck.pptx").write_bytes(b"PK\x03\x04\x00\x02")
+        (root / "photo.png").write_bytes(png_1x1)
+        (root / "movie.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00")
+        (root / "song.mp3").write_bytes(b"ID3\x03\x00\x00\x00\x00")
+        (root / "bundle.tar.gz").write_bytes(b"\x1f\x8b\x08\x00\x00\x00")
+        (root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        (root / "settings.yaml").write_text("enabled: true\n", encoding="utf-8")
+        (root / "store.sqlite3").write_bytes(b"SQLite format 3\x00\x00")
+        (root / "firmware.bin").write_bytes(b"\x00\x01\x02\x03" * 8)
+
+        # Special extensionless & dotfiles
+        (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (root / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+        (root / "README").write_text("readme text\n", encoding="utf-8")
+        (root / "LICENSE").write_text("MIT\n", encoding="utf-8")
+        (root / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        (root / ".env").write_text("A=1\n", encoding="utf-8")
+        (root / ".env.local").write_text("B=2\n", encoding="utf-8")
+
+        # Compound & .ts disambiguation & generic fallback & special-char filename
+        (root / "types.d.ts").write_text("export type Id = string;\n", encoding="utf-8")
+        (root / "app.min.js").write_text("(()=>{})()\n", encoding="utf-8")
+        (root / "index.ts").write_text("export const n: number = 1;\n", encoding="utf-8")
+        (root / "mystery.unknownext").write_bytes(b"\x00\x01\x02\x03")
+        special_name = 'weird<tag>"name.pdf'
+        (root / special_name).write_bytes(b"%PDF-1.4\n\x00\x02")
+
+        # Symlinks
+        os.symlink("report.pdf", root / "sym_to_pdf.pdf")
+        os.symlink("no_such_target", root / "sym_broken")
+        os.symlink(str(outside_file), root / "sym_escaped")
+        os.symlink("sub_dir", root / "sym_to_dir")
+
+        expected_types = {
+            "sub_dir": "dir",
+            "sym_to_dir": "dir",
+            "report.pdf": "pdf",
+            "notes.md": "doc",
+            "budget.xlsx": "sheet",
+            "deck.pptx": "slide",
+            "photo.png": "image",
+            "movie.mp4": "video",
+            "song.mp3": "audio",
+            "bundle.tar.gz": "archive",
+            "app.py": "code",
+            "settings.yaml": "config",
+            "store.sqlite3": "db",
+            "firmware.bin": "binary",
+            "Dockerfile": "code",
+            "Makefile": "code",
+            "README": "doc",
+            "LICENSE": "doc",
+            ".gitignore": "config",
+            ".env": "config",
+            ".env.local": "config",
+            "types.d.ts": "code",
+            "app.min.js": "code",
+            "index.ts": "code",
+            "mystery.unknownext": "file",
+            special_name: "pdf",
+            "sym_to_pdf.pdf": "symlink",
+            "sym_broken": "symlink",
+            "sym_escaped": "symlink",
+        }
+        expected_well_badges = {
+            "report.pdf": ("pdf", "PDF"),
+            "budget.xlsx": ("sheet", "XLSX"),
+            "deck.pptx": ("slide", "PPTX"),
+            "movie.mp4": ("video", "MP4"),
+            "song.mp3": ("audio", "MP3"),
+            "bundle.tar.gz": ("archive", "TAR.GZ"),
+            "store.sqlite3": ("db", "SQLITE3"),
+            "firmware.bin": ("binary", "BIN"),
+            "sym_to_pdf.pdf": ("symlink", "LINK"),
+            "sym_broken": ("symlink", "LINK"),
+            "sym_escaped": ("symlink", "LINK"),
+            "mystery.unknownext": ("file", "UNKNOWNE"),
+            special_name: ("pdf", "PDF"),
+        }
+        token_names = ("pdf", "doc", "sheet", "slide", "image", "video", "audio", "archive", "code", "config", "db", "binary")
+
+        def _expected_classes(ftype: str) -> list[str]:
+            if ftype == "dir":
+                return ["item-icon", "icon-dir"]
+            if ftype == "symlink":
+                return ["item-icon", "icon-symlink"]
+            return ["item-icon", "icon-file", f"is-{ftype}"]
+
+        def _token_colors(page) -> dict[str, str]:
+            return page.evaluate(
+                """(names) => {
+                    const out = {};
+                    const probe = document.createElement('span');
+                    document.body.appendChild(probe);
+                    for (const k of names) {
+                        probe.style.color = 'var(' + k + ')';
+                        out[k] = getComputedStyle(probe).color;
+                    }
+                    probe.remove();
+                    return out;
+                }""",
+                [f"--icon-{t}" for t in token_names] + ["--folder-icon", "--symlink-icon", "--file-icon"],
+            )
+
+        def _inspect_list_icons(page) -> dict[str, dict]:
+            return page.evaluate(
+                """() => {
+                    const out = {};
+                    for (const tr of document.querySelectorAll('#file-tbody tr[data-path]')) {
+                        const name = tr.dataset.path.replace(/^\\//, '');
+                        const icon = tr.querySelector('.item-icon');
+                        const svg = icon ? icon.querySelector('svg.entry-icon-svg') : null;
+                        const r = svg ? svg.getBoundingClientRect() : { width: 0, height: 0 };
+                        out[name] = {
+                            fileType: icon ? icon.dataset.fileType : null,
+                            classes: icon ? Array.from(icon.classList) : [],
+                            color: icon ? getComputedStyle(icon).color : '',
+                            hasSvg: Boolean(svg),
+                            ariaHidden: svg ? svg.getAttribute('aria-hidden') : null,
+                            w: r.width,
+                            h: r.height,
+                        };
+                    }
+                    return out;
+                }"""
+            )
+
+        def _assert_surface_icons(actual: dict[str, dict], colors: dict[str, str], surface: str) -> None:
+            for name, exp_type in expected_types.items():
+                self.assertIn(name, actual, f"{surface}: missing {name}")
+                info = actual[name]
+                self.assertEqual(info["fileType"], exp_type, f"{surface} {name}: {info}")
+                self.assertEqual(info["classes"], _expected_classes(exp_type), f"{surface} {name}: {info}")
+                self.assertTrue(info["hasSvg"], f"{surface} {name}: missing .entry-icon-svg")
+                self.assertEqual(info["ariaHidden"], "true", f"{surface} {name}: svg aria-hidden")
+                self.assertLessEqual(abs(info["w"] - 16.0), 0.5, f"{surface} {name}: svg w={info['w']}")
+                self.assertLessEqual(abs(info["h"] - 16.0), 0.5, f"{surface} {name}: svg h={info['h']}")
+                tok = "--folder-icon" if exp_type == "dir" else ("--symlink-icon" if exp_type == "symlink" else ("--file-icon" if exp_type == "file" else f"--icon-{exp_type}"))
+                self.assertEqual(info["color"], colors[tok], f"{surface} {name}: color {info['color']} != {tok} ({colors[tok]})")
+
+        def _inspect_card_icons(page) -> tuple[dict[str, dict], dict[str, dict]]:
+            return page.evaluate(
+                """() => {
+                    const titles = {};
+                    const wells = {};
+                    for (const card of document.querySelectorAll('#card-grid-view [data-path]')) {
+                        const name = card.dataset.path.replace(/^\\//, '');
+                        const icon = card.querySelector('.card-title-btn .item-icon');
+                        const svg = icon ? icon.querySelector('svg.entry-icon-svg') : null;
+                        const r = svg ? svg.getBoundingClientRect() : { width: 0, height: 0 };
+                        titles[name] = {
+                            fileType: icon ? icon.dataset.fileType : null,
+                            classes: icon ? Array.from(icon.classList) : [],
+                            color: icon ? getComputedStyle(icon).color : '',
+                            hasSvg: Boolean(svg),
+                            ariaHidden: svg ? svg.getAttribute('aria-hidden') : null,
+                            w: r.width,
+                            h: r.height,
+                        };
+                        const well = card.querySelector('.card-icon-well');
+                        if (well) {
+                            const wsvg = well.querySelector('svg.card-type-icon');
+                            const wr = wsvg ? wsvg.getBoundingClientRect() : { width: 0, height: 0 };
+                            const badge = well.querySelector('.card-type-badge');
+                            wells[name] = {
+                                fileType: well.dataset.fileType,
+                                svgClasses: wsvg ? Array.from(wsvg.classList) : [],
+                                w: wr.width,
+                                h: wr.height,
+                                badge: badge ? badge.textContent : '',
+                            };
+                        }
+                    }
+                    return [titles, wells];
+                }"""
+            )
+
+        def _inspect_picker_icons(page) -> dict[str, dict]:
+            return page.evaluate(
+                """() => {
+                    const out = {};
+                    for (const row of document.querySelectorAll('#picker-list .picker-row[data-path]')) {
+                        const name = row.dataset.path.replace(/^\\//, '');
+                        const icon = row.querySelector('.item-icon');
+                        const svg = icon ? icon.querySelector('svg.entry-icon-svg') : null;
+                        const r = svg ? svg.getBoundingClientRect() : { width: 0, height: 0 };
+                        const pills = Array.from(row.querySelectorAll('.tag-pill')).map((p) => p.textContent);
+                        out[name] = {
+                            fileType: icon ? icon.dataset.fileType : null,
+                            classes: icon ? Array.from(icon.classList) : [],
+                            hasSvg: Boolean(svg),
+                            w: r.width,
+                            h: r.height,
+                            pills,
+                        };
+                    }
+                    return out;
+                }"""
+            )
+
+        srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.locator("#hidden-toggle").check()
+        self._wait_raf(page, 2)
+
+        # Surface 1: List view (Light)
+        light_colors = _token_colors(page)
+        list_light = _inspect_list_icons(page)
+        _assert_surface_icons(list_light, light_colors, "list-light")
+
+        # Toggle to Dark theme and verify all 12 --icon-* tokens differ from Light
+        page.click("#theme-btn")
+        page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+        self._wait_raf(page, 2)
+        dark_colors = _token_colors(page)
+        for kind in token_names:
+            tok = f"--icon-{kind}"
+            self.assertNotEqual(light_colors[tok], dark_colors[tok], f"{tok} must differ between light and dark")
+        list_dark = _inspect_list_icons(page)
+        _assert_surface_icons(list_dark, dark_colors, "list-dark")
+
+        # Surfaces 2 & 3: Card title bar & Card preview well (Dark)
+        page.click("#view-card-btn")
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(page, 2)
+        card_titles, card_wells = _inspect_card_icons(page)
+        _assert_surface_icons(card_titles, dark_colors, "card-title-dark")
+        for name, (exp_type, exp_badge) in expected_well_badges.items():
+            self.assertIn(name, card_wells, f"card-well missing for {name}")
+            well = card_wells[name]
+            self.assertEqual(well["fileType"], exp_type, f"card-well {name}: {well}")
+            self.assertEqual(well["svgClasses"], ["card-type-icon", f"is-{exp_type}"], f"card-well {name}: {well}")
+            self.assertLessEqual(abs(well["w"] - 34.0), 0.5, f"card-well {name}: w={well['w']}")
+            self.assertLessEqual(abs(well["h"] - 34.0), 0.5, f"card-well {name}: h={well['h']}")
+            self.assertEqual(well["badge"], exp_badge, f"card-well {name}: badge={well['badge']!r}")
+
+        # Toggle back to List view for Picker checks
+        page.click("#view-list-btn")
+        page.wait_for_selector("#file-table:not([hidden])")
+        self._wait_raf(page, 2)
+
+        # Surface 4a: Folder picker (mode: "folder") via Move
+        page.locator('tr[data-path="/report.pdf"] input[type="checkbox"]').check()
+        page.click("#bulk-move-btn")
+        page.wait_for_selector("#picker-dialog[open] .picker-row")
+        fp_rows = _inspect_picker_icons(page)
+        for dname in ("sub_dir", "sym_to_dir"):
+            self.assertIn(dname, fp_rows, f"folder picker missing {dname}")
+            self.assertEqual(fp_rows[dname]["fileType"], "dir")
+            self.assertEqual(fp_rows[dname]["classes"], ["item-icon", "icon-dir"])
+            self.assertTrue(fp_rows[dname]["hasSvg"])
+            self.assertLessEqual(abs(fp_rows[dname]["w"] - 16.0), 0.5)
+            self.assertLessEqual(abs(fp_rows[dname]["h"] - 16.0), 0.5)
+        self.assertIn("link", fp_rows["sym_to_dir"]["pills"])
+        page.click("#picker-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        # Surface 4b: File picker (mode: "file") via Compare with...
+        page.locator('tr[data-path="/report.pdf"] .row-btn[aria-haspopup="menu"]').click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Compare with...")').click()
+        page.wait_for_selector("#picker-dialog[open] .picker-row")
+        file_picker_rows = _inspect_picker_icons(page)
+        for fname in (
+            "app.py",
+            "bundle.tar.gz",
+            "Dockerfile",
+            "types.d.ts",
+            "index.ts",
+            "settings.yaml",
+            "store.sqlite3",
+            "firmware.bin",
+            "sym_to_pdf.pdf",
+            "mystery.unknownext",
+        ):
+            exp_t = expected_types[fname]
+            self.assertIn(fname, file_picker_rows, f"file picker missing {fname}")
+            info = file_picker_rows[fname]
+            self.assertEqual(info["fileType"], exp_t, f"file picker {fname}: {info}")
+            self.assertEqual(info["classes"], _expected_classes(exp_t), f"file picker {fname}: {info}")
+            self.assertTrue(info["hasSvg"])
+            self.assertLessEqual(abs(info["w"] - 16.0), 0.5)
+            self.assertLessEqual(abs(info["h"] - 16.0), 0.5)
+        self.assertIn("link", file_picker_rows["sym_to_pdf.pdf"]["pills"])
+        page.click("#picker-cancel-btn")
+        page.wait_for_selector("#picker-dialog", state="hidden")
+
+        # Mobile 360x740 Dark + --read-only
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark")
+        mob.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator("#hidden-toggle").check()
+        self._wait_raf(mob, 2)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        mob_colors = _token_colors(mob)
+        _assert_surface_icons(_inspect_list_icons(mob), mob_colors, "mobile-list-dark-ro")
+        mob.click("#view-card-btn")
+        mob.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(mob, 2)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        mob_titles, _mob_wells = _inspect_card_icons(mob)
+        _assert_surface_icons(mob_titles, mob_colors, "mobile-card-dark-ro")
+        mob_btn = mob.locator('[data-path="/report.pdf"] .card-more-btn')
+        mob_btn.scroll_into_view_if_needed()
+        self._wait_raf(mob, 2)
+        mob_btn.click()
+        mob.wait_for_selector("#row-menu:not([hidden])")
+        mob.locator('#row-menu button:has-text("Compare with...")').click()
+        mob.wait_for_selector("#picker-dialog[open] .picker-row")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        mob_fp = _inspect_picker_icons(mob)
+        self.assertEqual(mob_fp["bundle.tar.gz"]["fileType"], "archive")
+        self.assertEqual(mob_fp["sym_to_pdf.pdf"]["fileType"], "symlink")
+
+    def test_v234_defect_issue49_prototype_collision_filenames_render_plain_file_icon(self) -> None:
+        root = self._make_temp_dir()
+        (root / "constructor").write_bytes(b"\x00\x01\x02\x03")
+        (root / "__proto__").write_bytes(b"\x00\x01\x02\x03")
+        (root / "ref.txt").write_text("reference\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        targets = ("constructor", "__proto__")
+
+        # 1. List view
+        for fname in targets:
+            info = page.evaluate(
+                """(name) => {
+                    const tr = Array.from(document.querySelectorAll('#file-tbody tr[data-path]')).find((r) => r.dataset.path === '/' + name);
+                    if (!tr) return null;
+                    const icon = tr.querySelector('.item-icon');
+                    return { fileType: icon.dataset.fileType, classes: Array.from(icon.classList) };
+                }""",
+                fname,
+            )
+            self.assertIsNotNone(info, f"list missing {fname}")
+            self.assertEqual(info["fileType"], "file", f"list {fname}: {info}")
+            self.assertEqual(info["classes"], ["item-icon", "icon-file", "is-file"], f"list {fname}: {info}")
+
+        # 2. Card view (title icon + preview well & badge)
+        page.click("#view-card-btn")
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(page, 2)
+        for fname in targets:
+            info = page.evaluate(
+                """(name) => {
+                    const card = Array.from(document.querySelectorAll('#card-grid-view [data-path]')).find((c) => c.dataset.path === '/' + name);
+                    if (!card) return null;
+                    const icon = card.querySelector('.card-title-btn .item-icon');
+                    const well = card.querySelector('.card-icon-well');
+                    const wsvg = well ? well.querySelector('svg.card-type-icon') : null;
+                    const badge = well ? well.querySelector('.card-type-badge') : null;
+                    return {
+                        titleType: icon ? icon.dataset.fileType : null,
+                        titleClasses: icon ? Array.from(icon.classList) : [],
+                        wellType: well ? well.dataset.fileType : null,
+                        wellSvgClasses: wsvg ? Array.from(wsvg.classList) : [],
+                        badge: badge ? badge.textContent : null,
+                    };
+                }""",
+                fname,
+            )
+            self.assertIsNotNone(info, f"card missing {fname}")
+            self.assertEqual(info["titleType"], "file", f"card title {fname}: {info}")
+            self.assertEqual(info["titleClasses"], ["item-icon", "icon-file", "is-file"], f"card title {fname}: {info}")
+            self.assertEqual(info["wellType"], "file", f"card well {fname}: {info}")
+            self.assertEqual(info["wellSvgClasses"], ["card-type-icon", "is-file"], f"card well svg {fname}: {info}")
+            self.assertEqual(info["badge"], "FILE", f"card badge {fname}: {info}")
+
+        # 3. Diff Compare-with file picker
+        page.locator('[data-path="/ref.txt"] .card-more-btn').click()
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Compare with...")').click()
+        page.wait_for_selector("#picker-dialog[open] .picker-row")
+        for fname in targets:
+            info = page.evaluate(
+                """(name) => {
+                    const row = Array.from(document.querySelectorAll('#picker-list .picker-row[data-path]')).find((r) => r.dataset.path === '/' + name);
+                    if (!row) return null;
+                    const icon = row.querySelector('.item-icon');
+                    return { fileType: icon.dataset.fileType, classes: Array.from(icon.classList) };
+                }""",
+                fname,
+            )
+            self.assertIsNotNone(info, f"picker missing {fname}")
+            self.assertEqual(info["fileType"], "file", f"picker {fname}: {info}")
+            self.assertEqual(info["classes"], ["item-icon", "icon-file", "is-file"], f"picker {fname}: {info}")
+
+
 
 
 
