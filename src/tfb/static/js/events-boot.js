@@ -105,6 +105,7 @@ if (el.syncStatus) {
 }
 el.helpBtn.addEventListener("click", () => openDialog(el.helpDialog));
 el.helpCloseBtn.addEventListener("click", () => el.helpDialog.close());
+bindDialogBackdropClick(el.helpDialog, () => el.helpDialog.close());
 
 el.chooseFiles.addEventListener("click", () => {
     closeAllDropdowns();

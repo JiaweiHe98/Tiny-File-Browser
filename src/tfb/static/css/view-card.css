@@ -23,7 +23,12 @@
     justify-content: center;
     background: inherit;
 }
-.card-check-slot input { cursor: pointer; accent-color: var(--accent); }
+.card-check-slot input {
+    display: block;
+    margin: 0;
+    cursor: pointer;
+    accent-color: var(--accent);
+}
 .sort-control-group {
     display: inline-flex;
     align-items: stretch;
@@ -237,11 +242,6 @@
     height: 34px;
     display: block;
 }
-.card-type-icon.is-video { color: #c05621; }
-.card-type-icon.is-audio { color: #7c3aed; }
-.card-type-icon.is-pdf { color: var(--danger); }
-.card-type-icon.is-archive { color: var(--warn); }
-.card-type-icon.is-image { color: var(--accent); }
 .card-type-badge {
     font: 700 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
     padding: 2px 6px;

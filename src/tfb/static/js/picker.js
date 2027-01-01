@@ -220,9 +220,7 @@ function _buildPickerRow(entry, { isFile = false } = {}) {
     if (isDisabled) row.classList.add("is-disabled");
     if (isSelected) row.classList.add("is-selected");
 
-    const icon = document.createElement("span");
-    icon.className = "item-icon " + (isFile ? (entry.kind === "symlink" ? "icon-symlink" : "icon-file") : (entry.kind === "symlink" ? "icon-symlink" : "icon-dir"));
-    row.appendChild(icon);
+    row.appendChild(createEntryIcon(entry));
 
     const nameSpan = document.createElement("span");
     nameSpan.className = "picker-row-name";

@@ -206,6 +206,22 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
 }
 .preview-modal:not(.is-fullscreen) .icon-collapse,
 .preview-modal.is-fullscreen .icon-expand { display: none; }
+@keyframes modalShake {
+    0%, 100% { transform: translateX(0); }
+    18% { transform: translateX(-8px); }
+    36% { transform: translateX(7px); }
+    54% { transform: translateX(-5px); }
+    72% { transform: translateX(3px); }
+    88% { transform: translateX(-1.5px); }
+}
+#preview-dialog.is-shaking {
+    animation: modalShake 0.34s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+    border-color: var(--warn);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 38%, transparent), var(--shadow);
+}
+#preview-dirty-badge.is-attention {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 45%, transparent);
+}
 
 .modal-header {
     display: flex;

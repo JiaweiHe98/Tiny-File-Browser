@@ -133,47 +133,16 @@ function teardownCardPreviews() {
 }
 
 
-function _cardTypeInfo(entry) {
-    const ext = entryExt(entry.name);
-    const badge = ext ? ext.slice(1).toUpperCase().slice(0, 6) : "FILE";
-    if (entry.preview === "image") {
-        return { cls: "is-image", badge, path: "M2 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4zm2 7l2.5-3 2 2.2 1.8-2L12 11H4zm1.5-5a1 1 0 1 0 0-2 1 1 0 0 0 0 2z" };
-    }
-    if (entry.preview === "video") {
-        return { cls: "is-video", badge, path: "M2 4a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v2.2l2.6-1.5A.5.5 0 0 1 14.3 5v6a.5.5 0 0 1-.7.4L11 9.8V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4z" };
-    }
-    if (entry.preview === "audio") {
-        return { cls: "is-audio", badge, path: "M6 12.2A1.8 1.8 0 1 1 6 8.6c.4 0 .7.1 1 .3V3.2l6-1.2v7.2a1.8 1.8 0 1 1-1-1.6V4.1L8 5v5.4a1.8 1.8 0 0 1-2 1.8z" };
-    }
-    if (entry.preview === "pdf") {
-        return { cls: "is-pdf", badge: "PDF", path: "M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm5 1.5V6h2.5L9 3.5z" };
-    }
-    if (CARD_ARCHIVE_EXTS.has(ext)) {
-        return { cls: "is-archive", badge, path: "M2.5 3.5h11v3h-11v-3zm1 3.5h9v6h-9V7zm3 2h3v1.2h-3V9z" };
-    }
-    return { cls: "", badge, path: "M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zm5 1.5V6h2.5L9 3.5z" };
-}
-
 function _buildCardIconWell(entry, subLabel = "") {
-    const info = _cardTypeInfo(entry);
+    const type = resolveFileType(entry);
+    const badge = getFileTypeBadge(entry, type);
     const well = document.createElement("div");
     well.className = "card-icon-well";
-    const svgNS = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(svgNS, "svg");
-    svg.setAttribute("viewBox", "0 0 16 16");
-    svg.setAttribute("class", "card-type-icon " + info.cls);
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "1.2");
-    svg.setAttribute("stroke-linejoin", "round");
-    svg.setAttribute("aria-hidden", "true");
-    const p = document.createElementNS(svgNS, "path");
-    p.setAttribute("d", info.path);
-    svg.appendChild(p);
-    well.appendChild(svg);
+    well.dataset.fileType = type;
+    well.appendChild(createFileTypeSvg(type, "card-type-icon is-" + type, "1.2"));
     const pill = document.createElement("span");
     pill.className = "card-type-badge";
-    pill.textContent = subLabel ? `${info.badge} \u00b7 ${subLabel}` : info.badge;
+    pill.textContent = subLabel ? `${badge} \u00b7 ${subLabel}` : badge;
     well.appendChild(pill);
     return well;
 }
@@ -343,9 +312,7 @@ function renderCards(visible) {
         titleBtn.draggable = false;
         titleBtn.title = entry.symlink_target ? (entry.name + " -> " + entry.symlink_target) : entry.name;
 
-        const icon = document.createElement("span");
-        icon.className = "item-icon " + (entry.is_dir ? "icon-dir" : (entry.kind === "symlink" ? "icon-symlink" : "icon-file"));
-        titleBtn.appendChild(icon);
+        titleBtn.appendChild(createEntryIcon(entry));
 
         const nameSpan = document.createElement("span");
         nameSpan.className = "card-name";

@@ -120,6 +120,10 @@ if (el.diffDialog) {
             setDiffFullscreen(false);
         }
     });
+    bindDialogBackdropClick(el.diffDialog, () => {
+        if (diffState.fullscreen) return;
+        el.diffDialog.close();
+    });
     document.addEventListener("keydown", (ev) => {
         if (!el.diffDialog.open || getTopOpenDialog() !== el.diffDialog) return;
         if (ev.ctrlKey || ev.metaKey || ev.altKey) return;

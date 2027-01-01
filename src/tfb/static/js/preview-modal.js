@@ -1,5 +1,73 @@
 // ---- Preview Modal, Text/Edit Mode & Dirty Guards ----
 
+let previewShakeTimer = 0;
+let previewDirtyFlashTimer = 0;
+let previewGuardToastAt = 0;
+let previewGuardToastMsg = "";
+let previewGuardToastNode = null;
+
+function _clearPreviewShake() {
+    if (previewShakeTimer) {
+        clearTimeout(previewShakeTimer);
+        previewShakeTimer = 0;
+    }
+    if (previewDirtyFlashTimer) {
+        clearTimeout(previewDirtyFlashTimer);
+        previewDirtyFlashTimer = 0;
+    }
+    if (el.previewDialog) el.previewDialog.classList.remove("is-shaking");
+    if (el.previewDirtyBadge) el.previewDirtyBadge.classList.remove("is-attention");
+    if (previewGuardToastNode && previewGuardToastNode.isConnected) {
+        previewGuardToastNode.remove();
+    }
+    previewGuardToastNode = null;
+    previewGuardToastMsg = "";
+    previewGuardToastAt = 0;
+}
+
+function shakePreviewDialog() {
+    if (!el.previewDialog) return;
+    if (previewShakeTimer) {
+        clearTimeout(previewShakeTimer);
+        previewShakeTimer = 0;
+    }
+    el.previewDialog.classList.remove("is-shaking");
+    void el.previewDialog.offsetWidth;
+    el.previewDialog.classList.add("is-shaking");
+    previewShakeTimer = setTimeout(() => {
+        previewShakeTimer = 0;
+        if (el.previewDialog) el.previewDialog.classList.remove("is-shaking");
+    }, 420);
+}
+
+function _showPreviewGuardToast(msg) {
+    const now = Date.now();
+    if (previewGuardToastNode && previewGuardToastNode.isConnected && previewGuardToastMsg === msg) {
+        return;
+    }
+    if (previewGuardToastMsg === msg && now - previewGuardToastAt < 1500) {
+        return;
+    }
+    if (previewGuardToastNode && previewGuardToastNode.isConnected) {
+        previewGuardToastNode.remove();
+    }
+    syncToastHost();
+    const node = document.createElement("div");
+    node.className = "toast warn";
+    node.textContent = msg;
+    el.toastContainer.appendChild(node);
+    previewGuardToastNode = node;
+    previewGuardToastMsg = msg;
+    previewGuardToastAt = now;
+    setTimeout(() => {
+        if (node.isConnected) node.remove();
+        if (previewGuardToastNode === node) {
+            previewGuardToastNode = null;
+            previewGuardToastMsg = "";
+        }
+    }, 3400);
+}
+
 function _setEditorPhase(phase) {
     const next = (phase === "editing" || phase === "saving" || phase === "conflict" || phase === "reloading")
         ? phase
@@ -26,6 +94,7 @@ function _resetPreviewChrome() {
     teardownImageViewer();
     teardownHexViewer();
     setPreviewFullscreen(false);
+    _clearPreviewShake();
     previewShaReqId += 1;
     previewExifReqId += 1;
     previewImgReqId += 1;
@@ -724,6 +793,50 @@ el.previewDialog.addEventListener("cancel", (ev) => {
     if (isPreviewDirty() || state.previewSaveInFlight || state.editorPhase === "reloading") {
         ev.preventDefault();
         requestExitPreview("close");
+    }
+});
+
+el.previewDialog.addEventListener("animationend", (ev) => {
+    if (ev.target !== el.previewDialog || ev.animationName !== "modalShake") return;
+    if (previewShakeTimer) {
+        clearTimeout(previewShakeTimer);
+        previewShakeTimer = 0;
+    }
+    el.previewDialog.classList.remove("is-shaking");
+});
+
+bindDialogBackdropClick(el.previewDialog, () => {
+    if (state.previewFullscreen) return;
+    const isReloading = state.editorPhase === "reloading";
+    const isSaving = Boolean(state.previewSaveInFlight);
+    const isDirty = isPreviewDirty();
+    if (!isDirty && !isSaving && !isReloading) {
+        closePreview();
+        return;
+    }
+    shakePreviewDialog();
+    const msg = isReloading
+        ? "Reload in progress \u2014 wait or click Close"
+        : (isSaving
+            ? "Save in progress \u2014 please wait"
+            : "Unsaved changes \u2014 save or discard before closing");
+    _showPreviewGuardToast(msg);
+    if (isDirty && el.previewDirtyBadge) {
+        if (previewDirtyFlashTimer) {
+            clearTimeout(previewDirtyFlashTimer);
+            previewDirtyFlashTimer = 0;
+        }
+        el.previewDirtyBadge.classList.remove("is-attention");
+        void el.previewDirtyBadge.offsetWidth;
+        el.previewDirtyBadge.classList.add("is-attention");
+        previewDirtyFlashTimer = setTimeout(() => {
+            previewDirtyFlashTimer = 0;
+            if (el.previewDirtyBadge) el.previewDirtyBadge.classList.remove("is-attention");
+        }, 700);
+    }
+    const ta = document.getElementById("preview-editor-textarea");
+    if (ta && isEditorActive()) {
+        ta.focus({ preventScroll: true });
     }
 });
 
