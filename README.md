@@ -252,12 +252,13 @@ python3 -BP -m unittest test_file_browser.py
 - [Documentation Index](docs/README.md) — master index of living architecture docs, screenshots, budgets, waivers, and archives
 - [Design Document](docs/design.md) — stable architecture entry point linking to living specs under `docs/architecture/`
 - [File Operation Semantics & Non-Goals](docs/architecture/file-semantics.md) — hard guarantees, best-effort defaults, escape hatches, and explicit non-goals
-- [v2.3.3 Upgrade Plan](docs/upgrade-v2.3.3.md) — UI bug fixes (#23–#26) and friendly integrity UX polish
+- [v2.3.4 Upgrade Plan](docs/upgrade-v2.3.4.md) — UI bug fixes (#39, #40, #48) and unified file-type icons (#49)
 - [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0` – `v2.3.3`)
 
 <details>
-<summary>Archived Upgrade Plans (v1.0.0 – v2.3.2)</summary>
+<summary>Archived Upgrade Plans (v1.0.0 – v2.3.3)</summary>
 
+- [v2.3.3 Upgrade Plan](docs/archive/upgrade-v2.3.3.md) — UI bug fixes (#23–#26) and friendly integrity UX polish
 - [v2.3.2 Upgrade Plan](docs/archive/upgrade-v2.3.2.md) — cross-storage and heterogeneous mount escape hatches
 - [v2.3.1 Upgrade Plan](docs/archive/upgrade-v2.3.1.md) — active-file ergonomics, best-effort defaults, and inode-stable selection
 - [v2.2.5 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.5.md) — cross-storage data integrity, snapshot consistency, and reliability plan

@@ -38,7 +38,7 @@ Tiny-File-Browser/
 ├── docs/
 │   ├── README.md                # Documentation index & task-routing guide
 │   ├── design.md                # Stable entry point linking to architecture specs
-│   ├── upgrade-v2.3.3.md        # Active upgrade plan (archived when superseded)
+│   ├── upgrade-v2.3.4.md        # Active upgrade plan (archived when superseded)
 │   ├── waivers.json             # Canonical approved-exception registry
 │   ├── architecture/            # Living subsystem specs & budgets.json
 │   ├── audits/                  # Immutable independent audit reports (verbatim)

@@ -23,9 +23,9 @@ Browse the full index in [docs/README.md](README.md) or jump directly to the rel
 ## Active Plan & Historical Archive
 
 - **File Semantics & Non-Goals:** [architecture/file-semantics.md](architecture/file-semantics.md) — hard guarantees, best-effort defaults, escape hatches, and explicit non-goals
-- **Active Upgrade Plan:** [upgrade-v2.3.3.md](upgrade-v2.3.3.md) (`v2.3.3` bug fixes #23–#26 & friendly integrity UX polish)
+- **Active Upgrade Plan:** [upgrade-v2.3.4.md](upgrade-v2.3.4.md) (`v2.3.4` UI bug fixes #39, #40, #48 & unified file-type icons #49)
 - **Independent Audits:** [docs/audits/](README.md#6-independent-audits-docsaudits) — verbatim independent audit reports (`v2.2.2`, `v2.2.4`, `v2.2.5`)
-- **Historical Archive:** [docs/archive/](README.md#7-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.3.2`)
+- **Historical Archive:** [docs/archive/](README.md#7-historical-archive-docsarchive) — immutable past upgrade notes (`v1.0.0 -> v2.3.3`)
 - **Release History:** `CHANGELOG.md`
 
 ---
