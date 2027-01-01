@@ -302,6 +302,7 @@ col.diff-meta-col-prop { width: 124px; }
     table { min-width: 0; width: 100%; }
     #file-table .col-modified, #file-table th:nth-child(4), #file-table td:nth-child(4) { display: none; }
     .col-name { width: auto !important; }
+    #file-table .col-size { width: 14% !important; }
     .column-resizer { display: none; }
     .toolbar { flex-direction: column; align-items: stretch; }
     .crumb-item { max-width: 110px; }

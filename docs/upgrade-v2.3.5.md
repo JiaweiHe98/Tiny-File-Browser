@@ -1,0 +1,60 @@
+# Tiny File Browser v2.3.5 — Select All Alignment Fix (#48)
+
+> **Current Step:** `Wave 1a` (complete, ready for `Wave 1b`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ▶` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
+> **Baseline:** `v2.3.4` (`ff10c43`) | **Delivery:** Single-pass (`1 Dev` → `1 Test` → `Release`; no `Prep-B`)  
+> **Canonical Contracts:** [architecture/frontend-ui.md](architecture/frontend-ui.md) · [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md)
+
+---
+
+## 1. Goal
+
+`v2.3.5` is a single-issue patch release resolving the remaining root causes of **Issue `#48`** (Select All checkbox shifts position when switching between List and Card views).
+
+No other features, bug fixes, backend runtime edits, API/WS/CLI changes, security-contract changes, or Governance-Protected edits are included in this release.
+
+---
+
+## 2. Root Causes Discovered After `v2.3.4`
+
+Post-release inspection across wide desktop viewports, persisted column resizing, and rendered PNG pixels identified three remaining causes missed by the `v2.3.4` fix:
+
+1. **Wide desktop viewports (`> ~1575px`, e.g. `1728px`, `1920×1080`, `2560×1440`):**
+   - `#file-table` defined explicit widths on all 5 `<col>` elements (`38px + 54% + 14% + 22% + 112px = 150px + 90%`) with no `auto` column on desktop. Above `1500px` table width, `table-layout: fixed; width: 100%` distributed surplus width proportionally across every column including `col.col-check`, widening `th.check-cell` (`41.9px`–`63.0px+`) while `.card-check-slot` remained fixed at `38px` (`dx = -1.95px` to `-12.48px+`).
+2. **Column-resizer persistence (`localStorage: tfb_col_widths_v2`):**
+   - `initResizableColumns()` wrote fixed pixel widths to all 5 columns (including `col-check` and `col-name`) with no `auto` column, stretching `col-check` whenever the viewport widened or restoring previously stretched widths (`dx = -4.50px` to `-10.97px`).
+3. **Collapsed-border vertical subpixel offset (`dy = -0.25px` / `1px` rendered jump even at `1280×800`):**
+   - `table { border-collapse: collapse; }` split `th`'s `1px` `border-bottom` across the border box, placing `#select-all` `0.25px` lower than `#card-select-all` (rounding to `y=149` vs `y=148` in rendered `1280×800` PNGs).
+
+---
+
+## 3. In Scope — Exact Fix Contract (`#48` Only)
+
+| File | Change |
+| :--- | :--- |
+| `src/tfb/static/index.html` | Remove `style="width: 54%"` from `<col class="col-name">` so `Name` always defaults to `width: auto` and absorbs surplus width on every viewport (`360px` to `3840px+`), leaving `col-check` (`38px`) and `col-actions` (`112px`) exact. |
+| `src/tfb/static/css/view-table.css` | Set `.file-table { border-collapse: separate; border-spacing: 0; }` (scoped strictly to `.file-table`, leaving `.diff-table`/`.diff-meta-table` untouched) to eliminate the `0.25px` / `1px` vertical offset, and paint the `3px` left focus accent bar on `tbody tr.focused > td:first-child` / `tbody tr.selected.focused > td:first-child` for reliable cross-browser rendering under separate borders. |
+| `src/tfb/static/css/diff-modal.css` | Inside `@media (max-width: 680px)`, add `#file-table .col-size { width: 14% !important; }` so desktop-resized pixel widths on `.col-size` cannot cause horizontal overflow on narrow/mobile viewports. |
+| `src/tfb/static/js/marquee-scroll.js` | Update `initResizableColumns()` to keep `cols[0]` (`col-check`) locked at `"38px"`, `cols[1]` (`col-name`) permanently `"auto"`, and `cols[4]` (`col-actions`) locked at `"112px"`. Ignore legacy `saved[0]`, `saved[1]`, and `saved[4]` entries (self-healing poisoned `tfb_col_widths_v2` values), clamp restored `Size` + `Modified` pixel widths proportionally against `wrapW - 38 - 112 - mins[1]` (respecting column minimums), persist `[38, null, sizeW, modW, 112]` on `mouseup`, and call `scheduleScrollIndicatorUpdate()`. |
+| `docs/architecture/frontend-ui.md` | Sync living frontend contract for `.file-table` border model, `auto`-width `.col-name`, fixed `38px`/`112px` outer columns, self-healing column-resizer persistence, and `<= 680px` `.col-size` reset. |
+
+**Acceptance targets:**
+- Exact `dx = 0.00px`, `dy = 0.00px`, and row-checkbox center `row_dx = 0.00px` between `#select-all` and `#card-select-all` across narrow, desktop, DPR 2, and ultrawide viewports (`360px` to `3440px+`), empty and populated folders, unchecked/indeterminate/checked states, both drag-resized columns and legacy poisoned `tfb_col_widths_v2` values, and Light/Dark themes.
+- Zero horizontal overflow at `<= 680px` and `360px` mobile even after desktop column resizing.
+
+---
+
+## 4. Explicitly Out of Scope — What Does NOT Change
+
+- **Zero backend runtime / HTTP / WS / CLI / security changes:** No edits to `src/tfb/*.py`.
+- **Zero other UI/feature changes:** Strictly `#48` only; no `#41`, `#43`–`#47`, `#50`, `#52`–`#58`, or screenshot-fixture changes.
+- **Zero Governance-Protected or manifest changes:** No edits to `scripts/**`, `package*.json`, `.agents/**`, `.github/**`, `**/AGENTS.md`, `docs/architecture/budgets.json`, `docs/waivers.json`, or `src/tfb/static/manifest.json`.
+- **Zero `tests/` edits on `dev`:** Expanded `#48` regression assertions (wide viewports, `tfb_col_widths_v2` self-healing & drags, strict `dy` tolerance) belong in `Wave 1b` inside a fresh Independent Test Conversation on `test`.
+- **`VERSION` stays `2.3.4` during `Wave 1a`:** Version bump, screenshot regeneration, and `CHANGELOG.md` occur in `Release-A` after `Wave 1b` merges.
+
+---
+
+## 5. Verification & Release Handoff
+
+- **Dev (`Wave 1a`):** `node --check src/tfb/static/js/marquee-scroll.js`, rebuild `file_browser.py` (`python3 -BP scripts/build.py`), `python3 -BP scripts/build.py --check --stats`, live Playwright alignment probe (`360px`–`3440px`, DPR 1 & 2, drags, legacy/oversized `tfb_col_widths_v2`), and `python3 -BP scripts/verify.py --full --mode dev-provenance --base origin/main` (`0 skipped`).
+- **Independent QA (`Wave 1b`):** Two-Pass adversarial QA on `test` covering wide viewports, DPR 1 & 2, column-resizer drags, legacy/poisoned `tfb_col_widths_v2`, empty/populated/bulk states, `360px` mobile overflow, Light/Dark, and `--read-only` → `--no-ff` PR `test -> dev`.
+- **Release (`Release-A/B/C`):** Bump to `v2.3.5`, rebuild `file_browser.py`, regenerate all 8 `1280×800` screenshots, update `CHANGELOG.md` and release docs, complete final Test sign-off, merge `--no-ff` PR `dev -> main` (`Closes #48`), tag `v2.3.5`, and fast-forward sync `dev` then `test`.

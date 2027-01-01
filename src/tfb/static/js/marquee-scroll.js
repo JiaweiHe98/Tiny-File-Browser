@@ -236,12 +236,44 @@ function initResizableColumns() {
     const headers = Array.from(el.fileTable.querySelectorAll("th"));
     const mins = headers.map((h) => Number(h.dataset.minWidth || 38));
 
+    const lockFixedCols = () => {
+        if (cols[0]) cols[0].style.width = "38px";
+        if (cols[1]) cols[1].style.width = "auto";
+        if (cols[4]) cols[4].style.width = "112px";
+    };
+    lockFixedCols();
+
     try {
         const saved = JSON.parse(lsGet(STORAGE_COLS) || "null");
         if (Array.isArray(saved) && saved.length === cols.length) {
-            saved.forEach((w, i) => {
-                if (typeof w === "number" && w >= mins[i]) cols[i].style.width = w + "px";
-            });
+            const has2 = typeof saved[2] === "number" && Number.isFinite(saved[2]) && saved[2] >= mins[2];
+            const has3 = typeof saved[3] === "number" && Number.isFinite(saved[3]) && saved[3] >= mins[3];
+            let s2 = has2 ? Math.round(saved[2]) : null;
+            let s3 = has3 ? Math.round(saved[3]) : null;
+            const wrapW = el.tableWrap ? el.tableWrap.clientWidth : 0;
+            if (wrapW >= 680) {
+                const maxSizeMod = Math.max(mins[2] + mins[3], wrapW - 38 - 112 - mins[1]);
+                if (s2 !== null && s3 !== null && s2 + s3 > maxSizeMod) {
+                    const avail = Math.max(0, maxSizeMod - mins[2] - mins[3]);
+                    const ex2 = Math.max(0, s2 - mins[2]);
+                    const ex3 = Math.max(0, s3 - mins[3]);
+                    const exSum = ex2 + ex3;
+                    if (exSum > 0) {
+                        const scale = avail / exSum;
+                        s2 = mins[2] + Math.round(ex2 * scale);
+                        s3 = Math.max(mins[3], maxSizeMod - s2);
+                    } else {
+                        s2 = mins[2];
+                        s3 = mins[3];
+                    }
+                } else if (s2 !== null && s3 === null) {
+                    s2 = Math.min(s2, Math.max(mins[2], maxSizeMod - mins[3]));
+                } else if (s3 !== null && s2 === null) {
+                    s3 = Math.min(s3, Math.max(mins[3], maxSizeMod - mins[2]));
+                }
+            }
+            if (s2 !== null && cols[2]) cols[2].style.width = s2 + "px";
+            if (s3 !== null && cols[3]) cols[3].style.width = s3 + "px";
         }
     } catch (_) {}
 
@@ -250,13 +282,17 @@ function initResizableColumns() {
             event.preventDefault();
             event.stopPropagation();
             const rects = headers.map((h) => h.getBoundingClientRect().width);
-            cols.forEach((c, i) => { c.style.width = Math.max(mins[i], Math.round(rects[i])) + "px"; });
+            lockFixedCols();
+            if (cols[2]) cols[2].style.width = Math.max(mins[2], Math.round(rects[2])) + "px";
+            if (cols[3]) cols[3].style.width = Math.max(mins[3], Math.round(rects[3])) + "px";
 
             const idx = headers.indexOf(handle.closest("th"));
             const nextIdx = idx + 1;
-            if (idx < 0 || nextIdx >= cols.length) return;
+            if (idx < 1 || nextIdx >= cols.length - 1) return;
             const startX = event.clientX;
-            const startW = parseFloat(cols[idx].style.width);
+            const startW = idx === 1
+                ? Math.max(mins[1], Math.round(rects[1]))
+                : parseFloat(cols[idx].style.width);
             const nextStartW = parseFloat(cols[nextIdx].style.width);
             document.body.classList.add("resizing-columns");
 
@@ -264,16 +300,28 @@ function initResizableColumns() {
                 const delta = ev.clientX - startX;
                 const maxW = startW + nextStartW - mins[nextIdx];
                 const nextW = Math.min(maxW, Math.max(mins[idx], startW + delta));
-                cols[idx].style.width = nextW + "px";
-                cols[nextIdx].style.width = (startW + nextStartW - nextW) + "px";
+                if (idx === 1) {
+                    cols[1].style.width = "auto";
+                    cols[2].style.width = Math.round(startW + nextStartW - nextW) + "px";
+                } else {
+                    cols[idx].style.width = Math.round(nextW) + "px";
+                    cols[nextIdx].style.width = Math.round(startW + nextStartW - nextW) + "px";
+                }
             };
             const onUp = () => {
                 document.body.classList.remove("resizing-columns");
                 window.removeEventListener("mousemove", onMove);
                 window.removeEventListener("mouseup", onUp);
                 try {
-                    lsSet(STORAGE_COLS, JSON.stringify(cols.map((c) => Math.round(parseFloat(c.style.width) || 0))));
+                    lsSet(STORAGE_COLS, JSON.stringify([
+                        38,
+                        null,
+                        Math.round(parseFloat(cols[2].style.width) || 0),
+                        Math.round(parseFloat(cols[3].style.width) || 0),
+                        112,
+                    ]));
                 } catch (_) {}
+                scheduleScrollIndicatorUpdate();
             };
             window.addEventListener("mousemove", onMove);
             window.addEventListener("mouseup", onUp);

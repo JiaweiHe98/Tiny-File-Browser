@@ -31,7 +31,7 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | Rebuilding `file_browser.py` or checking size/context caps | [architecture/build-and-budget.md](architecture/build-and-budget.md) + [architecture/budgets.json](architecture/budgets.json) |
 | Running feature dev, independent QA, PRs, or releases | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) |
 | Requesting a test/budget/security exception | [waivers.json](waivers.json) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
-| Checking `v2.3.4` active bug-fix & file-type icon plan | [upgrade-v2.3.4.md](upgrade-v2.3.4.md) |
+| Checking `v2.3.5` active Select All alignment fix plan | [upgrade-v2.3.5.md](upgrade-v2.3.5.md) |
 | Reviewing independent audit findings & evidence | [Independent Audits](#6-independent-audits-docsaudits) |
 | Researching why a past version made a specific choice | [Historical Archive](#7-historical-archive-docsarchive) |
 
@@ -72,7 +72,7 @@ All 8 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated
 
 ## 5. Active Upgrade Plan
 
-- [upgrade-v2.3.4.md](upgrade-v2.3.4.md) — `v2.3.4` UI bug fixes (#39, #40, #48) and unified file-type icons (#49) *(active)*
+- [upgrade-v2.3.5.md](upgrade-v2.3.5.md) — `v2.3.5` Select All checkbox alignment fix (#48) *(active)*
 
 ---
 
@@ -90,6 +90,7 @@ Immutable independent audit and handoff reports preserved verbatim for baseline 
 
 These documents are preserved verbatim as **immutable historical records**. Do not treat their paths, metrics, or checklists as current architecture specifications.
 
+- [archive/upgrade-v2.3.4.md](archive/upgrade-v2.3.4.md) — `v2.3.3 -> v2.3.4` UI bug fixes (#39, #40, #48) and unified file-type icons (#49)
 - [archive/upgrade-v2.3.3.md](archive/upgrade-v2.3.3.md) — `v2.3.2 -> v2.3.3` UI bug fixes (#23–#26) and friendly integrity UX polish
 - [archive/upgrade-v2.3.2.md](archive/upgrade-v2.3.2.md) — `v2.3.1 -> v2.3.2` cross-storage xattr/hard-link escape hatches and non-atomic mount fallback
 - [archive/upgrade-v2.3.1.md](archive/upgrade-v2.3.1.md) — `v2.3.0 -> v2.3.1` active-file ergonomics, best-effort defaults, inode-stable selection, and file-semantics contract
