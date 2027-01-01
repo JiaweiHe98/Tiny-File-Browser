@@ -652,13 +652,17 @@ const FILE_TYPE_ICONS = {
     binary: { d: "M4.75 4.75h6.5v6.5h-6.5v-6.5ZM6.5 2v2.75M9.5 2v2.75M6.5 11.25V14M9.5 11.25V14M2 6.5h2.75M2 9.5h2.75M11.25 6.5H14M11.25 9.5H14" },
     file: { d: "M3.5 2.5A1 1 0 0 1 4.5 1.5h5L13 5v8.5a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-11ZM9.5 1.5V5H13" },
 };
+const _hasOwn = Object.prototype.hasOwnProperty;
+for (const _map of [FILE_SPECIAL_NAMES, FILE_SPECIAL_BADGES, FILE_EXT_TYPES, FILE_TYPE_ICONS]) {
+    Object.setPrototypeOf(_map, null);
+}
 
 function resolveFileType(entry) {
     if (!entry) return "file";
     if (entry.is_dir || entry.kind === "dir") return "dir";
     if (entry.kind === "symlink") return "symlink";
     const lower = String(entry.name || "").toLowerCase();
-    if (FILE_SPECIAL_NAMES[lower]) return FILE_SPECIAL_NAMES[lower];
+    if (_hasOwn.call(FILE_SPECIAL_NAMES, lower)) return FILE_SPECIAL_NAMES[lower];
     if (lower.startsWith(".env.")) return "config";
     if (lower.startsWith("dockerfile.") || lower.startsWith("containerfile.")) return "code";
     for (const [suffix, type] of FILE_COMPOUND_EXTS) {
@@ -668,7 +672,7 @@ function resolveFileType(entry) {
     if (ext === ".ts" || ext === ".mts") {
         return entry.preview === "video" ? "video" : "code";
     }
-    if (ext && FILE_EXT_TYPES[ext]) return FILE_EXT_TYPES[ext];
+    if (ext && _hasOwn.call(FILE_EXT_TYPES, ext)) return FILE_EXT_TYPES[ext];
     const p = entry.preview;
     if (p === "pdf" || p === "image" || p === "video" || p === "audio") return p;
     const mime = String(entry.mime || "").toLowerCase();
@@ -683,7 +687,7 @@ function getFileTypeBadge(entry, type = resolveFileType(entry)) {
     if (type === "symlink") return "LINK";
     if (type === "dir") return "DIR";
     const lower = String((entry && entry.name) || "").toLowerCase();
-    if (FILE_SPECIAL_BADGES[lower]) return FILE_SPECIAL_BADGES[lower];
+    if (_hasOwn.call(FILE_SPECIAL_BADGES, lower)) return FILE_SPECIAL_BADGES[lower];
     if (lower.startsWith(".env.")) return "ENV";
     if (lower.startsWith("dockerfile.") || lower.startsWith("containerfile.")) return "DOCKER";
     for (const [suffix, , badge] of FILE_COMPOUND_EXTS) {
@@ -695,7 +699,7 @@ function getFileTypeBadge(entry, type = resolveFileType(entry)) {
 }
 
 function createFileTypeSvg(type, svgClass = "entry-icon-svg", strokeWidth = "1.35") {
-    const spec = FILE_TYPE_ICONS[type] || FILE_TYPE_ICONS.file;
+    const spec = _hasOwn.call(FILE_TYPE_ICONS, type) ? FILE_TYPE_ICONS[type] : FILE_TYPE_ICONS.file;
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", "0 0 16 16");
