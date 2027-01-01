@@ -137,12 +137,26 @@ function scheduleScrollIndicatorUpdate() {
 }
 
 function updateTableScrollIndicators() {
+    if (scrollIndicatorRaf) {
+        cancelAnimationFrame(scrollIndicatorRaf);
+        scrollIndicatorRaf = 0;
+    }
     const shell = el.tableShell;
     const wrap = el.tableWrap;
-    if (!shell || !wrap) return;
-    const st = wrap.scrollTop;
+    if (!shell || !wrap) {
+        if (footerBaseText && el.footerStats) {
+            el.footerStats.textContent = footerBaseText;
+            el.footerStats.title = footerBaseText;
+        }
+        return;
+    }
+    const rawSt = wrap.scrollTop;
     const ch = wrap.clientHeight;
     const sh = wrap.scrollHeight;
+    const maxScroll = Math.max(0, sh - ch);
+    const st = Math.max(0, Math.min(maxScroll, rawSt));
+    const overscroll = rawSt - st;
+    const isScrollable = sh > ch + 2;
     const isCard = state.viewMode === "card";
     const theadH = isCard
         ? (el.cardHeaderBar ? Math.round(el.cardHeaderBar.getBoundingClientRect().height) : 39)
@@ -164,7 +178,7 @@ function updateTableScrollIndicators() {
     shell.classList.toggle("can-scroll-up", canUp);
     shell.classList.toggle("can-scroll-down", canDown);
 
-    if (isCard && (canUp || canDown) && footerTotalCount > 0 && el.cardGridView) {
+    if (isCard && isScrollable && footerTotalCount > 0 && el.cardGridView) {
         const cards = el.cardGridView.querySelectorAll(".folder-card, .file-card");
         if (cards.length === footerTotalCount) {
             const wr = wrap.getBoundingClientRect();
@@ -174,22 +188,20 @@ function updateTableScrollIndicators() {
             let lastIdx = -1;
             for (let i = 0; i < cards.length; i += 1) {
                 const r = cards[i].getBoundingClientRect();
-                const midY = r.top + r.height / 2;
+                const midY = r.top + r.height / 2 + overscroll;
                 if (midY >= topEdge && firstIdx === -1) firstIdx = i;
                 if (midY <= botEdge) lastIdx = i;
             }
-            if (firstIdx < 0) firstIdx = 0;
+            if (firstIdx < 0) firstIdx = cards.length - 1;
             if (lastIdx < firstIdx) lastIdx = firstIdx;
-            if (firstIdx > 0 || lastIdx < cards.length - 1) {
-                const rangeText = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
-                el.footerStats.textContent = rangeText;
-                el.footerStats.title = rangeText;
-                return;
-            }
+            const rangeText = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
+            el.footerStats.textContent = rangeText;
+            el.footerStats.title = rangeText;
+            return;
         }
     }
     const rows = isCard ? [] : el.tbody.rows;
-    if (!isCard && (canUp || canDown) && footerTotalCount > 0 && rows.length === footerTotalCount) {
+    if (!isCard && isScrollable && footerTotalCount > 0 && rows.length === footerTotalCount) {
         const n = rows.length;
         const mid = (i) => rows[i].offsetTop + rows[i].offsetHeight / 2;
         const search = (lo, target, wantFirst) => {
@@ -207,12 +219,10 @@ function updateTableScrollIndicators() {
         };
         const firstIdx = search(0, st + theadH, true);
         const lastIdx = Math.max(firstIdx, search(firstIdx, st + ch, false));
-        if (firstIdx > 0 || lastIdx < n - 1) {
-            const rangeText = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
-            el.footerStats.textContent = rangeText;
-            el.footerStats.title = rangeText;
-            return;
-        }
+        const rangeText = `Showing ${firstIdx + 1}\u2013${lastIdx + 1} of ${footerBaseText}`;
+        el.footerStats.textContent = rangeText;
+        el.footerStats.title = rangeText;
+        return;
     }
     if (footerBaseText) {
         el.footerStats.textContent = footerBaseText;

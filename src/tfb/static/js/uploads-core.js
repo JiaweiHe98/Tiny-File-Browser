@@ -7,36 +7,17 @@ function copyCurlCommand(entry) {
     copyText(cmd, "Copied curl command");
 }
 
-function _revMetadataPrefix(rev) {
-    const parts = String(rev || "").split(":");
-    if (parts.length < 7 || parts[0] !== "v1") return "";
-    return parts.slice(0, 7).join(":");
-}
-
-function _isContentRev(rev) {
-    const parts = String(rev || "").split(":");
-    return parts.length === 8 && parts[0] === "v1" && /^[0-9a-f]{64}$/i.test(parts[7]);
-}
-
-async function _verifyCoarseFileContinuity(pinnedItem) {
-    if (!pinnedItem || !pinnedItem.path) {
-        return { rev: "", digest: "", verifiedCoarse: false, name: "" };
-    }
-    const name = pinnedItem.name || (String(pinnedItem.path).split("/").pop() || pinnedItem.path);
-    return { rev: pinnedItem.rev || "", digest: "", verifiedCoarse: false, name };
-}
-
 function _isForceableConflict(err) {
     if (!err || err.status !== 409 || !err.data || err.data.code !== "conflict") return false;
     const msg = String(err.data.error || err.message || "").toLowerCase();
     return msg.includes("changed on disk") || msg.includes("changed during validation");
 }
 
-async function _confirmForceAction(verb, danger = false) {
+async function _confirmForceAction(verb, danger = false, name = "") {
+    const subject = name ? `"${name}"` : "This file";
     return openConfirm({
-        title: "File Changed on Disk",
-        message: `Target changed on disk (for example, an actively written log). Force ${verb.toLowerCase()} anyway?`,
-        hint: "Tiny File Browser still verifies the same file inode is targeted and will reject replaced files.",
+        title: "File Modified",
+        message: `${subject} was modified. Force ${verb.toLowerCase()} anyway?`,
         confirmText: `Force ${verb}`,
         danger,
     });
@@ -44,13 +25,13 @@ async function _confirmForceAction(verb, danger = false) {
 
 async function _confirmIgnoreSecondaryData(verb, err) {
     const attrs = Array.isArray(err && err.data && err.data.failed_attrs) ? err.data.failed_attrs : [];
-    const attrNote = attrs.length
-        ? `Unsupported attributes: ${attrs.slice(0, 4).join(", ")}${attrs.length > 4 ? ` (+${attrs.length - 4} more)` : ""}.`
-        : "The destination filesystem does not support preserving extended attributes or resource forks.";
+    const hint = attrs.length
+        ? `Skipped attributes: ${attrs.slice(0, 4).join(", ")}${attrs.length > 4 ? ` (+${attrs.length - 4} more)` : ""}. File contents will be kept intact.`
+        : "File contents will be kept intact.";
     return openConfirm({
-        title: "Extended Attributes Unsupported",
-        message: `${verb} could not preserve extended attributes on the destination storage. Continue without them?`,
-        hint: `${attrNote} File contents will still be copied and verified.`,
+        title: "Attributes Not Supported",
+        message: "Destination doesn't support extended attributes. Continue without them?",
+        hint,
         confirmText: "Continue without attributes",
         danger: false,
     });
@@ -58,28 +39,16 @@ async function _confirmIgnoreSecondaryData(verb, err) {
 
 async function _confirmBreakCrossVolumeHardLinks(err) {
     const groups = Array.isArray(err && err.data && err.data.hard_link_groups) ? err.data.hard_link_groups : [];
-    const countNote = groups.length
-        ? `Detected ${groups.length} hard-linked file group${groups.length === 1 ? "" : "s"}.`
-        : "The folder contains hard-linked files.";
+    const hint = groups.length
+        ? `${groups.length} hard-linked group${groups.length === 1 ? "" : "s"} will be copied as separate files.`
+        : "Hard-linked files will be copied as separate files.";
     return openConfirm({
-        title: "Hard Links Unsupported on Destination",
-        message: "Destination storage does not support hard links. Move these files as independent copies instead?",
-        hint: `${countNote} Each linked path will become a separate copy on the destination volume.`,
+        title: "Hard Links Not Supported",
+        message: "Destination doesn't support hard links. Move as separate copies instead?",
+        hint,
         confirmText: "Move as independent copies",
         danger: false,
     });
-}
-
-function formatCoarseVerificationNotice(verifiedList) {
-    if (!Array.isArray(verifiedList) || !verifiedList.length) return "";
-    if (verifiedList.length === 1) {
-        const v = verifiedList[0];
-        return `Coarse-timestamp continuity verified via SHA-256 for "${v.name}": ${v.digest}`;
-    }
-    const preview = verifiedList.slice(0, 2).map((v) => `"${v.name}" (${v.digest.slice(0, 12)}...)`).join(", ");
-    const rest = verifiedList.length - 2;
-    const suffix = rest > 0 ? ` +${rest} more` : "";
-    return `Coarse-timestamp continuity verified via SHA-256 for ${verifiedList.length} large files: ${preview}${suffix}.`;
 }
 
 async function createFolder() {
@@ -102,28 +71,17 @@ async function createFolder() {
 async function renameEntry(entry) {
     const pinned = freezePinnedEntry(entry);
     if (!pinned) return;
-    let verified;
-    try {
-        verified = await _verifyCoarseFileContinuity(pinned);
-    } catch (err) {
-        toast(formatApiError(err, "Failed to verify file before rename"), "error");
-        if (err && err.status === 409) {
-            await loadDirectory(state.currentPath, { preserveScroll: true });
-        }
-        return;
-    }
     const newName = await openPrompt({
         title: "Rename",
         label: "New name:",
         value: pinned.name,
-        hint: verified.verifiedCoarse ? formatCoarseVerificationNotice([verified]) : "",
         confirmText: "Rename",
     });
     if (!newName || newName === pinned.name) return;
     const reqBody = {
         path: pinned.path,
         new_name: newName,
-        expected_rev: verified.rev,
+        expected_rev: pinned.rev || "",
         expected_kind: pinned.kind || "",
     };
     try {
@@ -132,7 +90,7 @@ async function renameEntry(entry) {
         await loadDirectory(state.currentPath, { preserveScroll: true });
     } catch (err) {
         if (_isForceableConflict(err)) {
-            const forceOk = await _confirmForceAction("Rename", false);
+            const forceOk = await _confirmForceAction("Rename", false, pinned.name);
             if (forceOk) {
                 try {
                     await apiPost("/_tfb/api/rename", { ...reqBody, force: true });
@@ -145,6 +103,7 @@ async function renameEntry(entry) {
                     return;
                 }
             }
+            toast("Rename canceled");
             await loadDirectory(state.currentPath, { preserveScroll: true });
             return;
         }
@@ -189,21 +148,10 @@ async function deleteEntries(paths, entryOrLabel) {
         resolvedItems.push(item);
     }
     const expected = {};
-    const verifiedCoarse = [];
-    try {
-        for (const item of resolvedItems) {
-            if (item.kind || item.rev) {
-                const verified = await _verifyCoarseFileContinuity(item);
-                expected[item.path] = { kind: item.kind || "", rev: verified.rev };
-                if (verified.verifiedCoarse) verifiedCoarse.push(verified);
-            }
+    for (const item of resolvedItems) {
+        if (item.kind || item.rev) {
+            expected[item.path] = { kind: item.kind || "", rev: item.rev || "" };
         }
-    } catch (err) {
-        toast(formatApiError(err, "Failed to verify selection before delete"), "error");
-        if (err && err.status === 409) {
-            await loadDirectory(state.currentPath, { preserveScroll: true });
-        }
-        return;
     }
     let title;
     let message;
@@ -222,7 +170,7 @@ async function deleteEntries(paths, entryOrLabel) {
         } else if (item.kind === "dir") {
             title = "Delete Folder";
             message = `Delete folder "${name}" and all of its contents permanently?`;
-            hint = "Deletes this folder recursively, including all descendants present at execution time (even items added since the list loaded). This action cannot be undone.";
+            hint = "All files and subfolders inside will be permanently deleted. This cannot be undone.";
         } else if (item.kind === "file") {
             title = "Delete File";
             message = `Delete "${name}" permanently?`;
@@ -236,17 +184,13 @@ async function deleteEntries(paths, entryOrLabel) {
         title = `Delete ${resolvedItems.length} Items`;
         message = `Delete ${resolvedItems.length} selected items${kindPart}: ${selSummary.namedPreview} permanently?`;
         if (selSummary.hasDir) {
-            hint = "Folders will be deleted recursively, including all descendants present at execution time (even items added since the list loaded). This action cannot be undone.";
+            hint = "Selected folders and everything inside them will be permanently deleted. This cannot be undone.";
         }
     }
     const visibleSet = new Set(getVisibleEntries().map((e) => e.path));
     const hiddenCount = paths.filter((p) => !visibleSet.has(p)).length;
     if (hiddenCount > 0) {
         hint += ` Includes ${hiddenCount} item${hiddenCount === 1 ? "" : "s"} currently hidden by active filters or search.`;
-    }
-    const coarseNote = formatCoarseVerificationNotice(verifiedCoarse);
-    if (coarseNote) {
-        hint = hint ? `${hint} ${coarseNote}` : coarseNote;
     }
     const confirmed = await openConfirm({
         title,
@@ -272,7 +216,10 @@ async function deleteEntries(paths, entryOrLabel) {
             const doneSet = new Set((summary ? summary.completed : []).map((r) => r.source));
             const remPaths = paths.filter((p) => !doneSet.has(p));
             if (remPaths.length) {
-                const forceOk = await _confirmForceAction("Delete", true);
+                const remName = remPaths.length === 1
+                    ? ((resolvedItems.find((it) => it.path === remPaths[0]) || {}).name || remPaths[0].split("/").pop() || "")
+                    : "";
+                const forceOk = await _confirmForceAction("Delete", true, remName);
                 if (forceOk) {
                     const remExpected = {};
                     for (const p of remPaths) {
@@ -302,6 +249,10 @@ async function deleteEntries(paths, entryOrLabel) {
                         return;
                     }
                 }
+                const doneCount = summary ? summary.completed.length : 0;
+                toast(doneCount > 0 ? `Deleted ${doneCount} item${doneCount === 1 ? "" : "s"}; remaining canceled` : "Delete canceled");
+                await loadDirectory(state.currentPath, { preserveScroll: true });
+                return;
             }
         }
         const errMsg = formatApiError(err, "delete stopped");

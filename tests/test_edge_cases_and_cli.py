@@ -84,6 +84,82 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         native_calls = re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments)
         self.assertEqual(native_calls, [], f"Unexpected native browser dialogs in js/*.js: {native_calls}")
 
+    def test_v233_static_ui_contracts_neutral_focus_dead_code_removal_and_bundle_parity(self) -> None:
+        import importlib.util
+        import re
+        import tfb
+        from tfb import assets as dev_assets
+
+        dev_html = dev_assets.render_shell_html(tfb.APP_NAME, tfb.__version__)
+        bundle_html = BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
+
+        build_spec = importlib.util.spec_from_file_location("tfb_build_mod_v233", REPO_ROOT / "scripts" / "build.py")
+        assert build_spec and build_spec.loader
+        build_mod = importlib.util.module_from_spec(build_spec)
+        build_spec.loader.exec_module(build_mod)
+        index_raw, css_raw, js_raw = build_mod.load_static_assets()
+        self.assertEqual(build_mod.compile_shell_html(index_raw, css_raw, js_raw, tfb.APP_NAME, tfb.__version__), bundle_html)
+
+        # #26: Neutral tabindex="-1" focus targets on preview, diff, and help dialogs ONLY.
+        for dlg_id in ("preview-dialog", "diff-dialog", "help-dialog"):
+            m_dev = re.search(rf'<dialog[^>]*\bid="{dlg_id}"[^>]*>', dev_html)
+            m_bun = re.search(rf'<dialog[^>]*\bid="{dlg_id}"[^>]*>', bundle_html)
+            self.assertIsNotNone(m_dev, f"missing dev dialog {dlg_id}")
+            self.assertIsNotNone(m_bun, f"missing bundle dialog {dlg_id}")
+            assert m_dev is not None and m_bun is not None
+            self.assertIn('tabindex="-1"', m_dev.group(0))
+            self.assertIn('tabindex="-1"', m_bun.group(0))
+        for dlg_id in ("picker-dialog", "prompt-dialog", "confirm-dialog"):
+            m_dev = re.search(rf'<dialog[^>]*\bid="{dlg_id}"[^>]*>', dev_html)
+            m_bun = re.search(rf'<dialog[^>]*\bid="{dlg_id}"[^>]*>', bundle_html)
+            self.assertIsNotNone(m_dev, f"missing dev dialog {dlg_id}")
+            self.assertIsNotNone(m_bun, f"missing bundle dialog {dlg_id}")
+            assert m_dev is not None and m_bun is not None
+            self.assertNotIn("tabindex=", m_dev.group(0))
+            self.assertNotIn("tabindex=", m_bun.group(0))
+
+        # CSS invariants: .modal:focus outline reset and #footer-stats tabular-nums in dev and compiled bundle.
+        self.assertRegex(dev_html, r"\.modal:focus\s*\{\s*outline:\s*none;?\s*\}")
+        self.assertRegex(bundle_html, r"\.modal:focus\{outline:none\}")
+        self.assertRegex(dev_html, r"#footer-stats\s*\{\s*font-variant-numeric:\s*tabular-nums;?\s*\}")
+        self.assertRegex(bundle_html, r"#footer-stats\{font-variant-numeric:tabular-nums\}")
+
+        # Part B.1: compact bulk buttons keep short labels with full "Move to..." / "Copy to..." titles.
+        for btn_id, expected_title, expected_label in (
+            ("bulk-move-btn", "Move to...", "Move"),
+            ("bulk-copy-btn", "Copy to...", "Copy"),
+        ):
+            pat = rf'<button[^>]*\bid="{btn_id}"[^>]*>{expected_label}</button>'
+            m_dev = re.search(pat, dev_html)
+            m_bun = re.search(pat, bundle_html)
+            self.assertIsNotNone(m_dev, f"missing {btn_id} in dev HTML")
+            self.assertIsNotNone(m_bun, f"missing {btn_id} in bundle HTML")
+            assert m_dev is not None and m_bun is not None
+            self.assertIn(f'title="{expected_title}"', m_dev.group(0))
+            self.assertIn(f'title="{expected_title}"', m_bun.group(0))
+
+        # Part B.2 & B.11: removed dead v2.3.0 coarse scaffolding and obsolete menu/picker hooks.
+        for removed_tok in (
+            'id="picker-notice"',
+            ".picker-notice",
+            ".menu-item-meta",
+            ".menu-item-text",
+            "menu-item-meta",
+            "menu-item-text",
+            "_verifyCoarseFileContinuity",
+            "formatCoarseVerificationNotice",
+        ):
+            self.assertNotIn(removed_tok, dev_html, f"dev shell retains removed token {removed_tok!r}")
+            self.assertNotIn(removed_tok, bundle_html, f"bundle shell retains removed token {removed_tok!r}")
+            self.assertNotIn(removed_tok, index_raw + css_raw + js_raw, f"raw assets retain {removed_tok!r}")
+
+        # Zero <select> and zero native dialog calls in both dev and bundle shells.
+        self.assertNotIn("<select", dev_html.lower())
+        self.assertNotIn("<select", bundle_html.lower())
+        js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", js_raw)
+        native_calls = re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments)
+        self.assertEqual(native_calls, [], f"Unexpected native browser dialogs: {native_calls}")
+
     def test_http_handler_flat_mixin_split_dev_bundle_parity(self) -> None:
         import importlib.util
         import tfb.http_handler as dev_http_handler

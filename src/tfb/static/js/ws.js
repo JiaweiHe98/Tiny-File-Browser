@@ -24,8 +24,8 @@ function syncStatusBadge() {
     if (state.watchFreshness === "uncertain") {
         el.syncStatus.classList.remove("offline", "live");
         el.syncStatus.classList.add("uncertain");
-        el.syncStatus.title = "Directory exceeds 2,000 entries under polling; click to refresh";
-        if (label) label.textContent = "Uncertain";
+        el.syncStatus.title = "Auto-refresh paused for large folder (>2,000 items) \u2014 click to refresh";
+        if (label) label.textContent = "Manual";
         return;
     }
     el.syncStatus.classList.remove("offline", "uncertain");

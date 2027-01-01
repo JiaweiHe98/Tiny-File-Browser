@@ -168,14 +168,14 @@ def _http_verify_entry_precondition(
     if exp_kind and exp_kind != cur_kind:
         return (
             "conflict",
-            f"'{entry.name}' changed on disk; please refresh",
+            f"'{entry.name}' changed on disk",
             cur_kind,
             make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
         )
     if cur_kind == "dir" and exp_rev.startswith(("v1:file:", "v1:symlink:")):
         return (
             "conflict",
-            f"'{entry.name}' changed on disk; please refresh",
+            f"'{entry.name}' changed on disk",
             cur_kind,
             make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
         )
@@ -185,7 +185,7 @@ def _http_verify_entry_precondition(
         if ident is None or ident != (cur_kind, cur_lstat.st_dev, cur_lstat.st_ino):
             return (
                 "conflict",
-                f"'{entry.name}' was replaced on disk; please refresh",
+                f"'{entry.name}' was replaced on disk",
                 cur_kind,
                 make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
             )
@@ -196,7 +196,7 @@ def _http_verify_entry_precondition(
         if not tracker.matches_tracked_stat(orig_st, cur_lstat):
             return (
                 "conflict",
-                f"'{entry.name}' changed on disk; please refresh",
+                f"'{entry.name}' changed on disk",
                 cur_kind,
                 make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
             )
@@ -205,7 +205,7 @@ def _http_verify_entry_precondition(
             if adjusted is None:
                 return (
                     "conflict",
-                    f"'{entry.name}' changed on disk; please refresh",
+                    f"'{entry.name}' changed on disk",
                     cur_kind,
                     make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                 )
@@ -222,7 +222,7 @@ def _http_verify_entry_precondition(
                     if exp_base != _make_base_entry_rev(entry, cur_lstat):
                         return (
                             "conflict",
-                            f"'{entry.name}' changed on disk; please refresh",
+                            f"'{entry.name}' changed on disk",
                             cur_kind,
                             make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                         )
@@ -238,7 +238,7 @@ def _http_verify_entry_precondition(
                     if not stable or _http_stat_sig(st_after) != _http_stat_sig(cur_lstat) or eff_exp_rev != make_content_rev(st_after, sha):
                         return (
                             "conflict",
-                            f"'{entry.name}' changed on disk; please refresh",
+                            f"'{entry.name}' changed on disk",
                             cur_kind,
                             make_content_rev(st_after, sha) if stable else make_entry_rev(entry, st_after, allow_probe=allow_probe),
                         )
@@ -248,7 +248,7 @@ def _http_verify_entry_precondition(
                     if exp_base != _make_base_entry_rev(entry, cur_lstat):
                         return (
                             "conflict",
-                            f"'{entry.name}' changed on disk; please refresh",
+                            f"'{entry.name}' changed on disk",
                             cur_kind,
                             make_entry_rev(entry, cur_lstat, allow_probe=allow_probe),
                         )
@@ -265,7 +265,7 @@ def _http_verify_entry_precondition(
                     return ("conflict", f"cannot verify '{entry.name}': {exc}", cur_kind, make_entry_rev(entry, cur_lstat, allow_probe=allow_probe))
                 cur_rev = make_coarse_entry_rev(st_after, sha) if (coarse and stable) else make_entry_rev(entry, st_after, allow_probe=allow_probe)
                 if not stable or _http_stat_sig(st_after) != _http_stat_sig(cur_lstat):
-                    return ("conflict", f"'{entry.name}' changed during validation; please refresh", cur_kind, cur_rev)
+                    return ("conflict", f"'{entry.name}' changed during validation", cur_kind, cur_rev)
                 if exp_is_content:
                     matched = eff_exp_rev == make_content_rev(st_after, sha)
                 elif exp_is_coarse:
@@ -275,12 +275,12 @@ def _http_verify_entry_precondition(
                 else:
                     matched = rev_matches_entry(eff_exp_rev, entry, st_after, sha)
                 if not matched:
-                    return ("conflict", f"'{entry.name}' changed on disk; please refresh", cur_kind, cur_rev)
+                    return ("conflict", f"'{entry.name}' changed on disk", cur_kind, cur_rev)
                 return None
 
     cur_rev = make_entry_rev(entry, cur_lstat, allow_probe=allow_probe)
     if eff_exp_rev and eff_exp_rev != cur_rev:
-        return ("conflict", f"'{entry.name}' changed on disk; please refresh", cur_kind, cur_rev)
+        return ("conflict", f"'{entry.name}' changed on disk", cur_kind, cur_rev)
     return None
 
 
@@ -964,7 +964,7 @@ class _HttpWriteApiMixin:
                             _fail_move(
                                 HTTPStatus.CONFLICT,
                                 "conflict",
-                                f"'{entry.name}' changed on disk; please refresh",
+                                f"'{entry.name}' changed on disk",
                                 item_extra={"current_kind": cur_kind, "current_rev": make_entry_rev(entry, cur_lstat, allow_probe=False)},
                             )
                             break
@@ -1455,7 +1455,7 @@ class _HttpWriteApiMixin:
                             cur_kind = entry_kind_from_mode(cur_lstat.st_mode)
                             _fail_del(
                                 HTTPStatus.CONFLICT,
-                                f"'{entry.name}' changed on disk; please refresh",
+                                f"'{entry.name}' changed on disk",
                                 "conflict",
                                 {"current_kind": cur_kind, "current_rev": make_entry_rev(entry, cur_lstat, allow_probe=False)},
                             )

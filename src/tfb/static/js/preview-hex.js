@@ -256,7 +256,7 @@ async function loadHexPage(entry, rawOffset, { resetRev = false } = {}) {
         if (resp.status === 412) {
             hexState.stale = true;
             el.previewNotice.hidden = false;
-            el.previewNotice.textContent = "File changed on disk while viewing Hex \u2014 click Reload to view the updated revision.";
+            el.previewNotice.textContent = "File changed on disk \u2014 click Reload to refresh.";
             if (hexState.rangeInfoEl) hexState.rangeInfoEl.textContent = "Revision changed";
             toast("File changed on disk \u2014 reload Hex viewer", "error");
             return;
@@ -286,7 +286,7 @@ async function loadHexPage(entry, rawOffset, { resetRev = false } = {}) {
         if (hexState.etag && respEtag !== hexState.etag) {
             hexState.stale = true;
             el.previewNotice.hidden = false;
-            el.previewNotice.textContent = "File changed on disk while viewing Hex \u2014 click Reload to view the updated revision.";
+            el.previewNotice.textContent = "File changed on disk \u2014 click Reload to refresh.";
             if (hexState.rangeInfoEl) hexState.rangeInfoEl.textContent = "Revision changed";
             toast("File changed on disk \u2014 reload Hex viewer", "error");
             return;
@@ -294,12 +294,7 @@ async function loadHexPage(entry, rawOffset, { resetRev = false } = {}) {
         const buf = new Uint8Array(await resp.arrayBuffer());
         if (reqId !== previewHexReqId || !hexState.active) return;
         if (!hexState.etag && respEtag) {
-            if (respEtag.startsWith('"')) {
-                hexState.etag = respEtag;
-            } else {
-                el.previewNotice.hidden = false;
-                el.previewNotice.textContent = "File is changing or has a weak validator \u2014 Hex pages may not reflect one snapshot.";
-            }
+            hexState.etag = respEtag;
         }
         const cr = resp.headers.get("Content-Range") || "";
         const m = cr.match(/\/(\d+)/);

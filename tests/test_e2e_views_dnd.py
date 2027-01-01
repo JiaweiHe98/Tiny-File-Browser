@@ -234,7 +234,7 @@ class E2EViewsDndTests(E2EBaseCase):
         row_a.click(button="right")
         page.wait_for_selector("#row-menu:not([hidden])")
         bulk_menu_text = page.locator("#row-menu").text_content() or ""
-        for expected in ("2 selected", "Download ZIP", "Move...", "Copy...", "Delete", "Clear selection"):
+        for expected in ("2 selected", "Download ZIP", "Move to...", "Copy to...", "Delete", "Clear selection"):
             self.assertIn(expected, bulk_menu_text)
 
         # Right-click unselected row (c.txt) outside the open menu shows single-row menu
@@ -266,7 +266,7 @@ class E2EViewsDndTests(E2EBaseCase):
         ro_text = ro_page.locator("#row-menu").text_content() or ""
         self.assertIn("Download ZIP", ro_text)
         self.assertIn("Clear selection", ro_text)
-        for forbidden in ("Move...", "Copy...", "Delete"):
+        for forbidden in ("Move to...", "Copy to...", "Move...", "Copy...", "Delete"):
             self.assertNotIn(forbidden, ro_text)
 
     def test_v220_interactive_picker_dialog_and_validation(self) -> None:
@@ -287,7 +287,7 @@ class E2EViewsDndTests(E2EBaseCase):
 
         # Move same-dir disabled; select dest -> CTA updates; deselect -> reverts; live conflict
         page.locator('button[aria-label="Actions for conflict.txt"]').click()
-        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.locator('#row-menu .menu-item:has-text("Move to...")').click()
         page.wait_for_selector("#picker-dialog[open]")
         page.wait_for_selector("#picker-status:has-text('Already in this folder')")
         self.assertTrue(page.locator("#picker-submit-btn").is_disabled())
@@ -337,7 +337,7 @@ class E2EViewsDndTests(E2EBaseCase):
 
         # Self-nesting disabled for real dir; Copy same-dir allowed with exact "Copied" grammar
         page.locator('button[aria-label="Actions for src"]').click()
-        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.locator('#row-menu .menu-item:has-text("Move to...")').click()
         page.wait_for_selector("#picker-dialog[open]")
         page.wait_for_selector('.picker-row[data-path="/src"]')
         self.assertIn("Selected", page.locator('.picker-row[data-path="/src"]').text_content() or "")
@@ -345,7 +345,7 @@ class E2EViewsDndTests(E2EBaseCase):
         page.click("#picker-cancel-btn")
 
         page.locator('button[aria-label="Actions for note.txt"]').click()
-        page.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        page.locator('#row-menu .menu-item:has-text("Copy to...")').click()
         page.wait_for_selector("#picker-dialog[open]")
         page.wait_for_function("() => document.getElementById('picker-dest').textContent.endsWith(': /')")
         self.assertFalse(page.locator("#picker-submit-btn").is_disabled())
@@ -359,7 +359,7 @@ class E2EViewsDndTests(E2EBaseCase):
         mob.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(mob)
         mob.locator('button[aria-label="Actions for note.txt"]').click()
-        mob.locator('#row-menu .menu-item:has-text("Copy...")').click()
+        mob.locator('#row-menu .menu-item:has-text("Copy to...")').click()
         mob.wait_for_selector("#picker-dialog[open]")
         ov = mob.evaluate("() => { const d = document.getElementById('picker-dialog'); return d.scrollWidth <= d.clientWidth + 1; }")
         self.assertTrue(ov, "picker overflowed horizontally at 360px")
@@ -388,7 +388,7 @@ class E2EViewsDndTests(E2EBaseCase):
 
         # 1. Zero-jump Move picker when item is already in current folder
         page.click('button[aria-label="Actions for alpha.txt"]')
-        page.locator('#row-menu .menu-item:has-text("Move...")').click()
+        page.locator('#row-menu .menu-item:has-text("Move to...")').click()
         page.wait_for_selector("#picker-dialog[open]")
         b_open = page.locator("#picker-dialog").bounding_box()
         assert b_open is not None
@@ -1275,8 +1275,12 @@ class E2EViewsDndTests(E2EBaseCase):
         pp.goto(f"{poll_url}/big", wait_until="networkidle")
         pp.wait_for_selector("#file-tbody tr")
         pp.wait_for_selector("#sync-status.uncertain", timeout=5000)
-        self.assertEqual(pp.locator("#sync-status .sync-label").text_content(), "Uncertain")
-        self.assertIn("freshness uncertain (>2,000 items)", pp.locator("#footer-stats").text_content() or "")
+        self.assertEqual(pp.locator("#sync-status .sync-label").text_content(), "Manual")
+        self.assertEqual(
+            pp.locator("#sync-status").get_attribute("title"),
+            "Auto-refresh paused for large folder (>2,000 items) \u2014 click to refresh",
+        )
+        self.assertIn("manual refresh (>2,000 items)", pp.locator("#footer-stats").text_content() or "")
 
         (big / "zz_after_click.txt").write_text("fresh", encoding="utf-8")
         with pp.expect_response(lambda r: "/_tfb/api/list" in r.url and r.status == 200):
@@ -1335,7 +1339,7 @@ class E2EViewsDndTests(E2EBaseCase):
             page.locator("#sync-status").evaluate("el => el.classList.contains('uncertain')"),
             f"WS watch_status reverted badge after crossing >2,000 entries: label={page.locator('#sync-status .sync-label').text_content()!r}, cls={page.locator('#sync-status').get_attribute('class')!r}",
         )
-        self.assertEqual(page.locator("#sync-status .sync-label").text_content(), "Uncertain")
+        self.assertEqual(page.locator("#sync-status .sync-label").text_content(), "Manual")
 
     def test_v225_wave1b_c05_c07_picker_and_dnd_source_and_dest_replacement(self) -> None:
         root = self._make_temp_dir()
@@ -1390,7 +1394,7 @@ class E2EViewsDndTests(E2EBaseCase):
             page.locator(f'#row-menu .menu-item:has-text("{label}")').click()
 
         # C05: Picker Copy rejects file->dir source replacement
-        _open_row_action("src_pick.txt", "Copy...")
+        _open_row_action("src_pick.txt", "Copy to...")
         page.wait_for_selector("#picker-dialog[open]")
         page.locator('.picker-row[data-path="/dest"]').click()
         (root / "src_pick.txt").unlink()
@@ -1420,7 +1424,7 @@ class E2EViewsDndTests(E2EBaseCase):
         page.wait_for_selector('tr[data-path="/src_dnd.txt"] .icon-dir')
 
         # C07: Picker Move rejects destination replacement
-        _open_row_action("m1.txt", "Move...")
+        _open_row_action("m1.txt", "Move to...")
         page.wait_for_selector("#picker-dialog[open]")
         page.locator('.picker-row[data-path="/dest_m"]').click()
         (root / "dest_m").rename(aside / "dest_m_old")
@@ -1436,7 +1440,7 @@ class E2EViewsDndTests(E2EBaseCase):
         page.wait_for_selector("#picker-dialog", state="hidden")
 
         # C07: Picker Copy rejects destination replacement
-        _open_row_action("c1.txt", "Copy...")
+        _open_row_action("c1.txt", "Copy to...")
         page.wait_for_selector("#picker-dialog[open]")
         page.locator('.picker-row[data-path="/dest_c"]').click()
         (root / "dest_c").rename(aside / "dest_c_old")
@@ -1591,15 +1595,17 @@ class E2EViewsDndTests(E2EBaseCase):
             page.click("#confirm-submit-btn")
         self.assertEqual(del_resp.value.status, 409)
         page.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         page.click("#confirm-cancel-btn")
         page.wait_for_selector("#confirm-dialog", state="hidden")
+        page.wait_for_selector('#toast-container .toast:has-text("Delete canceled")', timeout=5000)
         page.wait_for_selector('#toast-container .toast:has-text("Deselected")', timeout=5000)
+        self.assertEqual(page.locator("#toast-container .toast.error").count(), 0)
         self.assertTrue((root / "c05_file.txt" / "child.txt").exists())
         self.assertFalse(page.locator('tr[data-path="/c05_file.txt"] input[type="checkbox"]').is_checked())
 
-        # 4. Same-tab Upload Overwrite auto-deselects overwritten selection while Rename leaves selection untouched.
+        # 4. Same-tab Upload Overwrite silently auto-deselects overwritten selection while Rename leaves selection untouched.
         page.evaluate("() => { for (const n of document.querySelectorAll('#toast-container .toast')) n.remove(); }")
         page.locator('tr[data-path="/ow_file.txt"] input[type="checkbox"]').check()
         page.click("#conflict-trigger")
@@ -1609,7 +1615,10 @@ class E2EViewsDndTests(E2EBaseCase):
                 "#file-input",
                 [{"name": "ow_file.txt", "mimeType": "text/plain", "buffer": b"OW-NEW-CONTENT!!!"}],
             )
-        page.wait_for_selector('#toast-container .toast:has-text("overwritten")', timeout=5000)
+        page.wait_for_function("() => !document.querySelector('tr[data-path=\"/ow_file.txt\"] input[type=\"checkbox\"]')?.checked", timeout=5000)
+        self._wait_raf(page, 2)
+        self.assertNotIn("overwritten", page.locator("#toast-container").text_content() or "")
+        self.assertEqual(page.locator("#toast-container .toast.warn").count(), 0)
         self.assertFalse(page.locator('tr[data-path="/ow_file.txt"] input[type="checkbox"]').is_checked())
         self.assertEqual((root / "ow_file.txt").read_bytes(), b"OW-NEW-CONTENT!!!")
 
@@ -1637,7 +1646,7 @@ class E2EViewsDndTests(E2EBaseCase):
             page.click("#confirm-submit-btn")
         self.assertEqual(mdel_resp.value.status, 409)
         page.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         page.click("#confirm-cancel-btn")
         page.wait_for_selector("#confirm-dialog", state="hidden")
@@ -1734,7 +1743,7 @@ class E2EViewsDndTests(E2EBaseCase):
 
             page.locator('tr[data-path="/c_big.bin"] .row-btn[aria-haspopup="menu"]').click()
             page.wait_for_selector("#row-menu:not([hidden])")
-            page.locator('#row-menu button:has-text("Copy...")').click()
+            page.locator('#row-menu button:has-text("Copy to...")').click()
             page.wait_for_selector("#picker-dialog[open]")
             self.assertEqual(chk_urls, [], chk_urls)
             page.click("#picker-cancel-btn")
@@ -1750,7 +1759,7 @@ class E2EViewsDndTests(E2EBaseCase):
                 page.click("#confirm-submit-btn")
             self.assertEqual(sw_resp.value.status, 409)
             page.wait_for_function(
-                "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+                "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
             )
             with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as fsw_resp:
                 page.click("#confirm-submit-btn")
@@ -1789,7 +1798,7 @@ class E2EViewsDndTests(E2EBaseCase):
                 page.click("#confirm-submit-btn")
             self.assertEqual(mb_resp.value.status, 409)
             page.wait_for_function(
-                "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+                "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
             )
             with page.expect_response(lambda r: "/_tfb/api/list" in r.url):
                 page.click("#confirm-cancel-btn")
@@ -1835,7 +1844,7 @@ class E2EViewsDndTests(E2EBaseCase):
             page.click("#confirm-submit-btn")
         self.assertEqual(del1.value.status, 409)
         page.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         self.assertIn("Force Delete", page.locator("#confirm-submit-btn").text_content() or "")
         with page.expect_response(lambda r: "/_tfb/api/delete" in r.url) as del2:

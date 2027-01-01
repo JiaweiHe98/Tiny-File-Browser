@@ -1023,8 +1023,8 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
         for fname, expected_fragment in (
-            ("mixed.txt", "Mixed line endings"),
-            ("bad_utf8.txt", "Invalid UTF-8 bytes"),
+            ("mixed.txt", "Mixed line endings \u2014 read-only preview."),
+            ("bad_utf8.txt", "Non-UTF-8 file \u2014 read-only preview."),
             ("sym_note.txt", "Read-only symlink"),
         ):
             page.locator(f'.name-link[title^="{fname}"]').dblclick()
@@ -1169,7 +1169,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         (victim / "precious.txt").write_text("keep", encoding="utf-8")
         page.click("#confirm-submit-btn")
         page.wait_for_function(
-            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Changed on Disk')"
+            "() => document.getElementById('confirm-dialog')?.open && (document.getElementById('confirm-title')?.textContent || '').includes('File Modified')"
         )
         page.click("#confirm-submit-btn")
         page.wait_for_function("() => !document.getElementById('confirm-dialog').open")
@@ -1600,7 +1600,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         with page.expect_response(lambda r: "/_tfb/raw/" in r.url and r.status == 412):
             page.click('#preview-dialog .hex-toolbar button:has-text("Next")')
         page.wait_for_selector("#preview-notice:not([hidden])")
-        self.assertIn("File changed on disk while viewing Hex", page.locator("#preview-notice").text_content() or "")
+        self.assertIn("File changed on disk \u2014 click Reload to refresh.", page.locator("#preview-notice").text_content() or "")
         self.assertEqual(page.locator(".hex-range-info").text_content(), "Revision changed")
         self.assertTrue(
             page.locator('#preview-dialog #toast-container.in-modal .toast.error:has-text("File changed on disk")').is_visible()
@@ -1859,7 +1859,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.fill("#preview-editor-textarea", "C")
         s1_release.set()
         self.assertTrue(s2_hit.wait(timeout=5.0), "queued save B did not reach proxy")
-        page.wait_for_selector('#toast-container .toast:has-text("newer edits remain unsaved")', timeout=5000)
+        page.wait_for_selector('#toast-container .toast:has-text("Saved \u2014 you have newer unsaved edits")', timeout=5000)
         self.assertEqual(_save_contents_since(log_s1), ["A", "B"])
         self.assertEqual(draft.read_text(encoding="utf-8"), "B")
         self.assertTrue(page.locator("#preview-editor-textarea").is_visible())
@@ -2021,7 +2021,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
         notice_txt = page.locator("#preview-notice").text_content() or ""
         self.assertTrue(page.locator("#preview-notice").is_visible())
-        self.assertIn("draft is preserved", notice_txt)
+        self.assertIn("your unsaved changes are still here.", notice_txt)
         self.assertGreater(page.locator("#preview-dialog #toast-container.in-modal").count(), 0)
 
         with page.expect_response(lambda r: "/_tfb/api/save" in r.url and r.status == 404):
@@ -2259,32 +2259,33 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.goto(f"{srv.base_url}/", wait_until="networkidle")
         self._wait_ready(page)
 
-        # 1. 3 MiB binary file -> Hex viewer shows weak-validator notice; Next/Prev/Last succeed cleanly
+        # 1. 3 MiB binary file -> Hex viewer opens cleanly with no weak-validator banner; Next/Prev/Last succeed
         page.locator('.name-link[title="over_2m.bin"]').dblclick()
         page.wait_for_selector("#preview-open-hex-btn")
         page.click("#preview-open-hex-btn")
-        page.wait_for_selector("#preview-notice:not([hidden])")
-        self.assertIn("weak validator", (page.locator("#preview-notice").text_content() or "").lower())
         page.wait_for_selector(".hex-row")
+        self.assertTrue(page.locator("#preview-notice").is_hidden())
         page.locator('.hex-toolbar button:has-text("Next")').click()
         page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('00004000')")
         page.locator('.hex-toolbar button:has-text("Prev")').click()
         page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('00000000')")
         page.locator('.hex-toolbar button:has-text("Last")').click()
         page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('002FC000')")
+        self.assertTrue(page.locator("#preview-notice").is_hidden())
         page.click("#preview-close-btn")
         page.wait_for_selector("#preview-dialog", state="hidden")
 
-        # 2. > 4 GiB sparse file -> weak validator notice + Go to 0x100000000 displays sentinel ASCII
+        # 2. > 4 GiB sparse file -> no weak-validator banner + Go to 0x100000000 displays sentinel ASCII
         page.locator('.name-link[title="sparse_4g.bin"]').dblclick()
         page.wait_for_selector("#preview-open-hex-btn")
         page.click("#preview-open-hex-btn")
-        page.wait_for_selector("#preview-notice:not([hidden])")
-        self.assertIn("weak validator", (page.locator("#preview-notice").text_content() or "").lower())
+        page.wait_for_selector(".hex-row")
+        self.assertTrue(page.locator("#preview-notice").is_hidden())
         page.fill(".hex-goto-input", "0x100000000")
         page.click('.hex-goto-form button[type="submit"]')
         page.wait_for_function("() => (document.querySelector('.hex-view-wrap')?.textContent || '').includes('SPARSE4G')")
         page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('100000000')")
+        self.assertTrue(page.locator("#preview-notice").is_hidden())
 
     def test_v225_wave3_combined_a06_a10_a11_delayed_save_failed_reload_and_dropped_ack_e2e(self) -> None:
         root = self._make_temp_dir()
@@ -2329,7 +2330,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.fill("#preview-editor-textarea", "C")
         a_rel.set()
         self.assertTrue(b_hit.wait(timeout=5.0), "queued save B did not reach proxy")
-        page.wait_for_selector('#toast-container .toast:has-text("newer edits remain unsaved")', timeout=5000)
+        page.wait_for_selector('#toast-container .toast:has-text("Saved \u2014 you have newer unsaved edits")', timeout=5000)
         self.assertEqual(doc.read_text(encoding="utf-8"), "B")
         self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "C")
         self.assertTrue(page.locator("#preview-dirty-badge").is_visible())
@@ -2376,7 +2377,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
         self.assertEqual((root / "combo_ack.txt").read_bytes(), b"COMBO-ACK-BYTES")
         page.wait_for_selector('.name-link[title="combo_ack.txt"]', timeout=5000)
-        self.assertIn("on server: combo_ack.txt", page.locator("#upload-results li").first.text_content() or "")
+        self.assertIn("Saved on server", page.locator("#upload-results li").first.text_content() or "")
         self.assertEqual(proxy.hook_errors, [])
 
     def test_v230_d05_editor_fsm_locked_reload_delayed_proxy_and_combined_a06_a10(self) -> None:
@@ -2525,4 +2526,582 @@ class E2EPreviewDiffTests(E2EBaseCase):
         mob.click("#preview-edit-btn")
         mob.wait_for_selector("#preview-editor-textarea", state="visible")
         self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+
+    def test_v233_issue23_issue26_image_drag_cancel_and_neutral_modal_focus(self) -> None:
+        png_1x1 = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+            "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+        )
+        root = self._make_temp_dir()
+        (root / "drag_1.png").write_bytes(png_1x1)
+        (root / "drag_2.png").write_bytes(png_1x1)
+        (root / "note.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+        (root / "other.txt").write_text("alpha\ngamma\n", encoding="utf-8")
+        (root / "blob.bin").write_bytes(b"\x00\x01\x02\x03" * 256)
+        (root / "sample.pdf").write_bytes(
+            b"%PDF-1.4\n"
+            b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+            b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
+            b"3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R>>endobj\n"
+            b"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000052 00000 n \n0000000101 00000 n \n"
+            b"trailer<</Size 4/Root 1 0 R>>\nstartxref\n170\n%%EOF\n"
+        )
+        big_bin = root / "big_3m.bin"
+        big_bin.write_bytes(b"A" * (3 * 1024 * 1024))
+        hl_a = root / "hl_a.txt"
+        hl_b = root / "hl_b.txt"
+        hl_a.write_text("shared\n", encoding="utf-8")
+        os.link(hl_a, hl_b)
+        ext_f = root / "ext_mod.txt"
+        ext_f.write_text("v1\n", encoding="utf-8")
+        inflight_f = root / "inflight.txt"
+        inflight_f.write_text("base\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(409,))
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # #26: Neutral modal focus target on #preview-dialog (text, image, binary, PDF), #diff-dialog, and #help-dialog.
+        for fname, ready_sel in (
+            ("note.txt", "pre.preview-code"),
+            ("drag_1.png", "#preview-image"),
+            ("blob.bin", "#preview-binary-card"),
+            ("sample.pdf", "iframe.preview-iframe"),
+        ):
+            page.locator(f'.name-link[title="{fname}"]').dblclick()
+            page.wait_for_selector(f"#preview-dialog[open] {ready_sel}")
+            active = page.evaluate(
+                """() => ({
+                    id: document.activeElement?.id || '',
+                    outline: getComputedStyle(document.activeElement).outlineStyle,
+                    shaFocusVis: Boolean(document.getElementById('preview-sha-btn')?.matches(':focus-visible')),
+                })"""
+            )
+            self.assertEqual(active["id"], "preview-dialog", fname)
+            self.assertEqual(active["outline"], "none", fname)
+            self.assertFalse(active["shaFocusVis"], fname)
+            page.keyboard.press("Space")
+            page.keyboard.press("Enter")
+            self._wait_raf(page, 2)
+            self.assertEqual(page.locator("#toast-container .toast").count(), 0, fname)
+            after_blur = page.evaluate(
+                """() => {
+                    window.dispatchEvent(new Event('blur'));
+                    window.dispatchEvent(new Event('focus'));
+                    return {
+                        id: document.activeElement?.id || '',
+                        shaFocusVis: Boolean(document.getElementById('preview-sha-btn')?.matches(':focus-visible')),
+                    };
+                }"""
+            )
+            self.assertEqual(after_blur["id"], "preview-dialog", fname)
+            self.assertFalse(after_blur["shaFocusVis"], fname)
+            page.keyboard.press("Tab")
+            after_tab_id = page.evaluate("() => document.activeElement?.id || ''")
+            self.assertNotEqual(after_tab_id, "preview-dialog", fname)
+            self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').contains(document.activeElement)"), fname)
+            page.click("#preview-close-btn")
+            page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # #diff-dialog neutral focus
+        page.locator('input[aria-label="Select note.txt"]').click()
+        page.locator('input[aria-label="Select other.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        diff_active = page.evaluate(
+            "() => ({ id: document.activeElement?.id || '', outline: getComputedStyle(document.activeElement).outlineStyle })"
+        )
+        self.assertEqual(diff_active["id"], "diff-dialog")
+        self.assertEqual(diff_active["outline"], "none")
+        page.keyboard.press("Tab")
+        self.assertTrue(page.evaluate("() => document.getElementById('diff-dialog').contains(document.activeElement) && document.activeElement.id !== 'diff-dialog'"))
+        page.click("#diff-close-btn")
+        page.wait_for_selector("#diff-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        # #help-dialog neutral focus (via '?' and '#help-btn')
+        page.keyboard.press("?")
+        page.wait_for_selector("#help-dialog[open]")
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "help-dialog")
+        self.assertEqual(page.evaluate("() => getComputedStyle(document.activeElement).outlineStyle"), "none")
+        page.keyboard.press("Tab")
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "help-close-btn")
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#help-dialog", state="hidden")
+
+        page.click("#help-btn")
+        page.wait_for_selector("#help-dialog[open]")
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "help-dialog")
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#help-dialog", state="hidden")
+
+        # Existing purposeful focus preserved on #prompt-dialog and #confirm-dialog
+        page.click("#new-folder-btn")
+        page.wait_for_selector("#prompt-dialog[open]")
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "prompt-input")
+        page.click("#prompt-cancel-btn")
+        page.wait_for_selector("#prompt-dialog", state="hidden")
+
+        page.click('button[aria-label="Actions for note.txt"]')
+        page.locator('#row-menu .menu-item:has-text("Delete")').click()
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "confirm-cancel-btn")
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+
+        # #23: Image Viewer drag cancel across window blur, buttons===0, lostpointercapture, window pointerup, & touch cancel.
+        page.locator('.name-link[title="drag_1.png"]').dblclick()
+        page.wait_for_selector("#preview-image")
+        page.click("#preview-img-zoom-in")
+        page.click("#preview-img-zoom-in")
+
+        def _check_cancel_vector(label: str, cancel_js: str) -> None:
+            res = page.evaluate(
+                f"""() => {{
+                    const st = document.querySelector('.preview-image-stage');
+                    const img = document.getElementById('preview-image');
+                    st.dispatchEvent(new PointerEvent('pointerdown', {{ pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, clientX: 400, clientY: 300, bubbles: true, cancelable: true }}));
+                    const started = st.classList.contains('is-dragging');
+                    st.dispatchEvent(new PointerEvent('pointermove', {{ pointerId: 1, pointerType: 'mouse', buttons: 1, clientX: 420, clientY: 310, bubbles: true, cancelable: true }}));
+                    const beforeCancel = img.style.transform;
+                    {cancel_js}
+                    const afterCancelDragging = st.classList.contains('is-dragging');
+                    st.dispatchEvent(new PointerEvent('pointermove', {{ pointerId: 1, pointerType: 'mouse', buttons: 1, clientX: 520, clientY: 390, bubbles: true, cancelable: true }}));
+                    const afterMove = img.style.transform;
+                    return {{ started, afterCancelDragging, beforeCancel, afterMove }};
+                }}"""
+            )
+            self.assertTrue(res["started"], label)
+            self.assertFalse(res["afterCancelDragging"], label)
+            self.assertEqual(res["beforeCancel"], res["afterMove"], label)
+
+        _check_cancel_vector("window-blur", "window.dispatchEvent(new Event('blur'));")
+        _check_cancel_vector(
+            "mouse-buttons-zero",
+            "st.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, pointerType: 'mouse', buttons: 0, clientX: 430, clientY: 320, bubbles: true, cancelable: true }));",
+        )
+        _check_cancel_vector(
+            "lostpointercapture",
+            "st.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 1, pointerType: 'mouse', bubbles: true }));",
+        )
+        _check_cancel_vector(
+            "window-pointerup",
+            "window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 0, bubbles: true }));",
+        )
+
+        # Touch cancel / blur in Fit mode with large dx=-150 must NOT fire Gallery swipe; normal swipe DOES advance.
+        page.click("#preview-img-fit-btn")
+        for label, cancel_js in (
+            ("touch-pointercancel", "st.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 2, pointerType: 'touch', clientX: 250, clientY: 300, bubbles: true }));"),
+            ("touch-window-blur", "window.dispatchEvent(new Event('blur'));"),
+        ):
+            page.evaluate(
+                f"""() => {{
+                    const st = document.querySelector('.preview-image-stage');
+                    st.dispatchEvent(new PointerEvent('pointerdown', {{ pointerId: 2, pointerType: 'touch', button: 0, buttons: 1, clientX: 400, clientY: 300, bubbles: true, cancelable: true }}));
+                    {cancel_js}
+                }}"""
+            )
+            self.assertEqual(page.locator("#preview-title").text_content(), "drag_1.png", label)
+
+        page.evaluate(
+            """() => {
+                const st = document.querySelector('.preview-image-stage');
+                st.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 3, pointerType: 'touch', button: 0, buttons: 1, clientX: 400, clientY: 300, bubbles: true, cancelable: true }));
+                st.dispatchEvent(new PointerEvent('pointerup', { pointerId: 3, pointerType: 'touch', button: 0, buttons: 0, clientX: 250, clientY: 300, bubbles: true, cancelable: true }));
+            }"""
+        )
+        page.wait_for_function("() => document.getElementById('preview-title')?.textContent === 'drag_2.png'")
+
+        # Close and reopen -> teardownImageViewer() cleans up listeners without breaking drag-pan.
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+        page.locator('.name-link[title="drag_1.png"]').dblclick()
+        page.wait_for_selector("#preview-image")
+        pan_ok = page.evaluate(
+            """() => {
+                const st = document.querySelector('.preview-image-stage');
+                const img = document.getElementById('preview-image');
+                const t0 = img.style.transform;
+                st.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 4, pointerType: 'mouse', button: 0, buttons: 1, clientX: 400, clientY: 300, bubbles: true }));
+                st.dispatchEvent(new PointerEvent('pointermove', { pointerId: 4, pointerType: 'mouse', buttons: 1, clientX: 440, clientY: 320, bubbles: true }));
+                const t1 = img.style.transform;
+                window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 4, pointerType: 'mouse', button: 0, buttons: 0, bubbles: true }));
+                return t0 !== t1 && !st.classList.contains('is-dragging');
+            }"""
+        )
+        self.assertTrue(pan_ok)
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # Part B.6: > 2 MiB Hex viewer hides weak-validator notice on open, still detects real ETag change on paging.
+        page.locator('.name-link[title="big_3m.bin"]').dblclick()
+        page.wait_for_selector("#preview-open-hex-btn")
+        page.click("#preview-open-hex-btn")
+        page.wait_for_selector(".hex-row")
+        self.assertTrue(page.locator("#preview-notice").is_hidden())
+        page.locator('.hex-toolbar button:has-text("Next")').click()
+        page.wait_for_function("() => (document.querySelector('.hex-range-info')?.textContent || '').includes('00004000')")
+        big_bin.write_bytes(b"Z" * (3 * 1024 * 1024 + 123))
+        page.locator('.hex-toolbar button:has-text("Next")').click()
+        page.wait_for_selector("#preview-notice:not([hidden])")
+        self.assertIn("File changed on disk \u2014 click Reload to refresh.", page.locator("#preview-notice").text_content() or "")
+        page.locator('.hex-toolbar button:has-text("Reload")').click()
+        page.wait_for_selector("#preview-notice[hidden]", state="attached")
+        page.wait_for_function("() => document.querySelector('.hx')?.textContent === '5A'")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # Part B.9: Concise Preview / Editor notices.
+        page.locator('.name-link[title="ext_mod.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        ext_f.write_text("v2-external\n", encoding="utf-8")
+        page.wait_for_selector("#preview-notice:not([hidden])", timeout=5000)
+        self.assertEqual(page.locator("#preview-notice").text_content(), "File was modified externally.")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        page.locator('.name-link[title="hl_a.txt"]').dblclick()
+        page.wait_for_selector("#preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.fill("#preview-editor-textarea", "unlinked\n")
+        page.click("#preview-save-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        self.assertIn("unlink it so other hard links keep the old content.", page.locator("#confirm-message").text_content() or "")
+        page.click("#confirm-cancel-btn")
+        page.wait_for_selector("#confirm-dialog", state="hidden")
+        page.click("#preview-cancel-edit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("#preview-editor-textarea", state="detached")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # In-flight save + clean editor (!isPreviewDirty) close prompt copy.
+        save_hit = threading.Event()
+        save_rel = threading.Event()
+
+        def _hold_save(method, target, req_body, status, resp_body):
+            save_hit.set()
+            save_rel.wait(timeout=10.0)
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/save", hook=_hold_save)
+        try:
+            page.locator('.name-link[title="inflight.txt"]').dblclick()
+            page.wait_for_selector("#preview-edit-btn:not([hidden])")
+            page.click("#preview-edit-btn")
+            page.fill("#preview-editor-textarea", "edited\n")
+            page.keyboard.press("Control+s")
+            self.assertTrue(save_hit.wait(timeout=5.0))
+            page.fill("#preview-editor-textarea", "base\n")
+            page.click("#preview-close-btn")
+            page.wait_for_selector("#confirm-dialog[open]")
+            self.assertEqual(
+                page.locator("#confirm-message").text_content(),
+                'Saving "inflight.txt" is still in progress. Close anyway?',
+            )
+            page.click("#confirm-cancel-btn")
+            save_rel.set()
+            page.wait_for_selector('#toast-container .toast:has-text("Saved \u2014 you have newer unsaved edits")', timeout=5000)
+            self.assertEqual(page.locator("#preview-editor-textarea").input_value(), "base\n")
+        finally:
+            save_rel.set()
+            proxy.clear_rules()
+        page.click("#preview-cancel-edit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("#preview-editor-textarea", state="detached")
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+
+        # 360x640 Dark reduced motion + --read-only parity.
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('.name-link[title="drag_1.png"]').dblclick()
+        mob.wait_for_selector("#preview-dialog[open] #preview-image")
+        self.assertEqual(mob.evaluate("() => document.activeElement?.id"), "preview-dialog")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        ro_page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        ro_page.locator('.name-link[title="note.txt"]').dblclick()
+        ro_page.wait_for_selector("#preview-dialog[open] pre.preview-code")
+        self.assertEqual(ro_page.evaluate("() => document.activeElement?.id"), "preview-dialog")
+        self.assertTrue(ro_page.locator("#preview-edit-btn").is_hidden())
+
+    def test_v233_issue25_diff_change_block_navigation_and_disabled_controls(self) -> None:
+        root = self._make_temp_dir()
+        base_lines = [f"line {i:02d}" for i in range(1, 19)]
+        mod_lines = list(base_lines)
+        mod_lines[2] = "line 03 CHANGED_A"
+        mod_lines[7] = "line 08 CHANGED_B"
+        mod_lines[12] = "line 13 CHANGED_C"
+        (root / "one_hunk_a.txt").write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+        (root / "one_hunk_b.txt").write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
+        (root / "same_a.txt").write_text("identical\ncontent\n", encoding="utf-8")
+        (root / "same_b.txt").write_text("identical\ncontent\n", encoding="utf-8")
+
+        single_a = [f"srow {i:03d}" for i in range(1, 61)]
+        single_b = list(single_a)
+        single_b[44] = "srow 045 SINGLE_EDIT"
+        (root / "single_a.txt").write_text("\n".join(single_a) + "\n", encoding="utf-8")
+        (root / "single_b.txt").write_text("\n".join(single_b) + "\n", encoding="utf-8")
+
+        long_a = [f"row {i:04d}" for i in range(1, 601)]
+        long_b = list(long_a)
+        long_b[4] = "row 0005 EDIT_START"
+        long_b[579] = "row 0580 EDIT_END"
+        (root / "long_a.txt").write_text("\n".join(long_a) + "\n", encoding="utf-8")
+        (root / "long_b.txt").write_text("\n".join(long_b) + "\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Single-hunk multi-edit diff (3 separated edits within 18 lines).
+        page.locator('input[aria-label="Select one_hunk_a.txt"]').click()
+        page.locator('input[aria-label="Select one_hunk_b.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        self.assertEqual(page.locator(".diff-hunk-row").count(), 1)
+        self.assertEqual(page.locator('tr[data-change-block="1"]').count(), 3)
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/3")
+        self.assertFalse(page.locator("#diff-prev-btn").is_disabled())
+        self.assertFalse(page.locator("#diff-next-btn").is_disabled())
+
+        # Step Next across all 3 blocks and wrap back to 1/3; Prev steps backward.
+        for expected_pos in ("1/3", "2/3", "3/3", "1/3"):
+            page.click("#diff-next-btn")
+            self.assertEqual(page.locator("#diff-hunk-pos").text_content(), expected_pos)
+        page.click("#diff-prev-btn")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "3/3")
+        page.click("#diff-prev-btn")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "2/3")
+
+        # Full mode: still 3 change blocks (NOT stuck at 1/1).
+        page.click("#diff-context-btn")
+        page.wait_for_function("() => document.getElementById('diff-context-btn')?.textContent === 'Full'")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.wait_for_selector("#diff-next-btn:not([disabled])")
+        self.assertEqual(page.locator('tr[data-change-block="1"]').count(), 3)
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/3")
+        for expected_pos in ("1/3", "2/3", "3/3"):
+            page.click("#diff-next-btn")
+            self.assertEqual(page.locator("#diff-hunk-pos").text_content(), expected_pos)
+
+        # Unified mode: still 3 change blocks anchored on the first <tr> of each block.
+        page.click("#diff-unified-btn")
+        page.wait_for_selector("#diff-unified-btn.active")
+        self.assertEqual(page.locator('tr[data-change-block="1"]').count(), 3)
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/3")
+        for expected_pos in ("1/3", "2/3", "3/3"):
+            page.click("#diff-next-btn")
+            self.assertEqual(page.locator("#diff-hunk-pos").text_content(), expected_pos)
+
+        # Switch back to Context and verify .patch download keeps @@ header and passes git apply --check.
+        page.click("#diff-context-btn")
+        page.wait_for_function("() => document.getElementById('diff-context-btn')?.textContent === 'Context'")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.wait_for_selector("#diff-next-btn:not([disabled])")
+        page.wait_for_selector("#diff-dl-patch-btn:not([disabled])")
+        with page.expect_download() as dl_info:
+            page.click("#diff-dl-patch-btn")
+        patch_path = Path(self._make_temp_dir()) / "one_hunk.patch"
+        dl_info.value.save_as(str(patch_path))
+        patch_text = patch_path.read_text(encoding="utf-8")
+        self.assertIn("@@ ", patch_text)
+        apply_dir = Path(self._make_temp_dir())
+        (apply_dir / "one_hunk_b.txt").write_bytes((root / "one_hunk_a.txt").read_bytes())
+        chk = subprocess.run(["git", "apply", "--check", "-p1", str(patch_path)], cwd=str(apply_dir), capture_output=True, text=True, check=False)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        page.click("#diff-close-btn")
+        page.wait_for_selector("#diff-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        # 2. Identical files (total === 0): prev/next buttons disabled and label shows 0/0.
+        page.locator('input[aria-label="Select same_a.txt"]').click()
+        page.locator('input[aria-label="Select same_b.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .card-empty")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/0")
+        self.assertTrue(page.locator("#diff-prev-btn").is_disabled())
+        self.assertTrue(page.locator("#diff-next-btn").is_disabled())
+        page.click("#diff-close-btn")
+        page.wait_for_selector("#diff-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        # 2b. Single-change diff in Full mode (total === 1): buttons remain enabled and scroll to the sole block.
+        page.locator('input[aria-label="Select single_a.txt"]').click()
+        page.locator('input[aria-label="Select single_b.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.click("#diff-context-btn")
+        page.wait_for_function("() => document.getElementById('diff-context-btn')?.textContent === 'Full'")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.wait_for_selector("#diff-next-btn:not([disabled])")
+        self.assertEqual(page.locator('tr[data-change-block="1"]').count(), 1)
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/1")
+        self.assertFalse(page.locator("#diff-prev-btn").is_disabled())
+        self.assertFalse(page.locator("#diff-next-btn").is_disabled())
+        page.click("#diff-next-btn")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "1/1")
+        self.assertGreater(page.evaluate("() => document.getElementById('diff-body').scrollTop"), 0)
+        page.click("#diff-next-btn")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "1/1")
+        page.click("#diff-context-btn")
+        page.wait_for_function("() => document.getElementById('diff-context-btn')?.textContent === 'Context'")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.wait_for_selector("#diff-next-btn:not([disabled])")
+        page.click("#diff-close-btn")
+        page.wait_for_selector("#diff-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        # 3. Progressive > 500 rows in Full mode: jumping to block 2 auto-renders remaining rows.
+        page.locator('input[aria-label="Select long_a.txt"]').click()
+        page.locator('input[aria-label="Select long_b.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.click("#diff-context-btn")
+        page.wait_for_function("() => document.getElementById('diff-context-btn')?.textContent === 'Full'")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.wait_for_selector("#diff-next-btn:not([disabled])")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/2")
+        self.assertEqual(page.locator('tr[data-change-block="1"]').count(), 1)
+        page.click("#diff-next-btn")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "1/2")
+        page.click("#diff-next-btn")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "2/2")
+        self.assertEqual(page.locator('tr[data-change-block="1"]').count(), 2)
+        page.click("#diff-close-btn")
+        page.wait_for_selector("#diff-dialog", state="hidden")
+
+        # 4. 360x640 Dark mobile reduced motion + --read-only: auto-Unified, 3 navigable blocks, zero overflow.
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        mob = self._open_page(viewport=(360, 640), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.locator('input[aria-label="Select one_hunk_a.txt"]').click()
+        mob.locator('input[aria-label="Select one_hunk_b.txt"]').click()
+        mob.click("#bulk-diff-btn")
+        mob.wait_for_selector("#diff-dialog[open] .diff-table")
+        self.assertTrue(mob.locator("#diff-unified-btn").evaluate("el => el.classList.contains('active')"))
+        self.assertEqual(mob.locator('tr[data-change-block="1"]').count(), 3)
+        mob.click("#diff-next-btn")
+        self.assertEqual(mob.locator("#diff-hunk-pos").text_content(), "1/3")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        self.assertLessEqual(mob.evaluate("() => { const d = document.getElementById('diff-dialog'); return d.scrollWidth - d.clientWidth; }"), 1)
+
+    def test_v233_issue25_diff_loading_and_error_navigation_guard(self) -> None:
+        root = self._make_temp_dir()
+        lines_a = [f"line {i:03d}" for i in range(1, 61)]
+        lines_b3 = list(lines_a)
+        lines_b3[4] = "line 005 CHANGED"
+        lines_b3[29] = "line 030 CHANGED"
+        lines_b3[54] = "line 055 CHANGED"
+        lines_b1 = list(lines_a)
+        lines_b1[30] = "line 031 CHANGED"
+        (root / "da.txt").write_text("\n".join(lines_a) + "\n", encoding="utf-8")
+        (root / "db3.txt").write_text("\n".join(lines_b3) + "\n", encoding="utf-8")
+        (root / "db1.txt").write_text("\n".join(lines_b1) + "\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_http_error_statuses=(404,))
+        self.addCleanup(lambda: page.unroute_all(behavior="ignoreErrors"))
+        page.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Check A: Loading-state '[' / ']' guard while switching Context -> Full.
+        page.locator('input[aria-label="Select da.txt"]').click()
+        page.locator('input[aria-label="Select db3.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.wait_for_function("() => document.getElementById('diff-hunk-pos')?.textContent === '0/3'")
+        page.keyboard.press("]")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "1/3")
+
+        held_routes: list = []
+
+        def _hold_full(route) -> None:
+            if "context=-1" in route.request.url:
+                held_routes.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/_tfb/api/diff*", _hold_full)
+        try:
+            page.click("#diff-context-btn")
+            page.wait_for_selector("#diff-next-btn[disabled]")
+            self.assertFalse(page.locator("#diff-toolbar").is_hidden())
+            self.assertTrue(page.locator("#diff-prev-btn").is_disabled())
+            self.assertTrue(page.locator("#diff-next-btn").is_disabled())
+            page.keyboard.press("]")
+            pos_after_next = page.locator("#diff-hunk-pos").text_content()
+            page.keyboard.press("[")
+            pos_after_prev = page.locator("#diff-hunk-pos").text_content()
+            self.assertEqual(pos_after_next, "1/3", "']' must not advance stale diff blocks while loading")
+            self.assertEqual(pos_after_prev, "1/3", "'[' must not step stale diff blocks while loading")
+        finally:
+            for route in held_routes:
+                route.continue_()
+            held_routes.clear()
+            page.unroute("**/_tfb/api/diff*", _hold_full)
+        page.wait_for_selector("#diff-next-btn:not([disabled])")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/3")
+
+        # Check B: 404 error-state cleanup resets changedHunks/activeHunkIdx and blocks '[' / ']'.
+        page.click("#diff-close-btn")
+        page.wait_for_selector("#diff-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+        page.locator('input[aria-label="Select da.txt"]').click()
+        page.locator('input[aria-label="Select db1.txt"]').click()
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-table")
+        page.wait_for_function("() => document.getElementById('diff-hunk-pos')?.textContent === '0/1'")
+        page.click("#diff-next-btn")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "1/1")
+
+        (root / "db1.txt").unlink()
+        page.click("#diff-reload-btn")
+        page.wait_for_selector("#diff-toolbar[hidden]", state="attached")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/0")
+        self.assertTrue(page.locator("#diff-prev-btn").is_disabled())
+        self.assertTrue(page.locator("#diff-next-btn").is_disabled())
+        page.keyboard.press("]")
+        self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/0")
+
+        # Check C: Close cleanup prevents stale changedHunks from surviving into the next openDiff().
+        page.click("#diff-close-btn")
+        page.wait_for_selector("#diff-dialog", state="hidden")
+        page.click("#bulk-clear-btn")
+
+        held_init: list = []
+
+        def _hold_init(route) -> None:
+            held_init.append(route)
+
+        page.route("**/_tfb/api/diff*", _hold_init)
+        try:
+            page.locator('input[aria-label="Select da.txt"]').click()
+            page.locator('input[aria-label="Select db3.txt"]').click()
+            page.click("#bulk-diff-btn")
+            page.wait_for_selector("#diff-dialog[open]")
+            self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/0")
+            page.keyboard.press("]")
+            self.assertEqual(page.locator("#diff-hunk-pos").text_content(), "0/0")
+        finally:
+            for route in held_init:
+                route.continue_()
+            held_init.clear()
+            page.unroute("**/_tfb/api/diff*", _hold_init)
+        page.wait_for_function("() => document.getElementById('diff-hunk-pos')?.textContent === '0/3'")
+
 

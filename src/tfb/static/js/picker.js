@@ -460,21 +460,37 @@ async function submitPicker() {
             }
             const code = err && err.data && err.data.code;
             const stillLeft = pickerState.paths.some((p) => !doneSet.has(p));
+            let canceled = false;
             if (stillLeft && op === "move" && !extraFlags.force && _isForceableConflict(err)) {
-                if (await _confirmForceAction("Move", false)) {
+                const leftItems = pickerState.items.filter((it) => it && !doneSet.has(it.path));
+                const remName = leftItems.length === 1 ? (leftItems[0].name || "") : "";
+                if (await _confirmForceAction("Move", false, remName)) {
                     extraFlags.force = true;
                     continue;
                 }
+                canceled = true;
             } else if (stillLeft && err && err.status === 409 && code === "secondary_data_unsupported" && !extraFlags.ignore_secondary_data) {
                 if (await _confirmIgnoreSecondaryData(verb, err)) {
                     extraFlags.ignore_secondary_data = true;
                     continue;
                 }
+                canceled = true;
             } else if (stillLeft && op === "move" && err && err.status === 409 && code === "hard_link_cross_volume_unsupported" && !extraFlags.break_hard_links) {
                 if (await _confirmBreakCrossVolumeHardLinks(err)) {
                     extraFlags.break_hard_links = true;
                     continue;
                 }
+                canceled = true;
+            }
+            if (canceled) {
+                pickerState.submitting = false;
+                el.pickerDialog.close();
+                const pastLower = op === "move" ? "moved" : "copied";
+                toast(doneSet.size > 0 ? `${doneSet.size} ${pastLower}; remaining canceled` : `${verb} canceled`);
+                if (doneSet.size > 0 || (err && err.status === 409 && code === "conflict")) {
+                    await loadDirectory(state.currentPath, { preserveScroll: true });
+                }
+                return;
             }
             pickerState.submitting = false;
             const errMsg = formatApiError(err, "Operation failed");
@@ -507,29 +523,14 @@ async function moveOrCopyEntries(paths, op, pinnedOverride = null) {
             if (frozen) overrideMap.set(frozen.path, frozen);
         }
     }
-    const rawItems = [];
+    const pinnedItems = [];
     for (const p of paths) {
         const pinned = overrideMap.get(p) || resolvePinnedEntry(p);
         if (!pinned) {
             toast("Selection is no longer valid; refresh and reselect.", "error");
             return;
         }
-        rawItems.push(pinned);
-    }
-    const pinnedItems = [];
-    const verifiedCoarse = [];
-    try {
-        for (const it of rawItems) {
-            const verified = await _verifyCoarseFileContinuity(it);
-            if (verified.verifiedCoarse) verifiedCoarse.push(verified);
-            pinnedItems.push(verified.rev && verified.rev !== it.rev ? Object.freeze({ ...it, rev: verified.rev }) : it);
-        }
-    } catch (err) {
-        toast(formatApiError(err, "Failed to verify selection"), "error");
-        if (err && err.status === 409) {
-            await loadDirectory(state.currentPath, { preserveScroll: true });
-        }
-        return;
+        pinnedItems.push(pinned);
     }
     const verb = op === "move" ? "Move" : "Copy";
     pickerState.mode = "folder";
@@ -559,11 +560,6 @@ async function moveOrCopyEntries(paths, op, pinnedOverride = null) {
     if (hiddenCount > 0) namesPreview += ` (${hiddenCount} hidden by filter)`;
     el.pickerSubtitle.textContent = namesPreview;
     el.pickerSubtitle.title = namesPreview;
-    const coarseNote = formatCoarseVerificationNotice(verifiedCoarse);
-    if (el.pickerNotice) {
-        el.pickerNotice.textContent = coarseNote;
-        el.pickerNotice.hidden = !coarseNote;
-    }
     el.pickerMkdirBtn.hidden = false;
     hidePickerMkdir();
     exitPickerPathEdit();
@@ -596,10 +592,6 @@ function pickFileForDiff(baseEntry) {
         el.pickerTitle.textContent = "Compare with...";
         el.pickerSubtitle.textContent = baseEntry.name;
         el.pickerSubtitle.title = baseEntry.path;
-        if (el.pickerNotice) {
-            el.pickerNotice.textContent = "";
-            el.pickerNotice.hidden = true;
-        }
         el.pickerMkdirBtn.hidden = true;
         hidePickerMkdir();
         exitPickerPathEdit();

@@ -232,6 +232,9 @@ function openDialog(dialog) {
     if (idx >= 0) openModalStack.splice(idx, 1);
     openModalStack.push(dialog);
     if (!dialog.open) dialog.showModal();
+    if (dialog.hasAttribute("tabindex")) {
+        dialog.focus({ preventScroll: true });
+    }
     syncToastHost();
 }
 
