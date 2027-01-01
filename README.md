@@ -39,17 +39,58 @@ python3 file_browser.py
 
 Every view below is served directly out of the standalone `file_browser.py` bundle with zero external assets or CDN calls.
 
-| Card Mode with Thumbnails & Snippets | Online Split & Unified File Diff |
-| :---: | :---: |
-| ![Google Drive-style Card view showing embedded EXIF thumbnails, transparent PNG checkerboard grid, and text snippets](docs/screenshots/card-view.png)<br><sub>Embedded EXIF IFD1 thumbnails, transparency grid for PNG/alpha images, lazy text snippets, and unified sort controls.</sub> | ![Online Split File Diff modal comparing dev and prod JSON configs with word-level highlights, diffstat, and minimap](docs/screenshots/diff-modal.png)<br><sub>Pure-stdlib `difflib` comparison with word-level marks, `+`/`-` diffstat, expandable context, clickable minimap, and lossless `.patch` export.</sub> |
-
-| Image Viewer Pro & EXIF Drawer | Revision-Pinned Hex Viewer |
-| :---: | :---: |
-| ![Dark-mode Image Viewer Pro with alpine sunrise image, gallery counter, and full 5-group EXIF metadata drawer](docs/screenshots/preview-exif.png)<br><sub>Smooth zoom/pan, circular Gallery navigation (`←`/`→`), fullscreen (`f`), and lazy pure-stdlib EXIF/GPS drawer (`i`).</sub> | ![Dark-mode 16 KiB Range-paginated Hex viewer highlighting TFB_TELEMETRY_V2 across Hex and ASCII columns](docs/screenshots/hex-view.png)<br><sub>Opt-in `xxd` 8+8 layout over `16 KB` HTTP `Range` pages with synced Hex/ASCII selection, `Go to offset`, and `ETag` revision pinning.</sub> |
-
-| Multi-Select Bulk Bar & Context Menu | Dark Theme & Scroll-Overflow Cues |
-| :---: | :---: |
-| ![Multi-select bulk action bar with Diff button and opaque bulk right-click context menu](docs/screenshots/bulk-and-actions.png)<br><sub>Zero-shift bulk bar with smart `Download`/`ZIP`, 2-file `Diff`, Move/Copy picker trigger, and context-aware right-click menus.</sub> | ![Dark theme table view showing vertical scroll-overflow edge fade shadows and footer range](docs/screenshots/dark-mode.png)<br><sub>OS-aware Light/Dark themes with zero-FOUC persistence, thin scrollbars, edge fade indicators, and `Showing X–Y of N items`.</sub> |
+<table>
+  <tbody>
+    <tr>
+      <th width="50%" align="center">Card Mode with Thumbnails &amp; Snippets</th>
+      <th width="50%" align="center">Online Split &amp; Unified File Diff</th>
+    </tr>
+    <tr>
+      <td width="50%" align="center" valign="top">
+        <img src="docs/screenshots/card-view.png" alt="Google Drive-style Card view showing embedded EXIF thumbnails, transparent PNG checkerboard grid, and text snippets" width="100%">
+        <br>
+        <sub>Embedded EXIF IFD1 thumbnails, transparency grid for PNG/alpha images, lazy text snippets, and unified sort controls.</sub>
+      </td>
+      <td width="50%" align="center" valign="top">
+        <img src="docs/screenshots/diff-modal.png" alt="Online Split File Diff modal comparing dev and prod JSON configs with word-level highlights, diffstat, and minimap" width="100%">
+        <br>
+        <sub>Pure-stdlib <code>difflib</code> comparison with word-level marks, <code>+</code>/<code>-</code> diffstat, expandable context, clickable minimap, and lossless <code>.patch</code> export.</sub>
+      </td>
+    </tr>
+    <tr>
+      <th width="50%" align="center">Image Viewer Pro &amp; EXIF Drawer</th>
+      <th width="50%" align="center">Revision-Pinned Hex Viewer</th>
+    </tr>
+    <tr>
+      <td width="50%" align="center" valign="top">
+        <img src="docs/screenshots/preview-exif.png" alt="Dark-mode Image Viewer Pro with alpine sunrise image, gallery counter, and full 5-group EXIF metadata drawer" width="100%">
+        <br>
+        <sub>Smooth zoom/pan, circular Gallery navigation (<code>←</code>/<code>→</code>), fullscreen (<code>f</code>), and lazy pure-stdlib EXIF/GPS drawer (<code>i</code>).</sub>
+      </td>
+      <td width="50%" align="center" valign="top">
+        <img src="docs/screenshots/hex-view.png" alt="Dark-mode 16 KiB Range-paginated Hex viewer highlighting TFB_TELEMETRY_V2 across Hex and ASCII columns" width="100%">
+        <br>
+        <sub>Opt-in <code>xxd</code> 8+8 layout over <code>16 KB</code> HTTP <code>Range</code> pages with synced Hex/ASCII selection, <code>Go to offset</code>, and <code>ETag</code> revision pinning.</sub>
+      </td>
+    </tr>
+    <tr>
+      <th width="50%" align="center">Multi-Select Bulk Bar &amp; Context Menu</th>
+      <th width="50%" align="center">Dark Theme &amp; Scroll-Overflow Cues</th>
+    </tr>
+    <tr>
+      <td width="50%" align="center" valign="top">
+        <img src="docs/screenshots/bulk-and-actions.png" alt="Multi-select bulk action bar with Diff button and opaque bulk right-click context menu" width="100%">
+        <br>
+        <sub>Zero-shift bulk bar with smart <code>Download</code>/<code>ZIP</code>, 2-file <code>Diff</code>, Move/Copy picker trigger, and context-aware right-click menus.</sub>
+      </td>
+      <td width="50%" align="center" valign="top">
+        <img src="docs/screenshots/dark-mode.png" alt="Dark theme table view showing vertical scroll-overflow edge fade shadows and footer range" width="100%">
+        <br>
+        <sub>OS-aware Light/Dark themes with zero-FOUC persistence, thin scrollbars, edge fade indicators, and <code>Showing X–Y of N items</code>.</sub>
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 <details>
 <summary><strong>Keyboard Shortcuts Reference</strong> (press <code>?</code> in the UI)</summary>
