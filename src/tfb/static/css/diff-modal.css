@@ -338,6 +338,7 @@ col.diff-meta-col-prop { width: 124px; }
 }
 
 @media (max-width: 480px) {
+    .toolbar-left { gap: 6px; }
     #filter-input { width: 140px; }
     .dropdown-prefix { display: none; }
     .sort-dir-label { display: none; }
