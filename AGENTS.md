@@ -66,7 +66,7 @@ Before running `git commit` in a fresh environment or session:
   - **Governance Mode (`dev`, isolated commit):** `scripts/**`, `package*.json`, `.gitignore`, `.agents/**`, `.github/**`, `**/AGENTS.md`, `budgets.json`, `waivers.json`, and uncatalogued paths — never mix with runtime `src/tfb/` edits in one commit.
 - **Merge-Commit-only (`--no-ff`) PRs** for `test -> dev` and `dev -> main`. Always push `origin/dev` **before** pushing `test`.
 - **Mandatory user confirmation:** Obtain explicit user approval before every `git commit`, `git push`, branch merge, PR creation/merge, or release tag.
-- **Version release sync:** On every release, synchronize `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` version docstring, rebuilt `file_browser.py`, all 4 `docs/screenshots/*.png` (regenerated via `scripts/generate_screenshots.py` against the rebuilt bundle), `CHANGELOG.md`, `README.md`, `docs/design.md`, and the active upgrade plan — zero `tests/` edits on `dev` once version-decoupled.
+- **Version release sync:** On every release, synchronize `VERSION`, `src/tfb/config.py`, `src/tfb/http_handler.py` version docstring, rebuilt `file_browser.py`, all `docs/screenshots/*.png` (regenerated via `scripts/generate_screenshots.py` against the rebuilt bundle), `CHANGELOG.md`, `README.md`, `docs/design.md`, and the active upgrade plan — zero `tests/` edits on `dev` once version-decoupled.
 - **Canonical lifecycle naming (`v2.2.5+`):** Use `Prep-A/B` -> `Wave 1a/1b...` -> `Release-A/B/C` (retiring legacy `Phase` numbering) per [docs/architecture/dev-test-workflow.md](docs/architecture/dev-test-workflow.md).
 
 ## Verification & Testing Gate (Mandatory)

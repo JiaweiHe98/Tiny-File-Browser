@@ -19,7 +19,7 @@ Structured release checklist enforcing zero `tests/` edits on `dev`, SHA-bound f
    python3 -BP scripts/build.py
    python3 -BP scripts/build.py --check --stats
    ```
-4. Regenerate all 4 `1280×800` screenshots against the rebuilt bundle (without editing `scripts/`):
+4. Regenerate all 8 `1280×800` screenshots against the rebuilt bundle (without editing `scripts/`):
    ```bash
    python3 -BP scripts/generate_screenshots.py
    ```
