@@ -50,6 +50,11 @@
     left: auto;
     right: 0;
 }
+#sort-panel .menu-item {
+    padding: 6px 8px;
+    font-size: 12px;
+    gap: 6px;
+}
 .sort-dir-btn {
     display: inline-flex;
     align-items: center;
