@@ -6,7 +6,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding-right: 10px;
+    padding-right: 14px;
     background: var(--surface-soft);
     border-bottom: 1px solid var(--line);
     user-select: none;
@@ -30,6 +30,7 @@
     accent-color: var(--accent);
 }
 .sort-control-group {
+    margin-left: auto;
     display: inline-flex;
     align-items: stretch;
     height: 28px;
@@ -39,9 +40,15 @@
 }
 .sort-control-group .dropdown-trigger {
     height: 100%;
+    padding: 0 9px;
+    font-size: 12px;
     border: 0;
     border-radius: 7px 0 0 7px;
     background: transparent;
+}
+#sort-panel {
+    left: auto;
+    right: 0;
 }
 .sort-dir-btn {
     display: inline-flex;
