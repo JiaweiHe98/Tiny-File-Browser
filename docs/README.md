@@ -55,14 +55,18 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 
 ## 4. UI Screenshots (`docs/screenshots/`)
 
-All 4 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated against the rebuilt bundle on every version bump:
+All 8 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated deterministically against the rebuilt bundle on every version bump:
 
 | Screenshot | Captures |
 | :--- | :--- |
-| [screenshots/main-view.png](screenshots/main-view.png) | Main interface, unified address bar, `#view-toggle`, and custom dropdown |
-| [screenshots/bulk-and-actions.png](screenshots/bulk-and-actions.png) | Multi-select bulk action bar with `Diff` and smart right-click context menu |
+| [screenshots/main-view.png](screenshots/main-view.png) | Clean hero List view with unified address bar, `#view-toggle`, live sync, and disk footer |
+| [screenshots/card-view.png](screenshots/card-view.png) | Google Drive-style Card view with EXIF IFD1 thumbnails, transparent PNG grid, and text snippets |
+| [screenshots/bulk-and-actions.png](screenshots/bulk-and-actions.png) | Multi-select bulk action bar with `Diff` and settled opaque right-click context menu |
+| [screenshots/diff-modal.png](screenshots/diff-modal.png) | Online Split File Diff with word-level highlights, diffstat bar, expandable context, and minimap |
+| [screenshots/preview-exif.png](screenshots/preview-exif.png) | Dark-mode Image Viewer Pro with gallery counter and full 5-group EXIF metadata drawer |
+| [screenshots/hex-view.png](screenshots/hex-view.png) | Dark-mode revision-pinned 16 KiB Range-paginated Hex viewer with synced byte selection |
+| [screenshots/dark-mode.png](screenshots/dark-mode.png) | Dark theme and table scroll-overflow fade cues (`Showing X–Y of N items`) |
 | [screenshots/shortcuts-modal.png](screenshots/shortcuts-modal.png) | Keyboard shortcuts modal (`?`) |
-| [screenshots/dark-mode.png](screenshots/dark-mode.png) | Dark theme and table scroll-overflow cues |
 
 ---
 

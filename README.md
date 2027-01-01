@@ -1,76 +1,87 @@
 # Tiny File Browser
 
-**Tiny File Browser (`v2.3.3`)** is a zero-runtime-dependency, single-file Python 3 web file manager built exclusively on the Python standard library at runtime. Use it for quick local directory browsing or to replace slow, awkward SFTP workflows on remote Python-equipped machines over trusted VPN tunnels (such as **WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
+**A single-file, zero-runtime-dependency Python 3 web file manager** built exclusively on the standard library. Browse local directories instantly or replace slow SFTP workflows over trusted VPN/SSH tunnels (**WireGuard**, **Tailscale**, or **SSH port forwarding**) with fast plain HTTP/1.1 transfers.
 
-[Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [CLI Arguments](#cli-arguments) · [Common Usage Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
+**`v2.3.3`** · Single file (`~512.4 KiB` / `~148.2 KiB` gzipped) · Zero runtime deps · `~64.6 KiB` cold SPA load · Python 3 stdlib
 
-## Screenshots
+[Quick Start](#quick-start) · [Screenshots](#screenshots) · [Highlights](#highlights) · [CLI Arguments](#cli-arguments) · [Recipes](#common-usage-recipes) · [Development](#development-building--testing) · [Documentation](#documentation)
 
-### Main Interface, Unified Address Bar & View Switcher
-Navigate effortlessly with the unified directory address bar (crisp SVG up-one-folder button, `root_name` breadcrumb hierarchy, automatic `···` overflow dropdown for deep paths, one-click Copy Path, and click/`Ctrl+L` path jump), switch between **List** and Google Drive-style **Card** views (`#view-toggle` beside `ZIP`, `v` shortcut), drag local files or in-UI items directly onto folders/breadcrumbs, toggle conflict policy (`Rename` / `Overwrite` / `Skip`) via custom dropdowns, filter or search recursively, and monitor live WebSocket + kernel filesystem sync and remote disk usage.
-
-![Main file browser view with unified address bar, view toggle, and custom dropdown](docs/screenshots/main-view.png)
-
-### Multi-Select Bulk Actions, Diff & Context Menu
-Select individual items, ranges (`Shift+Click`), or Card Mode blank-space Marquee boxes using the zero-shift bulk header bar (with indeterminate Select All, honest mixed counts, smart `Download` vs `Download ZIP`, 2-file `Diff`, and zero-jump Move/Copy picker), toggle per-row `···` menus, or right-click rows, cards, or blank canvas for smart single/bulk/canvas context menus (`Compare files (Diff)`, `Compare with...`, `Download ZIP`, `Move to...`, `Copy to...`, `Delete`).
-
-![Multi-select bulk action bar with Diff and smart bulk right-click context menu](docs/screenshots/bulk-and-actions.png)
-
-### Keyboard-First Navigation
-Built-in shortcuts (`?`), view toggle (`v`), open focused or selected item (`Enter`), select all (`Ctrl+A`), path jump (`Ctrl+L`), save editor (`Ctrl+S`), clipboard paste upload (`Ctrl+V`), fullscreen preview/diff toggle (`f`), Gallery arrows (`← / →`), Diff change jumps (`[ / ]`), and an in-browser preview/editor/hex/diff modal suite.
-
-![Keyboard shortcuts modal](docs/screenshots/shortcuts-modal.png)
-
-### Dark Theme & Scroll-Overflow Cues
-Toggle between Light and Dark themes anytime with the header Sun/Moon button (`#theme-btn`, defaulting to OS preference with zero-FOUC persistence), and spot off-screen entries effortlessly via edge fade shadows, thin rounded scrollbars, and `Showing X–Y of N` footer ranges.
-
-![Dark theme and table scroll-overflow cues](docs/screenshots/dark-mode.png)
-
----
-
-## Highlights
-
-- **Zero runtime dependencies & fast one-liner launch:** Stream `file_browser.py` (`~512.4 KiB` on disk, `~148.2 KiB` with `curl --compressed`) directly into `python3 -` or run a local copy—nothing to install on the host.
-- **Fast cold & warm SPA startup:** Build-time `esbuild`-compiled, pre-gzipped frontend shell (`~64.6 KiB` cold load, `0 B` `304 Not Modified` warm reload), single-request `?include_info=1` bootstrap (2 RTTs, zero eager EXIF/thumb/snippet/diff fetches), dynamic gzip for JSON responses `>= 1 KB`, and `TCP_NODELAY`.
-- **WireGuard / VPN ergonomics:** Bind directly by network interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6 (`::1`, `fd00::/8`), with automatic free-port fallback (`8000`–`8020` → ephemeral) and optional `--idle-timeout`.
-- **Coherent resumable HTTP/1.1 transfers:** Full `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, `416`, `ETag`/`304`, strong `If-Match` (`412`), `If-Range`, and POSIX zero-copy `os.sendfile()` (only for `> 64 MiB` quiescent fine-volume full downloads); `<= 2 MiB` responses serve verified RAM snapshots, size-unbounded two-pass open-fd coherence guards coarse-volume, `< 5 s` recent, and `<= 64 MiB` downloads plus `O(send_len)` `Range` slices (aborting short of `Content-Length` on drift while preserving open-fd delivery on atomic pathname replacement), and `Copy curl command` emits a non-clobbering `mktemp` transfer with `ln`+`rm` or guarded `mv -n` fallback.
-- **Zero-temp-disk fail-loud streaming archives with smart naming:** Preflight readability and refuse POSIX special files (`403 unsupported_archive_member`), preserve empty dirs after filtering, and stream any folder or multi-selection as `.zip` (`ZIP_STORED` default or `ZIP_DEFLATED`) or `.tar`/`.tar.gz` without temp disk usage (size-unbounded two-pass per-member checks for coarse-volume, `< 5 s` recent, and `<= 64 MiB` members abort cleanly without closing CD/EOF/chunk terminators on drift), using descriptive `<context>_<items>_<YYYYMMDD-HHMM>` filenames and dual `Content-Disposition` headers.
-- **Google Drive-style Drag & Drop & zero-jump Move/Copy picker:** Non-occluding dashed drop frame and floating `#drop-pill` supporting targeted external uploads and in-UI Move (dimmed source) / live `Alt`-Copy across folder rows, cards, breadcrumbs, and `#back-btn`, paired with fixed-height `<dialog id="picker-dialog">` (`mode: "folder" | "file"`, `+ New folder`, `Ctrl+L`, independent case-folding and Unicode-normalization collision checks). Backed by unified `StagingScope` (`parent_fd`, `dir_fd` cleanup with `0555` `fchmod`, permanent orphan quarantine), destination `dir_id` binding (`expected_dest_id`), cross-platform atomic no-clobber (`renameat2` / `renameatx_np` / `os.link` with `409 no_clobber_unsupported` refusal), verified coherent Copy, uniform root/nested/empty directory & file secondary-data read-back preservation with Darwin AppleDouble companion reconciliation, `BatchInodeTracker` same-volume hard-link tracking, cross-volume hard-link preservation or preflight refusal (`409 hard_link_cross_volume_unsupported`), and `verify_published_dest_intact()` `rmdir`-only `EXDEV` Move (`409 partial_source_retained`).
-- **List & Card Modes with two-state interaction:** Switch via `#view-toggle` (white inactive vs soft light-blue active tint in Day/Dark themes) or `v` between table and Google Drive-style `Folders` + `Files` Card grids (joined `Sort: Name ▾ | ↑ Asc` control, `360px` 2-col mobile), with lazy pure-stdlib EXIF IFD1 thumbnails (`GET /_tfb/api/thumb`) + `?snippet=1` text previews, smart `cover`/`contain` + `.has-grid`, single-click `.focused` highlight when unselected and click-to-toggle Selection Mode once entered (auto-exiting at `0` selected, document-level blank-click clear, capture-phase menu dismissal, `dblclick` open, touch single-tap fallback when unselected), mouse-only blank-space Marquee selection, blank-canvas context menus, Card Mode `Showing X–Y of N items` footer range, immutable pinned selection (`resolvePinnedEntry()`) auto-deselecting changed items on refresh/search/sync/`409`/upload-Overwrite with explicit notices, named bulk prompts, and smart single-file `#bulk-bar` direct `Download`.
-- **Fullscreen preview, Image Viewer Pro, Gallery & revision-pinned Hex Mode:** Viewport-filling modal fullscreen (`f`, 2-stage `Escape`), floating zero-shift `#preview-sha-bar` (unconditional 2-pass `/_tfb/api/checksum` with continuity guards), smooth `deltaMode`-normalized trackpad/pinch zoom (`gesture*` guarded), circular Image Gallery (`←`/`→`, swipe, preserved fullscreen/EXIF), lazy pure-stdlib EXIF drawer (`i`) with optional persistent `Pin` and auto-widening preview modal, smart text/binary detection (`.pem`/`.crt`/`.key`/`.pub` & unknown text files open directly as text), and strictly opt-in `16 KB` Range-paginated Hex Mode (`#preview-binary-card`, `xxd` 8+8 layout, 53-bit dynamic-width offsets, `BigInt`-validated `Go to offset`, strong `If-Match`/`ETag` pinning with `Reload`, synced hover, `Copy Hex`, `Text ↔ Hex` / `Image ↔ Hex`).
-- **Online File Diff & conflict-safe Text Editor:** Pure-stdlib `difflib` diff engine (`GET /_tfb/api/diff`) with 2-pass open-fd coherence, truthful whole-file verdicts, strict `\r\n`/`\n`/`\r` line splitting preserving `U+2028`/`U+2029`/`NEL`/`FF`, bare `CR` & `lossy_decode` detection, unified modal header (`Swap A↔B`/`↻ Reload` + inline verdict pills), grouped Split/Unified views (`[A]`/`[B]` badges, `2px` center divider), 2-layer red/green + Unicode code-point word marks, 5-block diffstat summary, CRLF/LF & BOM notices, 3-tier large-file defense (revision-pinned expandable gaps returning `409 file_changed`, Head/Tail `1 MB` bounded diff + SHA-256, `500`-row progressive render), single-side copy guard, clickable minimap, strictly gated lossless `.patch` copy/download (`trailing_nl_hunk`, per-side EOLs, `\ No newline at end of file`), unified 3-column non-text `.diff-meta-table`, and live WebSocket stale banner. Text Edit Mode loads complete UTF-8 files up to `2 MiB` (`?mode=edit`), refuses edits through leaf symlinks, requires strict 7-colon content `rev` tokens with `fcntl.flock` + final pre-replace re-verification, runs an explicit `editorPhase` FSM (`viewing | editing | saving | conflict | reloading`) with monotonic `editorDraftEpoch` locking the editor during reloads, freezes immutable queued save snapshots, keeps drafts open on failed conflict reload, isolates Discard during in-flight saves, and adds `Cancel`, `Unsaved` badge, `Ctrl+S`/`Cmd+S`, and 3-way confirmation guards.
-- **Safe atomic uploads & collapsible dock:** Bottom-right floating upload dock (shared with stacked toasts, collapsible tray, minimize-on-close while active, serialized FIFO multi-batch queue, speed, ETA, cancel button, persistent conflict policy with visible `Overwrite` secondary-data notice, destination-bound `X-TFB-Dest-Id`, empty-folder creation with honest partial `dir_results` reporting, complete multipart per-part `results`/`failed`/`submitted_count` accounting, post-send ACK-loss / malformed-`2xx` `outcome_unknown` reconciliation, strict POSIX `/` paths rejecting `\` and padded segment whitespace with `400`, and `Ctrl+V` clipboard upload). Interrupted uploads clean up inode-verified sibling `.tfb-tmp-*` files via `dir_fd` (refreshing renumbered staging inodes on macOS FSKit `exfat`) and isolate unrecovered orphans.
-- **Symlink-safe, precondition-locked & plain-HTTP hardened:** Mutating writes enforce strict `428`/`409` revision/type/destination preconditions (metadata-mismatch-first precedence, continuity-verified SHA-256 disclosure for coarse `> 2 MiB` files, and `409 active_upload_in_parent` / `409 active_operation_in_parent` ancestor guards), `O_NOFOLLOW` + ancestor `(st_dev, st_ino)` checks, and atomic no-clobber publication; recursive folder-delete scope is disclosed explicitly in the confirmation modal; deleting or renaming a symlink touches only the symlink itself; broken and outside-root symlinks render safely without leaking metadata; mutating `POST` endpoints enforce `Origin`/`Sec-Fetch-Site` CSRF checks, optional `--read-only`, and optional `--token auto` one-click URL login (guarding `/exif`, `/thumb`, `/diff`, and `?snippet=1`).
-- **Live browser + external FS sync:** Scoped RFC 6455 WebSocket hub paired with an on-demand ref-counted `DirectoryWatcher` (Linux `inotify` via stdlib `ctypes` + `1.5s` polling fallback; 0 idle watches/CPU, registered-only staging ignore, race-free self-change suppression, `>2,000`-entry `inotify` edit forwarding and polling `freshness: "uncertain"` status badges, and deleted-folder recovery).
+![Tiny File Browser main list view with unified address bar, view toggle, live sync, and disk usage footer](docs/screenshots/main-view.png)
 
 ---
 
 ## Quick Start
 
-Both launch methods below accept the exact same [CLI arguments](#cli-arguments) and work identically for local, SSH, and VPN runs. With no flags, the server serves the current directory on `http://127.0.0.1:8000/` (falling back to the next free port if `8000` is busy).
+Serve the current directory on `http://127.0.0.1:8000/` with nothing to install (auto-falls back to the next free port if `8000` is busy):
 
-### 1. Run Directly from GitHub (Zero Install)
-
-Stream `file_browser.py` straight into `python3 -` without saving anything to disk:
+### Run Directly from GitHub (Zero Install)
 
 ```bash
 curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 -
 ```
 
-Append any CLI options right after `python3 -`:
+Pass any [CLI arguments](#cli-arguments) right after `python3 -`:
 
 ```bash
 curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" | python3 - --root "$PWD" --read-only
 ```
 
-### 2. Download Once & Run from a Local File
-
-Save a reusable copy locally (or use `file_browser.py` from a cloned repo):
+### Download Once & Run Locally
 
 ```bash
 curl --compressed -fsSL "https://raw.githubusercontent.com/JiaweiHe98/Tiny-File-Browser/refs/heads/main/file_browser.py" -o file_browser.py
 python3 file_browser.py
 ```
+
+---
+
+## Screenshots
+
+Every view below is served directly out of the standalone `file_browser.py` bundle with zero external assets or CDN calls.
+
+| Card Mode with Thumbnails & Snippets | Online Split & Unified File Diff |
+| :---: | :---: |
+| ![Google Drive-style Card view showing embedded EXIF thumbnails, transparent PNG checkerboard grid, and text snippets](docs/screenshots/card-view.png)<br><sub>Embedded EXIF IFD1 thumbnails, transparency grid for PNG/alpha images, lazy text snippets, and unified sort controls.</sub> | ![Online Split File Diff modal comparing dev and prod JSON configs with word-level highlights, diffstat, and minimap](docs/screenshots/diff-modal.png)<br><sub>Pure-stdlib `difflib` comparison with word-level marks, `+`/`-` diffstat, expandable context, clickable minimap, and lossless `.patch` export.</sub> |
+
+| Image Viewer Pro & EXIF Drawer | Revision-Pinned Hex Viewer |
+| :---: | :---: |
+| ![Dark-mode Image Viewer Pro with alpine sunrise image, gallery counter, and full 5-group EXIF metadata drawer](docs/screenshots/preview-exif.png)<br><sub>Smooth zoom/pan, circular Gallery navigation (`←`/`→`), fullscreen (`f`), and lazy pure-stdlib EXIF/GPS drawer (`i`).</sub> | ![Dark-mode 16 KiB Range-paginated Hex viewer highlighting TFB_TELEMETRY_V2 across Hex and ASCII columns](docs/screenshots/hex-view.png)<br><sub>Opt-in `xxd` 8+8 layout over `16 KB` HTTP `Range` pages with synced Hex/ASCII selection, `Go to offset`, and `ETag` revision pinning.</sub> |
+
+| Multi-Select Bulk Bar & Context Menu | Dark Theme & Scroll-Overflow Cues |
+| :---: | :---: |
+| ![Multi-select bulk action bar with Diff button and opaque bulk right-click context menu](docs/screenshots/bulk-and-actions.png)<br><sub>Zero-shift bulk bar with smart `Download`/`ZIP`, 2-file `Diff`, Move/Copy picker trigger, and context-aware right-click menus.</sub> | ![Dark theme table view showing vertical scroll-overflow edge fade shadows and footer range](docs/screenshots/dark-mode.png)<br><sub>OS-aware Light/Dark themes with zero-FOUC persistence, thin scrollbars, edge fade indicators, and `Showing X–Y of N items`.</sub> |
+
+<details>
+<summary><strong>Keyboard Shortcuts Reference</strong> (press <code>?</code> in the UI)</summary>
+
+<br>
+
+| Key | Action | Key | Action |
+| :--- | :--- | :--- | :--- |
+| `/` | Focus filter / search | `Ctrl+L` | Edit path / jump to folder |
+| `v` | Toggle List / Card view | `Ctrl+S` | Save text editor changes |
+| `Enter` | Open focused or selected item | `Ctrl+V` | Paste file / image from clipboard to upload |
+| `Backspace` | Go to parent folder | `← / →` | Previous / next image in gallery |
+| `r` | Refresh current folder | `[ / ]` | Previous / next diff change |
+| `u` | Upload files | `Shift+Click` | Select range of items |
+| `n` | Create new folder | `Right-click` | Item, bulk, or blank-canvas menu |
+| `f` | Toggle preview / diff fullscreen | `Esc` | Close modal, exit fullscreen, menus, or clear selection / focus |
+| `Ctrl+A` | Select all visible items | | |
+
+![Keyboard shortcuts modal](docs/screenshots/shortcuts-modal.png)
+
+</details>
+
+---
+
+## Highlights
+
+- **Zero-Install & VPN-First Ergonomics:** Stream `file_browser.py` (`~512.4 KiB` on disk, `~148.2 KiB` gzipped) straight into `python3 -` or run locally with zero dependencies. Cold SPA loads in 2 RTTs (`~64.6 KiB` pre-gzipped shell, `0 B` `304` warm reload). Bind directly by interface name (`--bind wg0`, `--bind tailscale0`, `--bind lo`), IPv4, or IPv6, with auto port fallback and optional `--idle-timeout`.
+- **Modern Dual-View File Management:** Switch between **List** and Google Drive-style **Card** views (`v`) with lazy EXIF IFD1 thumbnails and text snippets. Unified address bar with `···` breadcrumb overflow, Copy Path, and `Ctrl+L` jump; drag-and-drop uploads and in-UI Move / `Alt`-Copy; blank-space Marquee selection; fixed-height Move/Copy folder picker; and responsive `360px` mobile layouts with zero horizontal overflow.
+- **Built-In Preview, Editor, Diff & Hex Suite:** Fullscreen modal preview (`f`) with Image Viewer Pro (smooth zoom/pan, circular Gallery, lazy EXIF/GPS drawer with `Pin`), opt-in `16 KB` Range-paginated Hex viewer (`xxd` 8+8 layout, `Go to offset`, `Copy Hex`), pure-stdlib Split/Unified Diff (word-level marks, minimap, lossless `.patch` export, large-file Head/Tail defense), and conflict-safe UTF-8 Text Editor (`<= 2 MiB`, `Unsaved` badge, `Ctrl+S`).
+- **Fast Transfers, Streaming Archives & Upload Dock:** Full HTTP/1.1 `HEAD`, `Range`/`206`, `ETag`/`304`, `If-Match`/`If-Range`, and POSIX `os.sendfile()` fast path for eligible large downloads; copyable `curl` commands; zero-temp-disk streaming `.zip` and `.tar`/`.tar.gz` archives with smart names; and a collapsible bottom-right upload dock with FIFO batching, speed/ETA, cancel, conflict policy (`Rename` / `Overwrite` / `Skip`), and `Ctrl+V` clipboard paste upload.
+- **Live Browser & Filesystem Sync:** Scoped RFC 6455 WebSocket updates paired with an on-demand `DirectoryWatcher` (Linux `inotify` via stdlib `ctypes` plus `1.5s` polling fallback; zero idle watches and zero idle CPU when no client is connected).
+- **Symlink-Safe & Plain-HTTP Hardened:** Strict root confinement, `O_NOFOLLOW` mutations that touch symlinks without following targets, atomic staging writes with default no-clobber publication, CSRF protection, optional `--read-only` and `--token auto` login, and zero external outbound calls. See [File Operation Semantics & Non-Goals](docs/architecture/file-semantics.md) and [Security Model](docs/architecture/security-model.md) for exact guarantees, cross-storage escape hatches, and active-file behavior.
 
 ---
 
@@ -201,15 +212,21 @@ python3 -BP -m unittest test_file_browser.py
 - [Design Document](docs/design.md) — stable architecture entry point linking to living specs under `docs/architecture/`
 - [File Operation Semantics & Non-Goals](docs/architecture/file-semantics.md) — hard guarantees, best-effort defaults, escape hatches, and explicit non-goals
 - [v2.3.3 Upgrade Plan](docs/upgrade-v2.3.3.md) — UI bug fixes (#23–#26) and friendly integrity UX polish
-- [v2.3.2 Upgrade Plan (Archived)](docs/archive/upgrade-v2.3.2.md) — cross-storage and heterogeneous mount escape hatches
-- [v2.3.1 Upgrade Plan (Archived)](docs/archive/upgrade-v2.3.1.md) — active-file ergonomics, best-effort defaults, and inode-stable selection
-- [v2.2.5 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.5.md) — cross-storage data integrity, snapshot consistency, and reliability plan (`26` A/C audit findings + `6` remaining risks)
-- [v2.2.4 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.4.md) — data integrity, concurrency safety, and lossless operations plan (`47` audit findings + `6` risk investigations)
-- [v2.2.3 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.3.md) — functional code modularization plan (backend `http_*.py`, shared static manifest, JS/CSS split, zero forward refs, and Playwright E2E split)
-- [v2.2.2 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.2.md) — Agent-First framework, governance, and independent Dev/Test workflow plan
-- [v2.2.1 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.1.md) — Google Drive Drag & Drop, Card Mode, unified click/dblclick & Marquee, smooth zoom & Gallery, opt-in Hex Mode, online Diff, zero-jump picker/SHA bar & Edit Mode guards
-- [v2.2.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.2.0.md) — smart archive naming, interactive Move/Copy picker, live FS watcher, fullscreen preview, Image Viewer Pro & EXIF drawer
-- [v2.1.3 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.3.md) — zero-shift table-header bulk bar, collapsible upload dock, honest sizing, and unified confirmation modal
-- [v2.1.0 Upgrade Plan & Design Note (Archived)](docs/archive/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
-- [Audit & Improvement Plan (Archived)](docs/archive/improvement-plan.md) — v1.0.0 → v2.0.0 audit findings and roadmap
-- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0`, `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.1.2`, `v2.1.3`, `v2.2.0`, `v2.2.1`, `v2.2.2`, `v2.2.3`, `v2.2.4`, `v2.2.5`, `v2.3.0`, `v2.3.1`, `v2.3.2`, `v2.3.3`)
+- [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0` – `v2.3.3`)
+
+<details>
+<summary>Archived Upgrade Plans (v1.0.0 – v2.3.2)</summary>
+
+- [v2.3.2 Upgrade Plan](docs/archive/upgrade-v2.3.2.md) — cross-storage and heterogeneous mount escape hatches
+- [v2.3.1 Upgrade Plan](docs/archive/upgrade-v2.3.1.md) — active-file ergonomics, best-effort defaults, and inode-stable selection
+- [v2.2.5 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.5.md) — cross-storage data integrity, snapshot consistency, and reliability plan
+- [v2.2.4 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.4.md) — data integrity, concurrency safety, and lossless operations plan
+- [v2.2.3 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.3.md) — functional code modularization plan
+- [v2.2.2 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.2.md) — Agent-First framework, governance, and independent Dev/Test workflow plan
+- [v2.2.1 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.1.md) — Drag & Drop, Card Mode, Marquee, Gallery, Hex Mode, online Diff, and Edit Mode guards
+- [v2.2.0 Upgrade Plan & Design Note](docs/archive/upgrade-v2.2.0.md) — smart archive naming, Move/Copy picker, live FS watcher, fullscreen preview, and EXIF drawer
+- [v2.1.3 Upgrade Plan & Design Note](docs/archive/upgrade-v2.1.3.md) — zero-shift bulk bar, collapsible upload dock, and unified confirmation modal
+- [v2.1.0 Upgrade Plan & Design Note](docs/archive/upgrade-v2.1.0.md) — frontend compilation, pre-gzipped shell caching, boot optimization, and benchmarks
+- [Audit & Improvement Plan](docs/archive/improvement-plan.md) — `v1.0.0` → `v2.0.0` audit findings and roadmap
+
+</details>
