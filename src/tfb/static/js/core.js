@@ -49,7 +49,7 @@ function savePrefs(prefs = state.prefs) {
     state.prefs = normalizePrefs(prefs);
     lsSet(STORAGE_PREFS, JSON.stringify(state.prefs));
 }
-let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview, _onPrefsChanged, _openGetInfo, _refreshGetInfoTimestamps, _refreshDiffTimestamps, _bindDropdownKeyboard;
+let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview, _onPrefsChanged, _openGetInfo, _refreshGetInfoTimestamps, _refreshDiffTimestamps, _bindDropdownKeyboard, _resetGetInfoState;
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
 
 const state = {

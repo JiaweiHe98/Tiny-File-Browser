@@ -108,6 +108,7 @@ const infoState = {
     checksumReqId: 0,
     checksumDigest: "",
     previewLoaded: false,
+    previewNoticeWasVisible: false,
     autoChecksum: false,
 };
 
@@ -134,7 +135,7 @@ function cancelDirStats({ silent = false } = {}) {
     }
 }
 
-function resetInfoState() {
+function resetInfoState({ keepPreviewLoaded = false } = {}) {
     cancelDirStats({ silent: true });
     infoState.reqId += 1;
     _clearInfoChecksumState();
@@ -147,7 +148,10 @@ function resetInfoState() {
     infoState.dirStatsError = "";
     infoState.dirStatsCanceled = false;
     infoState.algo = "sha256";
-    infoState.previewLoaded = false;
+    if (!keepPreviewLoaded) {
+        infoState.previewLoaded = false;
+        infoState.previewNoticeWasVisible = false;
+    }
     infoState.autoChecksum = false;
     if (el.previewInfoBody) el.previewInfoBody.innerHTML = "";
 }
@@ -221,16 +225,25 @@ function switchPreviewTab(tab) {
     const next = tab === "info" ? "info" : "preview";
     _closeAllDropdowns?.();
     if (next === "info") {
+        if (state.previewTab !== "info") {
+            infoState.previewNoticeWasVisible = Boolean(el.previewNotice && !el.previewNotice.hidden);
+        }
         hidePreviewShaBar();
         if (el.previewNotice) el.previewNotice.hidden = true;
         if (el.previewDialog) el.previewDialog.classList.remove("has-exif-open");
-    } else if (infoState.previewLoaded && entry.preview === "image" && !hexState.active && state.previewExifOpen) {
-        if (el.previewDialog) el.previewDialog.classList.add("has-exif-open");
+    } else {
+        if (state.previewTab === "info" && infoState.previewNoticeWasVisible && el.previewNotice) {
+            el.previewNotice.hidden = false;
+        }
+        infoState.previewNoticeWasVisible = false;
+        if (infoState.previewLoaded && entry.preview === "image" && !hexState.active && state.previewExifOpen) {
+            if (el.previewDialog) el.previewDialog.classList.add("has-exif-open");
+        }
     }
     state.previewTab = next;
     _syncPreviewTabsUi();
     if (next === "info") {
-        if (!infoState.stat && !infoState.loading) {
+        if (infoState.path !== entry.path || (!infoState.stat && !infoState.loading)) {
             loadGetInfoStat(entry);
         } else {
             renderGetInfoBody();
@@ -1115,14 +1128,22 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, i
             state.previewEditBaseline = submittedText;
             if (res.rev) state.previewRev = res.rev;
             if (state.previewEntry && state.previewEntry.path === entry.path) {
-                state.previewEntry = { ...state.previewEntry, rev: state.previewRev, size: res.size };
+                const nextSizeHuman = typeof res.size === "number" ? humanSize(res.size) : state.previewEntry.size_human;
+                state.previewEntry = { ...state.previewEntry, rev: state.previewRev, size: res.size, size_human: nextSizeHuman };
+                const metaText = [nextSizeHuman, state.previewEntry.mime].filter(Boolean).join(" \u00b7 ");
+                el.previewMeta.textContent = metaText;
+                el.previewMeta.title = metaText;
             }
             previewShaReqId += 1;
+            clearCachedChecksums(entry.path);
+            state.previewShaAlgo = "sha256";
             state.previewShaPath = "";
             state.previewShaRev = "";
             state.previewShaDigest = "";
+            syncPreviewShaAlgoUi("sha256");
             hidePreviewShaBar();
             resetButtonFeedback(el.previewShaBtn);
+            resetInfoState({ keepPreviewLoaded: true });
 
             const liveTa = document.getElementById("preview-editor-textarea");
             const typedMore = Boolean(liveTa && liveTa.value !== submittedText);
@@ -1452,3 +1473,4 @@ el.previewDialog.addEventListener("keydown", (ev) => {
 _openPreview = openPreview;
 _openGetInfo = openGetInfo;
 _refreshGetInfoTimestamps = refreshGetInfoTimestamps;
+_resetGetInfoState = () => resetInfoState({ keepPreviewLoaded: true });

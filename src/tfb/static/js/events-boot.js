@@ -419,8 +419,11 @@ document.addEventListener("keydown", (ev) => {
         return;
     }
     if (ev.key === "Escape") {
-        const closedMenu = closeAllDropdowns();
-        if (!closedMenu && !hasOpenModal()) {
+        if (closeAllDropdowns()) {
+            ev.preventDefault();
+            return;
+        }
+        if (!hasOpenModal()) {
             if (state.selected.size) {
                 clearSelection();
                 syncSelectionDom();
