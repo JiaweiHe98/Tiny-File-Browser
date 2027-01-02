@@ -76,6 +76,7 @@ if (el.pathRegion) {
 }
 if (el.tableWrap && typeof ResizeObserver === "function") {
     new ResizeObserver(() => {
+        syncResizableColumns();
         scheduleScrollIndicatorUpdate();
     }).observe(el.tableWrap);
 }
@@ -317,6 +318,7 @@ window.addEventListener("resize", () => {
     if (!state.pathEditing && state.breadcrumbs.length) {
         fitBreadcrumbs();
     }
+    syncResizableColumns();
     scheduleScrollIndicatorUpdate();
 });
 window.addEventListener("popstate", () => {
