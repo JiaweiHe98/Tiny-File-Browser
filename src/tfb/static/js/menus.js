@@ -303,6 +303,11 @@ function bindDropdownKeyboard(trigger, panel) {
             setDropdownOpen(trigger, panel, true);
             const first = items()[0];
             if (first) first.focus();
+        } else if (ev.key === "Escape" && !panel.hidden) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeAllDropdowns();
+            trigger.focus();
         }
     });
     panel.addEventListener("keydown", (ev) => {

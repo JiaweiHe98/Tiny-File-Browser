@@ -338,6 +338,7 @@ function switchImageInGallery(entry) {
     state.previewExifData = null;
     syncPreviewShaAlgoUi("sha256");
     hidePreviewShaBar();
+    _resetGetInfoState?.();
     resetButtonFeedback(el.previewShaBtn);
 
     el.previewTitle.textContent = entry.name;

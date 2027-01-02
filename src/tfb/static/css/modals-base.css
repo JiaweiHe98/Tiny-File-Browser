@@ -442,6 +442,7 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     border-bottom-color: var(--accent);
 }
 #preview-dialog.is-info-tab .preview-only-action { display: none !important; }
+#preview-dialog.is-info-tab #preview-notice { display: none !important; }
 #preview-sha-algo-dropdown .dropdown-trigger {
     height: 26px;
     padding: 0 8px;

@@ -839,17 +839,20 @@ class _HttpReadApiMixin:
         image_dimensions: dict[str, int] | None = None
         if (
             details.get("preview") == "image"
+            and details.get("size") is not None
             and not details.get("broken")
             and not details.get("escaped")
             and not details.get("is_dir")
         ):
             try:
                 img_target = entry if details.get("kind") == "file" else entry.resolve(strict=True)
-                meta = extract_image_exif(img_target)
-                w = meta.get("width")
-                h = meta.get("height")
-                if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
-                    image_dimensions = {"width": w, "height": h}
+                st_img = img_target.stat()
+                if _stat.S_ISREG(st_img.st_mode):
+                    meta = extract_image_exif(img_target)
+                    w = meta.get("width")
+                    h = meta.get("height")
+                    if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                        image_dimensions = {"width": w, "height": h}
             except OSError:
                 image_dimensions = None
         details["image_dimensions"] = image_dimensions

@@ -1887,17 +1887,18 @@ def stat_entry_details(
             broken = True
             symlink_target = None
 
+    is_regular = (kind == "file") or (is_symlink and target_stat is not None and _stat.S_ISREG(target_stat.st_mode))
     size: int | None
     if kind == "file":
         size = lstat_res.st_size
-    elif is_symlink and target_stat is not None and not is_dir and _stat.S_ISREG(target_stat.st_mode):
+    elif is_regular and target_stat is not None:
         size = target_stat.st_size
     else:
         size = None
 
     extension = "" if is_dir else entry.suffix.lower()
-    mime = "" if (is_dir or broken or escaped or kind == "other") else guess_mime(entry)
-    preview = None if (is_dir or broken or escaped or kind == "other") else preview_kind_for(entry, mime)
+    mime = guess_mime(entry) if (is_regular and not broken and not escaped) else ""
+    preview = preview_kind_for(entry, mime) if (is_regular and not broken and not escaped) else None
 
     owner: str | None = None
     if _pwd is not None:
