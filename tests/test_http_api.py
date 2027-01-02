@@ -3205,6 +3205,62 @@ class HttpApiFeatureTests(ServerCase):
         self.assertIsNone(payload["preview"])
         self.assertIsNone(payload["image_dimensions"])
 
+    def test_v240_wave2_fix_stat_direct_fifo_and_symlink_fifo_mime_empty(self) -> None:
+        import http.client
+        import os
+        import socket
+
+        direct_fifo = self.root / "direct_fifo.png"
+        os.mkfifo(direct_fifo)
+        raw_pipe = self.root / "raw_pipe.fifo"
+        os.mkfifo(raw_pipe)
+        sym_fifo = self.root / "sym_fifo.jpg"
+        sym_fifo.symlink_to(raw_pipe)
+
+        def _make_unblocker(target: Path):
+            def _unblock() -> None:
+                try:
+                    wfd = os.open(str(target), os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as exc:
+                    _ = exc
+                    return
+                os.close(wfd)
+
+            return _unblock
+
+        unblock_direct = _make_unblocker(direct_fifo)
+        unblock_raw = _make_unblocker(raw_pipe)
+        self.addCleanup(unblock_direct)
+        self.addCleanup(unblock_raw)
+
+        for req_path, unblocker in (
+            ("/direct_fifo.png", unblock_direct),
+            ("/sym_fifo.jpg", unblock_raw),
+        ):
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
+            try:
+                conn.request("GET", f"/_tfb/api/stat?path={req_path}")
+                resp = conn.getresponse()
+                raw = resp.read()
+            except (TimeoutError, socket.timeout):
+                unblocker()
+                self.fail(f"GET /_tfb/api/stat?path={req_path} deadlocked on POSIX FIFO")
+            finally:
+                conn.close()
+
+            self.assertEqual(resp.status, 200, (req_path, raw))
+            payload = json.loads(raw.decode("utf-8"))
+            self.assertIs(payload["ok"], True, req_path)
+            self.assertIsNone(payload["size"], req_path)
+            self.assertEqual(payload["mime"], "", req_path)
+            self.assertIsNone(payload["preview"], req_path)
+            self.assertIsNone(payload["image_dimensions"], req_path)
+            if req_path == "/direct_fifo.png":
+                self.assertEqual(payload["kind"], "other")
+            else:
+                self.assertEqual(payload["kind"], "symlink")
+                self.assertEqual(payload["symlink_target"], "/raw_pipe.fifo")
+
 
 
 def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:

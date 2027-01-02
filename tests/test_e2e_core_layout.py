@@ -1160,5 +1160,57 @@ class E2ECoreLayoutTests(E2EBaseCase):
             "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #info-checksum-algo-panel",
         )
 
+    def test_v240_wave2_fix_multistage_escape_unwinding_panel_fullscreen_dialog(self) -> None:
+        root = self._make_temp_dir()
+        (root / "hello.txt").write_bytes(b"hello escape stages\n")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Part A: #prefs-dialog ArrowDown focuses first option -> 2-stage Escape
+        page.click("#prefs-btn")
+        page.wait_for_selector("#prefs-dialog[open]")
+        page.focus("#prefs-date-trigger")
+        page.keyboard.press("ArrowDown")
+        page.wait_for_selector("#prefs-date-panel:not([hidden])")
+        self.assertTrue(
+            page.evaluate(
+                "() => Boolean(document.getElementById('prefs-date-panel')?.contains(document.activeElement))"
+            )
+        )
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-date-panel').hidden"))
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "prefs-date-trigger")
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-dialog').open"))
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.getElementById('prefs-dialog').open")
+
+        # Part B: #preview-dialog fullscreen + #preview-sha-algo-panel -> 3-stage Escape
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-fullscreen-btn")
+        page.click("#preview-fullscreen-btn")
+        page.wait_for_function("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')")
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-algo-trigger")
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-sha-algo-panel').hidden"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
 
 

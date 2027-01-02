@@ -3994,6 +3994,91 @@ class E2EPreviewDiffTests(E2EBaseCase):
         )
         self.assertIn("Mixed line endings", notice_text)
 
+    def test_v240_wave2_fix_post_save_meta_sha_reset_and_idempotent_notice_tabs(self) -> None:
+        import hashlib
+
+        root = self._make_temp_dir()
+        before_bytes = b"short\n"
+        after_text = "updated-longer-text-body\n"
+        after_bytes = after_text.encode("utf-8")
+        (root / "doc.txt").write_bytes(before_bytes)
+        (root / "mixed.txt").write_bytes(b"a\r\nb\n")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Part A: post-save #preview-meta update, #preview-sha-bar hide/algo reset, and cache invalidation
+        page.dblclick('tr[data-path="/doc.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-btn")
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-algo-trigger")
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.click('#preview-sha-algo-panel [data-value="md5"]')
+        page.wait_for_function(
+            "(exp) => document.getElementById('preview-sha-value')?.textContent === exp",
+            arg=hashlib.md5(before_bytes).hexdigest(),
+        )
+
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        page.fill("#preview-editor-textarea", after_text)
+        page.click("#preview-save-btn")
+        page.wait_for_function(
+            "() => (document.getElementById('toast-container')?.textContent || '').includes('Saved doc.txt')"
+        )
+        self._wait_raf(page, 2)
+        preview_meta = page.locator("#preview-meta").text_content() or ""
+        self.assertIn("25 B", preview_meta, preview_meta)
+        self.assertNotIn("6 B", preview_meta, preview_meta)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-sha-bar').hidden"))
+        self.assertEqual(
+            page.evaluate("() => document.getElementById('preview-sha-algo-dropdown').dataset.value"),
+            "sha256",
+        )
+
+        page.click("#preview-sha-btn")
+        page.wait_for_function(
+            "(exp) => document.getElementById('preview-sha-value')?.textContent === exp",
+            arg=hashlib.sha256(after_bytes).hexdigest(),
+        )
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.click('#preview-sha-algo-panel [data-value="md5"]')
+        page.wait_for_function(
+            "(exp) => document.getElementById('preview-sha-value')?.textContent === exp",
+            arg=hashlib.md5(after_bytes).hexdigest(),
+        )
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Part B: repeated Get Info tab click preserves #preview-notice across round-trips
+        page.dblclick('tr[data-path="/mixed.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-notice:not([hidden])")
+        self.assertIn("Mixed line endings", page.locator("#preview-notice").text_content() or "")
+
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        self.assertEqual(
+            page.evaluate("() => getComputedStyle(document.getElementById('preview-notice')).display"),
+            "none",
+        )
+        page.click("#preview-tab-info")
+        self._wait_raf(page, 2)
+        page.click("#preview-tab-preview")
+        self._wait_raf(page, 2)
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-notice').hidden"))
+        self.assertIn("Mixed line endings", page.locator("#preview-notice").text_content() or "")
+
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        page.click("#preview-tab-preview")
+        self._wait_raf(page, 2)
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-notice').hidden"))
+        self.assertIn("Mixed line endings", page.locator("#preview-notice").text_content() or "")
+
 
 
 
