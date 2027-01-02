@@ -265,40 +265,17 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
 #diff-title { line-height: 1.35; }
 #preview-meta,
 #diff-subtitle { line-height: 1.25; }
-.preview-sha-group {
-    display: inline-flex;
-    align-items: stretch;
+.preview-action-icon {
+    width: 28px;
+    height: 28px;
+    flex: 0 0 28px;
 }
-#preview-sha-btn {
-    min-width: 84px;
-    border-radius: 8px 0 0 8px;
-    border-right: 0;
+.preview-sha-copy-btn,
+.preview-sha-close-btn {
+    width: 26px;
+    height: 26px;
+    flex: 0 0 26px;
 }
-.preview-sha-more-trigger {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 24px;
-    padding: 0;
-    border: 1px solid var(--line);
-    border-radius: 0 8px 8px 0;
-    background: var(--surface);
-    color: var(--muted);
-    cursor: pointer;
-    transition: border-color 0.12s ease, background-color 0.12s ease;
-}
-.preview-sha-more-trigger:hover,
-.preview-sha-more-trigger[aria-expanded="true"] {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-}
-.preview-sha-more-trigger[aria-expanded="true"] .dropdown-chevron {
-    color: var(--accent);
-    transform: rotate(180deg);
-}
-#preview-sha-copy-btn,
-#preview-copy-btn { min-width: 76px; }
 .modal-actions {
     flex: 0 0 auto;
     display: flex;
@@ -456,6 +433,7 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     flex: 0 0 auto;
 }
 .preview-tab-btn {
+    position: relative;
     border: 0;
     border-bottom: 2px solid transparent;
     background: transparent;
@@ -466,12 +444,35 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     padding: 8px 10px 7px;
     cursor: pointer;
     white-space: nowrap;
+    transition: color 0.14s ease;
+}
+.preview-tab-btn::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -2px;
+    height: 2px;
+    background: var(--accent);
+    transform: scaleX(0);
+    transform-origin: center;
+    transition: transform 0.14s ease-out;
 }
 .preview-tab-btn:hover { color: var(--text); }
-.preview-tab-btn.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
+.preview-tab-btn.active { color: var(--accent); }
+.preview-tab-btn.active::after { transform: scaleX(1); }
+@keyframes tabPanelInRight {
+    from { opacity: 0; transform: translateX(6px); }
+    to { opacity: 1; transform: translateX(0); }
 }
+@keyframes tabPanelInLeft {
+    from { opacity: 0; transform: translateX(-6px); }
+    to { opacity: 1; transform: translateX(0); }
+}
+.preview-body.tab-enter-right,
+.preview-info-body.tab-enter-right { animation: tabPanelInRight 0.14s ease-out; }
+.preview-body.tab-enter-left,
+.preview-info-body.tab-enter-left { animation: tabPanelInLeft 0.14s ease-out; }
 #preview-dialog.is-info-tab .preview-only-action { display: none !important; }
 #preview-dialog.is-info-tab #preview-notice { display: none !important; }
 #preview-sha-algo-dropdown .dropdown-trigger {
@@ -488,6 +489,9 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     display: flex;
     flex-direction: column;
     gap: 14px;
+}
+#preview-dialog.has-sha-bar .preview-info-body {
+    padding-top: calc(var(--sha-bar-h, 42px) + 20px);
 }
 .info-header-bar {
     display: flex;
@@ -509,6 +513,11 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     font-weight: 650;
     overflow-wrap: anywhere;
     min-width: 0;
+}
+.info-refresh-btn {
+    width: 28px;
+    height: 28px;
+    flex: 0 0 28px;
 }
 .info-section {
     border: 1px solid var(--line);
@@ -536,7 +545,7 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
 .info-row {
     display: grid;
     grid-template-columns: 124px minmax(0, 1fr) auto;
-    align-items: start;
+    align-items: center;
     gap: 8px 10px;
     padding: 4px 0;
     border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
@@ -554,29 +563,18 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     user-select: text;
 }
 .info-copy-btn {
-    padding: 2px 7px;
-    font-size: 11px;
-    min-width: 52px;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    padding: 0;
+    min-width: 0;
+    flex: 0 0 26px;
 }
 .info-dirstats-controls {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-}
-.info-checksum-controls-row { align-items: center; }
-.info-checksum-controls-cell {
-    grid-column: 2 / -1;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    font-family: inherit;
-}
-.info-checksum-digest {
-    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    overflow-wrap: anywhere;
-    user-select: all;
 }
 .info-dirstats-grid {
     display: grid;

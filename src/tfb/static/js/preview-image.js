@@ -38,22 +38,62 @@ const imgState = {
     counterEl: null,
 };
 
+function _parseFileRev(rev) {
+    const s = String(rev || "");
+    if (!s.startsWith("v1:file:")) return { base: s, hash: "" };
+    const parts = s.split(":");
+    if (parts.length === 7) return { base: s, hash: "" };
+    if (parts.length === 8) return { base: parts.slice(0, 7).join(":"), hash: parts[7] || "" };
+    if (parts.length === 9 && parts[7] === "h") return { base: parts.slice(0, 7).join(":"), hash: parts[8] || "" };
+    return { base: s, hash: "" };
+}
+
+function _revContentCompatible(cachedRev, reqRev) {
+    const a = _parseFileRev(cachedRev);
+    const b = _parseFileRev(reqRev);
+    if (!a.hash || !b.hash) return true;
+    return a.hash.startsWith(b.hash) || b.hash.startsWith(a.hash);
+}
+
 function _checksumCacheKey(path, rev, algo) {
     return `${path}\0${rev || ""}\0${String(algo || "sha256").toLowerCase()}`;
 }
 
 function getCachedChecksum(path, rev, algo) {
     if (!path || !state.checksumCache) return null;
-    const hit = state.checksumCache.get(_checksumCacheKey(path, rev, algo));
-    return hit || null;
+    const effAlgo = String(algo || "sha256").toLowerCase();
+    const direct = state.checksumCache.get(_checksumCacheKey(path, rev, effAlgo));
+    if (direct) return direct;
+    const base = _parseFileRev(rev).base;
+    if (base && base !== rev) {
+        const fallback = state.checksumCache.get(_checksumCacheKey(path, base, effAlgo));
+        if (fallback && _revContentCompatible(fallback._cacheRev || fallback.rev, rev)) {
+            return fallback;
+        }
+    }
+    return null;
 }
 
-function setCachedChecksum(path, rev, algo, data) {
+function setCachedChecksum(path, rev, algo, data, extraRev = "") {
     if (!path || !data || !data.digest || !state.checksumCache) return;
     const effAlgo = String(algo || data.algorithm || "sha256").toLowerCase();
-    state.checksumCache.set(_checksumCacheKey(path, rev, effAlgo), data);
-    if (data.rev && data.rev !== rev) {
-        state.checksumCache.set(_checksumCacheKey(path, data.rev, effAlgo), data);
+    const candidates = [rev, data.rev, extraRev].filter(Boolean);
+    let bestRev = "";
+    for (const r of candidates) {
+        if (_parseFileRev(r).hash) {
+            bestRev = r;
+            break;
+        }
+    }
+    if (!bestRev) bestRev = candidates[0] || "";
+    const record = { ...data, _cacheRev: bestRev };
+    const seen = new Set();
+    for (const r of candidates) {
+        for (const kRev of [r, _parseFileRev(r).base]) {
+            if (!kRev || seen.has(kRev)) continue;
+            seen.add(kRev);
+            state.checksumCache.set(_checksumCacheKey(path, kRev, effAlgo), record);
+        }
     }
 }
 
@@ -69,15 +109,50 @@ function clearCachedChecksums(path = null) {
     }
 }
 
+function _setPreviewShaBusy(isBusy) {
+    if (!el.previewShaBtn) return;
+    el.previewShaBtn.disabled = false;
+    el.previewShaBtn.classList.toggle("is-busy", Boolean(isBusy));
+    el.previewShaBtn.setAttribute("aria-busy", isBusy ? "true" : "false");
+}
+
+function _syncPreviewShaBarOffset() {
+    if (!el.previewDialog) return;
+    const open = Boolean(el.previewShaBar && !el.previewShaBar.hidden);
+    el.previewDialog.classList.toggle("has-sha-bar", open);
+    if (open && el.previewShaBar) {
+        const h = Math.ceil(el.previewShaBar.offsetHeight);
+        if (h > 0) el.previewDialog.style.setProperty("--sha-bar-h", `${h}px`);
+    } else {
+        el.previewDialog.style.removeProperty("--sha-bar-h");
+    }
+}
+
+function _syncPreviewShaBtnUi() {
+    const open = Boolean(el.previewShaBar && !el.previewShaBar.hidden);
+    _syncPreviewShaBarOffset();
+    if (!el.previewShaBtn) return;
+    el.previewShaBtn.classList.toggle("active", open);
+    el.previewShaBtn.setAttribute("aria-pressed", open ? "true" : "false");
+    const tip = open ? "Hide checksum" : "Show checksum";
+    el.previewShaBtn.title = tip;
+    el.previewShaBtn.setAttribute("aria-label", tip);
+}
+
+function _syncPreviewShaAvailability(entry) {
+    const eligible = isChecksumEligibleEntry(entry);
+    if (el.previewShaBtn) el.previewShaBtn.hidden = !eligible;
+    if (!eligible) hidePreviewShaBar();
+    else _syncPreviewShaBtnUi();
+}
+
 function syncPreviewShaAlgoUi(algo = state.previewShaAlgo) {
     const key = String(algo || "sha256").toLowerCase();
     state.previewShaAlgo = key;
-    if (el.previewShaDropdown) el.previewShaDropdown.dataset.value = key;
     if (el.previewShaAlgoDropdown) el.previewShaAlgoDropdown.dataset.value = key;
     if (el.previewShaAlgoLabel) el.previewShaAlgoLabel.textContent = checksumAlgoLabel(key);
-    for (const listEl of [el.previewShaAlgoPanel, el.previewShaMenu]) {
-        if (!listEl) continue;
-        for (const opt of listEl.querySelectorAll("[role='option']")) {
+    if (el.previewShaAlgoPanel) {
+        for (const opt of el.previewShaAlgoPanel.querySelectorAll("[role='option']")) {
             const active = opt.dataset.value === key;
             opt.classList.toggle("is-selected", active);
             opt.setAttribute("aria-selected", active ? "true" : "false");
@@ -86,8 +161,13 @@ function syncPreviewShaAlgoUi(algo = state.previewShaAlgo) {
 }
 
 function hidePreviewShaBar() {
-    el.previewShaBar.hidden = true;
-    el.previewShaValue.textContent = "";
+    previewShaReqId += 1;
+    _setPreviewShaBusy(false);
+    if (el.previewShaBar) el.previewShaBar.hidden = true;
+    if (el.previewShaValue) el.previewShaValue.textContent = "";
+    state.previewShaDigest = "";
+    if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = true;
+    _syncPreviewShaBtnUi();
 }
 
 function isPreviewDirty() {
@@ -129,41 +209,45 @@ function setPreviewFullscreen(enabled) {
         el.previewFullscreenBtn.setAttribute("aria-label", label);
         el.previewFullscreenBtn.title = state.previewFullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)";
     }
+    _syncPreviewShaBarOffset();
 }
 
-async function showChecksum(entry, { fromPreview = false, triggerBtn = null, algo = null, autoCopy = true } = {}) {
+async function showChecksum(entry, { fromPreview = false, algo = null, autoCopy = !fromPreview } = {}) {
     if (!entry) return;
     const effAlgo = String(algo || (fromPreview ? state.previewShaAlgo : "sha256") || "sha256").toLowerCase();
     const label = checksumAlgoLabel(effAlgo);
+    const reqId = fromPreview ? (previewShaReqId += 1) : 0;
     const expectedRev = (fromPreview && state.previewRev) || entry.rev || "";
-    const cached = getCachedChecksum(entry.path, expectedRev, effAlgo);
+    let cached = getCachedChecksum(entry.path, expectedRev, effAlgo);
+    if (fromPreview && !cached && entry.rev && entry.rev !== expectedRev && _revContentCompatible(entry.rev, expectedRev)) {
+        cached = getCachedChecksum(entry.path, entry.rev, effAlgo);
+    }
     if (cached && cached.digest) {
         if (fromPreview) {
+            _setPreviewShaBusy(false);
             syncPreviewShaAlgoUi(effAlgo);
             state.previewShaPath = entry.path;
             state.previewShaRev = cached.rev || expectedRev;
             state.previewShaDigest = cached.digest;
             el.previewShaValue.textContent = cached.digest;
             el.previewShaBar.hidden = false;
+            if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = false;
+            _syncPreviewShaBtnUi();
         }
         if (autoCopy) {
-            const ok = await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
-            if (ok && fromPreview && triggerBtn) flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+            await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
         }
         return;
     }
 
-    const reqId = (previewShaReqId += 1);
-    if (fromPreview && triggerBtn) resetButtonFeedback(triggerBtn);
-    const prevLabel = triggerBtn ? triggerBtn.textContent : "";
-    const baseLabel = (prevLabel && prevLabel !== "Hashing...") ? prevLabel : "Checksum";
-    if (fromPreview && triggerBtn) {
-        triggerBtn.disabled = true;
-        triggerBtn.textContent = "Hashing...";
-    } else if (fromPreview) {
+    if (fromPreview) {
         syncPreviewShaAlgoUi(effAlgo);
+        state.previewShaDigest = "";
         el.previewShaValue.textContent = "Hashing...";
         el.previewShaBar.hidden = false;
+        if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = true;
+        _setPreviewShaBusy(true);
+        _syncPreviewShaBtnUi();
     } else {
         toast(`Computing ${label}...`);
     }
@@ -172,37 +256,33 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null, alg
         const qs = "/_tfb/api/checksum?path=" + encodeURIComponent(entry.path)
             + (effAlgo === "sha256" ? "" : ("&algo=" + encodeURIComponent(effAlgo)));
         const data = await apiGet(qs);
-        setCachedChecksum(entry.path, expectedRev, effAlgo, data);
-        if (fromPreview && (reqId !== previewShaReqId || !state.previewEntry || state.previewEntry.path !== entry.path)) {
+        setCachedChecksum(entry.path, expectedRev, effAlgo, data, entry.rev || "");
+        if (fromPreview && (reqId !== previewShaReqId || !state.previewEntry || state.previewEntry.path !== entry.path || el.previewShaBar.hidden)) {
             return;
         }
         if (fromPreview) {
+            _setPreviewShaBusy(false);
             syncPreviewShaAlgoUi(effAlgo);
             state.previewShaPath = entry.path;
             state.previewShaRev = data.rev || expectedRev;
             state.previewShaDigest = data.digest;
             el.previewShaValue.textContent = data.digest;
             el.previewShaBar.hidden = false;
-        }
-        if (fromPreview && triggerBtn) {
-            triggerBtn.disabled = false;
-            triggerBtn.textContent = baseLabel;
+            if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = false;
+            _syncPreviewShaBtnUi();
         }
         if (autoCopy) {
-            const ok = await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
-            if (ok && fromPreview && triggerBtn) {
-                flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
-            }
+            await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
         }
     } catch (err) {
-        if (fromPreview && triggerBtn && reqId === previewShaReqId) {
-            triggerBtn.disabled = false;
-            triggerBtn.textContent = baseLabel;
-        }
-        if (!fromPreview || reqId === previewShaReqId) {
-            if (fromPreview && el.previewShaValue && !triggerBtn) {
-                el.previewShaValue.textContent = state.previewShaDigest || "";
-            }
+        if (fromPreview) {
+            if (reqId !== previewShaReqId) return;
+            _setPreviewShaBusy(false);
+            if (el.previewShaValue) el.previewShaValue.textContent = state.previewShaDigest || "";
+            if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = !state.previewShaDigest;
+            _syncPreviewShaBarOffset();
+            toast(formatApiError(err, `Failed to compute ${label}`), "error");
+        } else {
             toast(formatApiError(err, `Failed to compute ${label}`), "error");
         }
     }
@@ -256,6 +336,9 @@ function _applyImageTransform(animate = false) {
 
 function _computeFitScale() {
     if (!imgState.stageEl || !imgState.imgEl) return 1;
+    if (imgState.stageEl.clientWidth <= 0 || imgState.stageEl.clientHeight <= 0) {
+        return imgState.fitScale || 1;
+    }
     const sw = Math.max(1, imgState.stageEl.clientWidth - 16);
     const sh = Math.max(1, imgState.stageEl.clientHeight - 16);
     const nw = imgState.imgEl.naturalWidth || 1;
@@ -345,12 +428,8 @@ function switchImageInGallery(entry) {
     syncPreviewShaAlgoUi("sha256");
     _closeAllDropdowns?.();
     hidePreviewShaBar();
+    _syncPreviewShaAvailability(entry);
     _resetGetInfoState?.();
-    resetButtonFeedback(el.previewShaBtn);
-    if (el.previewShaBtn) {
-        el.previewShaBtn.disabled = false;
-        el.previewShaBtn.textContent = "Checksum";
-    }
 
     el.previewTitle.textContent = entry.name;
     el.previewTitle.title = entry.name;
@@ -358,6 +437,8 @@ function switchImageInGallery(entry) {
     el.previewMeta.textContent = metaText;
     el.previewMeta.title = metaText;
     el.previewDownloadLink.href = "/_tfb/download" + entry.href;
+    el.previewDownloadLink.title = "Download";
+    el.previewDownloadLink.setAttribute("aria-label", "Download");
 
     imgState.gridOn = ALPHA_IMAGE_EXTS.has(entryExt(entry.name));
     imgState.imgEl.classList.toggle("has-grid", imgState.gridOn);
@@ -699,7 +780,7 @@ function mountImagePreview(entry, rawUrl, { openExif = false } = {}) {
 
     if (typeof ResizeObserver === "function") {
         imgResizeObserver = new ResizeObserver(() => {
-            if (imgState.active && imgState.fitMode) {
+            if (imgState.active && imgState.fitMode && stage.clientWidth > 0 && stage.clientHeight > 0) {
                 setImageFit(false);
             }
         });

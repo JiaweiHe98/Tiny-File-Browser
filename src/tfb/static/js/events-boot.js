@@ -96,7 +96,13 @@ if (el.pathEditForm && el.pathEditInput) {
     });
     el.pathEditInput.addEventListener("blur", () => exitPathEditMode());
 }
-el.refreshBtn.addEventListener("click", () => loadDirectory(state.currentPath, { preserveScroll: true }));
+el.refreshBtn.addEventListener("click", () => {
+    pulseIconButton(el.refreshBtn, "is-spinning", 460);
+    loadDirectory(state.currentPath, { preserveScroll: true });
+});
+if (el.downloadDirBtn) {
+    el.downloadDirBtn.addEventListener("click", () => pulseIconButton(el.downloadDirBtn, "is-pulsing", 320));
+}
 if (el.syncStatus) {
     el.syncStatus.addEventListener("click", () => {
         if (state.watchFreshness === "uncertain" || !el.syncStatus.classList.contains("live")) {
@@ -393,7 +399,7 @@ el.tableWrap.addEventListener("scroll", () => {
     scheduleScrollIndicatorUpdate();
 }, { passive: true });
 if (el.previewInfoBody) {
-    el.previewInfoBody.addEventListener("scroll", () => closeAllDropdowns(), { passive: true });
+    el.previewInfoBody.addEventListener("scroll", handlePreviewInfoBodyScroll, { passive: true });
 }
 window.addEventListener("resize", () => {
     hideNameTooltip();
@@ -401,6 +407,7 @@ window.addEventListener("resize", () => {
     if (!state.pathEditing && state.breadcrumbs.length) {
         fitBreadcrumbs();
     }
+    _syncPreviewShaBarOffset();
     syncResizableColumns();
     scheduleScrollIndicatorUpdate();
 });

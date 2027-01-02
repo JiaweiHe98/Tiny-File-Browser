@@ -59,7 +59,7 @@
                     <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1"/><rect x="9" y="2.25" width="4.75" height="4.75" rx="1"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1"/><rect x="9" y="9" width="4.75" height="4.75" rx="1"/></svg>
                 </button>
             </div>
-            <a class="button compact-btn dir-zip-btn" id="download-dir-btn" href="/_tfb/archive/?format=zip" title="Download current folder as ZIP">ZIP</a>
+            <a class="icon-button header-row-btn dir-zip-btn" id="download-dir-btn" href="/_tfb/archive/?format=zip" title="Download current folder as ZIP" aria-label="Download current folder as ZIP"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.25h11v2.25h-11Z"/><path d="M3.5 6.5v6a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1v-6"/><path d="M8 8.25v3.5M6.5 10.5 8 12l1.5-1.5"/></svg></a>
             <button class="icon-button header-row-btn" id="prefs-btn" type="button" title="Preferences" aria-label="Preferences">
                 <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.1"/><path d="M7 1.8h2l.3 1.7 1 .4 1.4-1 1.4 1.4-1 1.4.4 1 1.7.3v2l-1.7.3-.4 1 1 1.4-1.4 1.4-1.4-1-1 .4-.3 1.7H7l-.3-1.7-1-.4-1.4 1-1.4-1.4 1-1.4-.4-1-1.7-.3V7l1.7-.3.4-1-1-1.4 1.4-1.4 1.4 1 1-.4Z"/></svg>
             </button>
@@ -209,28 +209,14 @@
             <div class="modal-actions">
                 <button class="button compact-btn preview-only-action" id="preview-head-btn" type="button" hidden>Head</button>
                 <button class="button compact-btn preview-only-action" id="preview-tail-btn" type="button" hidden>Tail</button>
-                <button class="button compact-btn preview-only-action" id="preview-wrap-btn" type="button" title="Toggle line wrap (soft wrap long lines)" hidden>Wrap: On</button>
-                <button class="button compact-btn preview-only-action" id="preview-copy-btn" type="button" hidden>Copy</button>
-                <button class="button compact-btn preview-only-action" id="preview-edit-btn" type="button" hidden>Edit</button>
+                <button class="icon-button preview-action-icon preview-only-action" id="preview-wrap-btn" type="button" aria-pressed="true" title="Line wrap: On (click to disable)" aria-label="Wrap: On" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4h11M2.5 8h8a2 2 0 1 1 0 4H8.5"/><path d="m10 10.5-1.75 1.5L10 13.5M2.5 12h3.5"/></svg><span class="sr-only">Wrap: On</span></button>
+                <button class="icon-button preview-action-icon preview-only-action" id="preview-copy-btn" type="button" title="Copy file content" aria-label="Copy file content" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg></button>
+                <button class="icon-button preview-action-icon preview-only-action" id="preview-edit-btn" type="button" title="Edit file" aria-label="Edit file" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.5l2 2L5 13H3v-2l8.5-8.5z"/></svg></button>
                 <button class="button compact-btn preview-only-action" id="preview-cancel-edit-btn" type="button" hidden>Cancel</button>
                 <button class="button compact-btn primary preview-only-action" id="preview-save-btn" type="button" title="Save (Ctrl+S)" hidden>Save</button>
-                <button class="button compact-btn preview-only-action" id="preview-hex-btn" type="button" title="Toggle Hex viewer" hidden>Hex</button>
-                <div class="tfb-dropdown preview-sha-group preview-only-action" id="preview-sha-dropdown" data-value="sha256">
-                    <button class="button compact-btn preview-sha-main-btn" id="preview-sha-btn" type="button" title="Calculate checksum (default: SHA-256)">Checksum</button>
-                    <button class="preview-sha-more-trigger" id="preview-sha-more-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Select checksum algorithm" title="Choose checksum algorithm">
-                        <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                    </button>
-                    <div class="dropdown-panel" id="preview-sha-menu" role="listbox" aria-label="Checksum algorithm" hidden>
-                        <button class="menu-item is-selected" type="button" role="option" data-value="sha256" aria-selected="true"><span>SHA-256</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                        <button class="menu-item" type="button" role="option" data-value="sha512" aria-selected="false"><span>SHA-512</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                        <button class="menu-item" type="button" role="option" data-value="sha384" aria-selected="false"><span>SHA-384</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                        <button class="menu-item" type="button" role="option" data-value="sha1" aria-selected="false"><span>SHA-1</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                        <button class="menu-item" type="button" role="option" data-value="md5" aria-selected="false"><span>MD5</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                        <button class="menu-item" type="button" role="option" data-value="blake2b" aria-selected="false"><span>BLAKE2b</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                        <button class="menu-item" type="button" role="option" data-value="blake2s" aria-selected="false"><span>BLAKE2s</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
-                    </div>
-                </div>
-                <a class="button compact-btn primary" id="preview-download-link" href="#">Download</a>
+                <button class="icon-button preview-action-icon preview-only-action" id="preview-hex-btn" type="button" aria-pressed="false" title="Inspect in Hex viewer" aria-label="Inspect in Hex viewer" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.75"/><path d="M5 6h2M9 6h2M5 10h2M9 10h2"/></svg><span class="sr-only">Hex</span></button>
+                <button class="icon-button preview-action-icon" id="preview-sha-btn" type="button" aria-pressed="false" title="Show checksum" aria-label="Show checksum" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.25 2.75 4.75 13.25M11.25 2.75 9.75 13.25M2.75 6h10.5M2.25 10h10.5"/></svg></button>
+                <a class="icon-button primary preview-action-icon" id="preview-download-link" href="#" title="Download" aria-label="Download"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.75M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 12.75h10.5"/></svg></a>
             </div>
             <div class="modal-window-controls">
                 <button class="icon-button" id="preview-fullscreen-btn" type="button" title="Fullscreen (f)" aria-label="Enter fullscreen" aria-pressed="false">
@@ -263,7 +249,7 @@
                     </div>
                 </div>
                 <code id="preview-sha-value" class="preview-sha-value"></code>
-                <button class="button compact-btn" id="preview-sha-copy-btn" type="button">Copy</button>
+                <button class="icon-button preview-sha-copy-btn" id="preview-sha-copy-btn" type="button" title="Copy checksum" aria-label="Copy checksum"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg></button>
                 <button class="icon-button preview-sha-close-btn" id="preview-sha-close-btn" type="button" title="Hide checksum" aria-label="Hide checksum">&times;</button>
             </div>
             <div id="preview-body" class="preview-body" role="tabpanel" aria-labelledby="preview-tab-preview"></div>

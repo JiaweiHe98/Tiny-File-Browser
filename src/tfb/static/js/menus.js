@@ -373,7 +373,7 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
         if (!pinned.is_dir) {
             _appendMenuButton("Preview", () => openPreview(entry));
             _appendMenuButton("Get Info", () => openGetInfo(pinned));
-            if (pinned.kind !== "other" && pinned.size !== null && pinned.size !== undefined) {
+            if (isChecksumEligibleEntry(pinned)) {
                 _appendChecksumSubmenu(pinned);
             }
             _appendMenuLink("Download", "/_tfb/download" + pinned.href);
@@ -548,17 +548,35 @@ function positionDropdownPanel(trigger, panel) {
     }
 }
 
+let infoBodyOpenDropdownPanel = null;
+let infoBodyDropdownScrollTop = null;
+
+function handlePreviewInfoBodyScroll() {
+    if (!el.previewInfoBody || !infoBodyOpenDropdownPanel || infoBodyOpenDropdownPanel.hidden) return;
+    if (infoBodyDropdownScrollTop === null) return;
+    if (Math.abs(el.previewInfoBody.scrollTop - infoBodyDropdownScrollTop) < 1) return;
+    closeAllDropdowns();
+}
+
 function setDropdownOpen(trigger, panel, isOpen) {
     if (!trigger || !panel) return;
     if (!isOpen) {
         _resetDropdownPanelPosition(panel);
         panel.hidden = true;
         trigger.setAttribute("aria-expanded", "false");
+        if (panel === infoBodyOpenDropdownPanel) {
+            infoBodyOpenDropdownPanel = null;
+            infoBodyDropdownScrollTop = null;
+        }
         return;
     }
     panel.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
     positionDropdownPanel(trigger, panel);
+    if (el.previewInfoBody && el.previewInfoBody.contains(panel)) {
+        infoBodyOpenDropdownPanel = panel;
+        infoBodyDropdownScrollTop = el.previewInfoBody.scrollTop;
+    }
 }
 
 function closeAllDropdowns(exceptPanel = null) {
@@ -593,18 +611,25 @@ function closeAllDropdowns(exceptPanel = null) {
         setDropdownOpen(el.prefsTimeTrigger, el.prefsTimePanel, false);
         closed = true;
     }
-    if (exceptPanel !== el.previewShaMenu && el.previewShaMenu && !el.previewShaMenu.hidden) {
-        setDropdownOpen(el.previewShaMoreBtn, el.previewShaMenu, false);
-        closed = true;
-    }
     if (exceptPanel !== el.previewShaAlgoPanel && el.previewShaAlgoPanel && !el.previewShaAlgoPanel.hidden) {
         setDropdownOpen(el.previewShaAlgoTrigger, el.previewShaAlgoPanel, false);
         closed = true;
     }
-    const infoAlgoPanel = document.getElementById("info-checksum-algo-panel");
-    const infoAlgoTrigger = document.getElementById("info-checksum-algo-trigger");
-    if (exceptPanel !== infoAlgoPanel && infoAlgoPanel && !infoAlgoPanel.hidden) {
-        setDropdownOpen(infoAlgoTrigger, infoAlgoPanel, false);
+    if (
+        infoBodyOpenDropdownPanel
+        && exceptPanel !== infoBodyOpenDropdownPanel
+        && !infoBodyOpenDropdownPanel.hidden
+    ) {
+        const trig = infoBodyOpenDropdownPanel.parentElement
+            ? infoBodyOpenDropdownPanel.parentElement.querySelector(".dropdown-trigger")
+            : null;
+        if (trig) setDropdownOpen(trig, infoBodyOpenDropdownPanel, false);
+        else {
+            _resetDropdownPanelPosition(infoBodyOpenDropdownPanel);
+            infoBodyOpenDropdownPanel.hidden = true;
+            infoBodyOpenDropdownPanel = null;
+            infoBodyDropdownScrollTop = null;
+        }
         closed = true;
     }
     return closed;
@@ -772,33 +797,6 @@ function initDropdowns() {
             el.prefsTimeTrigger.focus();
         });
         bindDropdownKeyboard(el.prefsTimeTrigger, el.prefsTimePanel);
-    }
-
-    if (el.previewShaMoreBtn && el.previewShaMenu) {
-        el.previewShaMoreBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            const willOpen = el.previewShaMenu.hidden;
-            closeAllDropdowns(willOpen ? el.previewShaMenu : null);
-            setDropdownOpen(el.previewShaMoreBtn, el.previewShaMenu, willOpen);
-        });
-        el.previewShaMenu.addEventListener("click", (ev) => {
-            const option = ev.target.closest("[role='option']");
-            if (!option) return;
-            const nextAlgo = option.dataset.value;
-            closeAllDropdowns();
-            if (state.previewEntry) {
-                showChecksum(state.previewEntry, {
-                    fromPreview: true,
-                    triggerBtn: el.previewShaBtn,
-                    algo: nextAlgo,
-                    autoCopy: true,
-                });
-            } else {
-                syncPreviewShaAlgoUi(nextAlgo);
-            }
-            el.previewShaMoreBtn.focus();
-        });
-        bindDropdownKeyboard(el.previewShaMoreBtn, el.previewShaMenu);
     }
 
     if (el.previewShaAlgoTrigger && el.previewShaAlgoPanel) {
