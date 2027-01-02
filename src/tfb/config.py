@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "Tiny File Browser"
-__version__ = "2.3.4"
+__version__ = "2.3.5"
 INTERNAL_PREFIX = "/_tfb"
 
 

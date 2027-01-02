@@ -1,6 +1,6 @@
 # Tiny File Browser v2.3.5 — Select All Alignment Fix (#48) & Dropdown/Sort Polish
 
-> **Current Step:** `Wave 1a` (complete, ready for `Wave 1b`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ▶` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
+> **Current Step:** `Release-A` (complete, ready for `Release-B`) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ✓` · `Release-A ✓` · `Release-B ▶` · `Release-C ○`  
 > **Baseline:** `v2.3.4` (`ff10c43`) | **Delivery:** Single-pass (`1 Dev` → `1 Test` → `Release`; no `Prep-B`)  
 > **Canonical Contracts:** [architecture/frontend-ui.md](architecture/frontend-ui.md) · [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md)
 
