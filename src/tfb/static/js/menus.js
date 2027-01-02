@@ -109,14 +109,16 @@ function openRowMenu(entry, anchorOrPoint, itemEl = null) {
     if (accessible) {
         if (!pinned.is_dir) {
             _appendMenuButton("Preview", () => openPreview(entry));
+            _appendMenuButton("Get Info", () => openGetInfo(pinned));
             _appendMenuLink("Download", "/_tfb/download" + pinned.href);
             _appendMenuButton("Copy curl command", () => copyCurlCommand(pinned));
-            _appendMenuButton("SHA-256 checksum", () => showChecksum(pinned));
+            _appendMenuButton("Checksum", () => openGetInfo(pinned, { autoChecksum: true }));
             _appendMenuButton("Compare with...", async () => {
                 const target = await pickFileForDiff(entry);
                 if (target) openDiff(pinned.path, target);
             });
         } else {
+            _appendMenuButton("Get Info", () => openGetInfo(pinned));
             _appendMenuLink("Download ZIP", "/_tfb/archive" + pinned.href + "?format=zip");
             _appendMenuLink("Download TAR.GZ", "/_tfb/archive" + pinned.href + "?format=tar&compress=1");
         }
@@ -244,6 +246,24 @@ function closeAllDropdowns(exceptPanel = null) {
         setDropdownOpen(el.sortTrigger, el.sortPanel, false);
         closed = true;
     }
+    if (exceptPanel !== el.prefsDatePanel && el.prefsDatePanel && !el.prefsDatePanel.hidden) {
+        setDropdownOpen(el.prefsDateTrigger, el.prefsDatePanel, false);
+        closed = true;
+    }
+    if (exceptPanel !== el.prefsTimePanel && el.prefsTimePanel && !el.prefsTimePanel.hidden) {
+        setDropdownOpen(el.prefsTimeTrigger, el.prefsTimePanel, false);
+        closed = true;
+    }
+    if (exceptPanel !== el.previewShaAlgoPanel && el.previewShaAlgoPanel && !el.previewShaAlgoPanel.hidden) {
+        setDropdownOpen(el.previewShaAlgoTrigger, el.previewShaAlgoPanel, false);
+        closed = true;
+    }
+    const infoAlgoPanel = document.getElementById("info-checksum-algo-panel");
+    const infoAlgoTrigger = document.getElementById("info-checksum-algo-trigger");
+    if (exceptPanel !== infoAlgoPanel && infoAlgoPanel && !infoAlgoPanel.hidden) {
+        setDropdownOpen(infoAlgoTrigger, infoAlgoPanel, false);
+        closed = true;
+    }
     return closed;
 }
 
@@ -297,6 +317,7 @@ function bindDropdownKeyboard(trigger, panel) {
             list[(idx - 1 + list.length) % list.length].focus();
         } else if (ev.key === "Escape") {
             ev.preventDefault();
+            ev.stopPropagation();
             closeAllDropdowns();
             trigger.focus();
         }
@@ -368,6 +389,65 @@ function initDropdowns() {
             _renderView();
         });
     }
+
+    if (el.prefsDateTrigger && el.prefsDatePanel) {
+        el.prefsDateTrigger.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = el.prefsDatePanel.hidden;
+            closeAllDropdowns(willOpen ? el.prefsDatePanel : null);
+            setDropdownOpen(el.prefsDateTrigger, el.prefsDatePanel, willOpen);
+        });
+        el.prefsDatePanel.addEventListener("click", (ev) => {
+            const option = ev.target.closest("[role='option']");
+            if (!option) return;
+            state.prefs = { ...state.prefs, dateFormat: option.dataset.value };
+            closeAllDropdowns();
+            _onPrefsChanged?.();
+            el.prefsDateTrigger.focus();
+        });
+        bindDropdownKeyboard(el.prefsDateTrigger, el.prefsDatePanel);
+    }
+
+    if (el.prefsTimeTrigger && el.prefsTimePanel) {
+        el.prefsTimeTrigger.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = el.prefsTimePanel.hidden;
+            closeAllDropdowns(willOpen ? el.prefsTimePanel : null);
+            setDropdownOpen(el.prefsTimeTrigger, el.prefsTimePanel, willOpen);
+        });
+        el.prefsTimePanel.addEventListener("click", (ev) => {
+            const option = ev.target.closest("[role='option']");
+            if (!option) return;
+            state.prefs = { ...state.prefs, timeFormat: option.dataset.value };
+            closeAllDropdowns();
+            _onPrefsChanged?.();
+            el.prefsTimeTrigger.focus();
+        });
+        bindDropdownKeyboard(el.prefsTimeTrigger, el.prefsTimePanel);
+    }
+
+    if (el.previewShaAlgoTrigger && el.previewShaAlgoPanel) {
+        el.previewShaAlgoTrigger.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = el.previewShaAlgoPanel.hidden;
+            closeAllDropdowns(willOpen ? el.previewShaAlgoPanel : null);
+            setDropdownOpen(el.previewShaAlgoTrigger, el.previewShaAlgoPanel, willOpen);
+        });
+        el.previewShaAlgoPanel.addEventListener("click", (ev) => {
+            const option = ev.target.closest("[role='option']");
+            if (!option) return;
+            const nextAlgo = option.dataset.value;
+            closeAllDropdowns();
+            if (state.previewEntry) {
+                showChecksum(state.previewEntry, { fromPreview: true, algo: nextAlgo, autoCopy: false });
+            } else {
+                syncPreviewShaAlgoUi(nextAlgo);
+            }
+            el.previewShaAlgoTrigger.focus();
+        });
+        bindDropdownKeyboard(el.previewShaAlgoTrigger, el.previewShaAlgoPanel);
+    }
 }
 
 _closeAllDropdowns = closeAllDropdowns;
+_bindDropdownKeyboard = bindDropdownKeyboard;

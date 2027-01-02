@@ -288,6 +288,7 @@ def _diff_file_meta(
         "mime": mime,
         "size": size,
         "size_human": human_size(size),
+        "mtime": mtime,
         "mtime_str": format_time(mtime) if mtime is not None else "",
         "preview": preview,
     }

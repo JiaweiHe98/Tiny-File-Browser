@@ -568,7 +568,12 @@ function _renderNonTextDiff(data) {
     ];
     if (isImage) rows.push(["Dimensions", fmtDim(a), fmtDim(b), (a.width || 0) !== (b.width || 0) || (a.height || 0) !== (b.height || 0)]);
     rows.push(
-        ["Modified", a.mtime_str || "\u2014", b.mtime_str || "\u2014", false],
+        [
+            "Modified",
+            formatTimestamp(a.mtime, { fallback: a.mtime_str || "\u2014" }),
+            formatTimestamp(b.mtime, { fallback: b.mtime_str || "\u2014" }),
+            false,
+        ],
         ["SHA-256", a.sha256, b.sha256, Boolean(a.sha256 && b.sha256 && a.sha256 !== b.sha256), "h"],
         ["Actions", a, b, false, "a"],
     );
@@ -705,4 +710,12 @@ function _buildUnifiedPatch(data) {
     }
     return out.join("");
 }
+
+function refreshDiffTimestamps() {
+    if (el.diffDialog && el.diffDialog.open && diffState.data && diffState.data.mode !== "text") {
+        _renderNonTextDiff(diffState.data);
+    }
+}
+
+_refreshDiffTimestamps = refreshDiffTimestamps;
 

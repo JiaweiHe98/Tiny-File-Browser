@@ -17,10 +17,12 @@ from .fs import (
     _FS_ETAG_HASH_MAX_BYTES,
     _make_base_entry_rev,
     breadcrumbs_for,
+    compute_dir_stats,
     disk_usage_info,
     display_path_for,
     entry_kind_from_mode,
     inspect_text_bytes,
+    is_active_staging_path,
     is_binary_bytes,
     list_directory,
     make_content_rev,
@@ -31,12 +33,15 @@ from .fs import (
     resolve_entry_path,
     rev_matches_entry,
     search_entries,
+    stat_entry_details,
     web_path_for,
 )
 from .http_base import _etag_matches
 from .integrity import (
+    _INT_CHECKSUM_ALGORITHMS,
     _fs_stat_sig,
     close_fd_quiet,
+    verify_open_file_digest,
     verify_open_file_sha256,
     verify_open_range_sha256,
 )
@@ -188,6 +193,7 @@ class _HttpReadApiMixin:
 
     def api_checksum(self, query: dict[str, list[str]], head_only: bool = False) -> None:
         raw_path = query.get("path", [""])[0]
+        algo = query["algo"][0].strip().lower() if "algo" in query else "sha256"
         expected_rev = query.get("expected_rev", [""])[0].strip()
         expected_kind = query.get("expected_kind", [""])[0].strip()
         has_expected = bool(expected_rev or expected_kind)
@@ -208,6 +214,53 @@ class _HttpReadApiMixin:
             if leaf_entry is None:
                 self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
                 return
+        else:
+            target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+            if target is None:
+                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
+                return
+
+        if algo not in _INT_CHECKSUM_ALGORITHMS:
+            self.send_json(
+                {
+                    "ok": False,
+                    "code": "unsupported_algorithm",
+                    "error": f"unsupported checksum algorithm: {algo or '(empty)'}",
+                    "supported": list(_INT_CHECKSUM_ALGORITHMS),
+                },
+                HTTPStatus.BAD_REQUEST,
+                head_only=head_only,
+            )
+            return
+        if algo != "sha256":
+            avail = {name.lower() for name in hashlib.algorithms_available}
+            if algo not in avail:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "code": "algorithm_unavailable",
+                        "error": f"checksum algorithm '{algo}' is not available on this Python build",
+                    },
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    head_only=head_only,
+                )
+                return
+            try:
+                hashlib.new(algo)
+            except ValueError:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "code": "algorithm_unavailable",
+                        "error": f"checksum algorithm '{algo}' is not available on this Python build",
+                    },
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    head_only=head_only,
+                )
+                return
+
+        if has_expected:
+            assert leaf_entry is not None
             try:
                 lstat_before = leaf_entry.lstat()
             except FileNotFoundError:
@@ -227,15 +280,14 @@ class _HttpReadApiMixin:
                     return
             resp_target = leaf_entry
         else:
-            target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
-            if target is None:
-                self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
-                return
+            assert target is not None
             if not target.exists() or not target.is_file():
                 self.send_json({"ok": False, "error": "checksum requires an existing regular file"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
                 return
             resp_target = target
 
+        need_sha256 = bool(has_expected and expected_rev and expected_rev.count(":") >= 7)
+        sha256_digest: str | None = None
         self._begin_transfer()
         fd = -1
         try:
@@ -278,7 +330,16 @@ class _HttpReadApiMixin:
                     ):
                         _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_mid)
                         return
-                    digest, st, stable = verify_open_file_sha256(f, chunk_size=self.cfg.chunk_size)
+                    if algo == "sha256":
+                        digest, st, stable = verify_open_file_sha256(f, chunk_size=self.cfg.chunk_size)
+                        sha256_digest = digest
+                    else:
+                        digest, sha256_digest, st, stable = verify_open_file_digest(
+                            f,
+                            algorithm=algo,
+                            chunk_size=self.cfg.chunk_size,
+                            also_sha256=need_sha256,
+                        )
                 try:
                     lstat_after = leaf_entry.lstat()
                 except FileNotFoundError:
@@ -300,7 +361,7 @@ class _HttpReadApiMixin:
                 if _fs_stat_sig(lstat_after) != _fs_stat_sig(lstat_before):
                     _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_after)
                     return
-                if expected_rev and not rev_matches_entry(expected_rev, leaf_entry, st, digest):
+                if expected_rev and not rev_matches_entry(expected_rev, leaf_entry, st, sha256_digest):
                     _send_conflict(f"'{leaf_entry.name}' changed on disk; please refresh", leaf_entry, lstat_after)
                     return
             else:
@@ -310,7 +371,16 @@ class _HttpReadApiMixin:
                     if not _stat.S_ISREG(st_open.st_mode):
                         self.send_json({"ok": False, "error": "checksum requires an existing regular file"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
                         return
-                    digest, st, stable = verify_open_file_sha256(f, chunk_size=self.cfg.chunk_size)
+                    if algo == "sha256":
+                        digest, st, stable = verify_open_file_sha256(f, chunk_size=self.cfg.chunk_size)
+                        sha256_digest = digest
+                    else:
+                        digest, sha256_digest, st, stable = verify_open_file_digest(
+                            f,
+                            algorithm=algo,
+                            chunk_size=self.cfg.chunk_size,
+                            also_sha256=False,
+                        )
                 try:
                     st_after: os.stat_result | None = target.stat()
                 except OSError:
@@ -333,14 +403,15 @@ class _HttpReadApiMixin:
             return
         finally:
             self._end_transfer()
+        rev_out = make_content_rev(st, digest) if algo == "sha256" else _make_base_entry_rev(resp_target, st)
         self.send_json(
             {
                 "ok": True,
                 "path": display_path_for(self.root, resp_target),
-                "algorithm": "sha256",
+                "algorithm": algo,
                 "digest": digest,
                 "size": st.st_size,
-                "rev": make_content_rev(st, digest),
+                "rev": rev_out,
             },
             head_only=head_only,
         )
@@ -741,3 +812,83 @@ class _HttpReadApiMixin:
         finally:
             self._end_transfer()
         self.send_json(result, head_only=head_only)
+
+    def api_stat(self, query: dict[str, list[str]], head_only: bool = False) -> None:
+        raw_path = query.get("path", ["/"])[0]
+        entry = resolve_entry_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+        if entry is None:
+            self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
+            return
+        if is_active_staging_path(entry):
+            self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND, head_only=head_only)
+            return
+        try:
+            entry.lstat()
+        except FileNotFoundError:
+            self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND, head_only=head_only)
+            return
+        except OSError as exc:
+            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
+            return
+
+        details = stat_entry_details(self.root, entry, follow_symlinks=self.cfg.follow_symlinks)
+        if details is None:
+            self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND, head_only=head_only)
+            return
+
+        image_dimensions: dict[str, int] | None = None
+        if (
+            details.get("preview") == "image"
+            and not details.get("broken")
+            and not details.get("escaped")
+            and not details.get("is_dir")
+        ):
+            try:
+                img_target = entry if details.get("kind") == "file" else entry.resolve(strict=True)
+                meta = extract_image_exif(img_target)
+                w = meta.get("width")
+                h = meta.get("height")
+                if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                    image_dimensions = {"width": w, "height": h}
+            except OSError:
+                image_dimensions = None
+        details["image_dimensions"] = image_dimensions
+
+        payload: dict[str, object] = {"ok": True}
+        payload.update(details)
+        self.send_json(payload, head_only=head_only)
+
+    def api_dir_stats(self, query: dict[str, list[str]], head_only: bool = False) -> None:
+        raw_path = query.get("path", ["/"])[0]
+        target = resolve_browse_path(self.root, raw_path, follow_symlinks=self.cfg.follow_symlinks)
+        if target is None:
+            self.send_json({"ok": False, "error": "path is outside the browse root"}, HTTPStatus.FORBIDDEN, head_only=head_only)
+            return
+        if not target.exists():
+            self.send_json({"ok": False, "error": "path does not exist"}, HTTPStatus.NOT_FOUND, head_only=head_only)
+            return
+        if not target.is_dir():
+            self.send_json({"ok": False, "error": "path is not a directory"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
+            return
+
+        self._begin_transfer()
+        try:
+            stats = compute_dir_stats(
+                self.root,
+                target,
+                max_seconds=5.0,
+                max_entries=50000,
+                follow_symlinks=self.cfg.follow_symlinks,
+            )
+        except OSError as exc:
+            self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.FORBIDDEN, head_only=head_only)
+            return
+        finally:
+            self._end_transfer()
+
+        payload: dict[str, object] = {
+            "ok": True,
+            "path": display_path_for(self.root, target),
+        }
+        payload.update(stats)
+        self.send_json(payload, head_only=head_only)

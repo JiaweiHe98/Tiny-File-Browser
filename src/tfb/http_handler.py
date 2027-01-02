@@ -104,6 +104,12 @@ class FileBrowserHandler(
         if parsed.path == f"{INTERNAL_PREFIX}/api/diff":
             self.api_diff(query, head_only=head_only)
             return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/stat":
+            self.api_stat(query, head_only=head_only)
+            return
+        if parsed.path == f"{INTERNAL_PREFIX}/api/dir-stats":
+            self.api_dir_stats(query, head_only=head_only)
+            return
 
         if parsed.path.startswith(f"{INTERNAL_PREFIX}/download"):
             rel = parsed.path[len(f"{INTERNAL_PREFIX}/download"):] or "/"

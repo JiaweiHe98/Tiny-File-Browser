@@ -89,10 +89,564 @@ function _setEditorPhase(phase) {
     }
 }
 
+const infoState = {
+    path: "",
+    entry: null,
+    stat: null,
+    loading: false,
+    error: "",
+    reqId: 0,
+    dirStats: null,
+    dirStatsLoading: false,
+    dirStatsError: "",
+    dirStatsCanceled: false,
+    dirStatsReqId: 0,
+    dirStatsController: null,
+    algo: "sha256",
+    checksumLoading: false,
+    checksumError: "",
+    checksumReqId: 0,
+    checksumDigest: "",
+    previewLoaded: false,
+    autoChecksum: false,
+};
+
+function _clearInfoChecksumState() {
+    infoState.checksumReqId += 1;
+    infoState.checksumLoading = false;
+    infoState.checksumError = "";
+    infoState.checksumDigest = "";
+}
+
+function cancelDirStats({ silent = false } = {}) {
+    const hadController = Boolean(infoState.dirStatsController);
+    infoState.dirStatsReqId += 1;
+    if (infoState.dirStatsController) {
+        try { infoState.dirStatsController.abort(); } catch (_) {}
+        infoState.dirStatsController = null;
+    }
+    if (infoState.dirStatsLoading) {
+        infoState.dirStatsLoading = false;
+        infoState.dirStatsCanceled = !silent && hadController;
+        if (!silent && state.previewTab === "info" && infoState.stat) {
+            renderGetInfoBody();
+        }
+    }
+}
+
+function resetInfoState() {
+    cancelDirStats({ silent: true });
+    infoState.reqId += 1;
+    _clearInfoChecksumState();
+    infoState.path = "";
+    infoState.entry = null;
+    infoState.stat = null;
+    infoState.loading = false;
+    infoState.error = "";
+    infoState.dirStats = null;
+    infoState.dirStatsError = "";
+    infoState.dirStatsCanceled = false;
+    infoState.algo = "sha256";
+    infoState.previewLoaded = false;
+    infoState.autoChecksum = false;
+    if (el.previewInfoBody) el.previewInfoBody.innerHTML = "";
+}
+
+function _syncPreviewTabsUi() {
+    const isInfo = state.previewTab === "info";
+    if (el.previewDialog) el.previewDialog.classList.toggle("is-info-tab", isInfo);
+    if (el.previewTabPreview) {
+        el.previewTabPreview.classList.toggle("active", !isInfo);
+        el.previewTabPreview.setAttribute("aria-selected", !isInfo ? "true" : "false");
+    }
+    if (el.previewTabInfo) {
+        el.previewTabInfo.classList.toggle("active", isInfo);
+        el.previewTabInfo.setAttribute("aria-selected", isInfo ? "true" : "false");
+    }
+    if (el.previewBody) el.previewBody.hidden = isInfo;
+    if (el.previewInfoBody) el.previewInfoBody.hidden = !isInfo;
+}
+
+function _mountFilePreviewContent(entry, { startInHex = false, openExif = false } = {}) {
+    infoState.previewLoaded = true;
+    const isKnownBin = KNOWN_BINARY_EXTS.has(entryExt(entry.name));
+    state.previewIsBinary = entry.preview === null && (startInHex || isKnownBin);
+    el.previewDownloadLink.href = "/_tfb/download" + entry.href;
+    el.previewDownloadLink.textContent = "Download";
+    el.previewNotice.hidden = true;
+    el.previewHeadBtn.hidden = true;
+    el.previewTailBtn.hidden = true;
+    el.previewWrapBtn.hidden = true;
+    el.previewCopyBtn.hidden = true;
+    el.previewEditBtn.hidden = true;
+    el.previewSaveBtn.hidden = true;
+    el.previewBody.innerHTML = "<p class='muted-meta'>Loading preview...</p>";
+
+    el.previewDialog.classList.toggle(
+        "has-exif-open",
+        Boolean(entry.preview === "image" && !startInHex && (openExif || state.previewExifPinned))
+    );
+    if (startInHex) {
+        mountHexViewer(entry);
+        return;
+    }
+    const rawUrl = "/_tfb/raw" + entry.href;
+    if (entry.preview === "image") {
+        mountImagePreview(entry, rawUrl, { openExif });
+        return;
+    }
+    if (entry.preview === "video") {
+        el.previewBody.innerHTML = `<div class="preview-media-wrap"><video controls autoplay src="${rawUrl}"></video></div>`;
+        return;
+    }
+    if (entry.preview === "audio") {
+        el.previewBody.innerHTML = `<div class="preview-media-wrap"><audio controls autoplay src="${rawUrl}"></audio></div>`;
+        return;
+    }
+    if (entry.preview === "pdf") {
+        el.previewBody.innerHTML = `<iframe class="preview-iframe" src="${rawUrl}"></iframe>`;
+        return;
+    }
+    if (entry.preview === null && isKnownBin) {
+        renderBinarySummaryCard(entry);
+        return;
+    }
+    return loadTextPreview(entry, false);
+}
+
+function switchPreviewTab(tab) {
+    const entry = state.previewEntry;
+    if (!entry) return;
+    if (entry.is_dir && tab === "preview") return;
+    const next = tab === "info" ? "info" : "preview";
+    _closeAllDropdowns?.();
+    if (next === "info") {
+        hidePreviewShaBar();
+        if (el.previewNotice) el.previewNotice.hidden = true;
+        if (el.previewDialog) el.previewDialog.classList.remove("has-exif-open");
+    } else if (infoState.previewLoaded && entry.preview === "image" && !hexState.active && state.previewExifOpen) {
+        if (el.previewDialog) el.previewDialog.classList.add("has-exif-open");
+    }
+    state.previewTab = next;
+    _syncPreviewTabsUi();
+    if (next === "info") {
+        if (!infoState.stat && !infoState.loading) {
+            loadGetInfoStat(entry);
+        } else {
+            renderGetInfoBody();
+        }
+    } else if (!infoState.previewLoaded && !entry.is_dir) {
+        _mountFilePreviewContent(entry);
+    }
+}
+
+function _infoFormatCopyRow(dl, label, value, { copyValue = null, copyLabel = label } = {}) {
+    if (value === null || value === undefined || value === "") return;
+    const row = mkEl("div", "info-row");
+    row.appendChild(mkEl("dt", "", label));
+    row.appendChild(mkEl("dd", "", String(value)));
+    if (copyValue !== false) {
+        const valToCopy = copyValue === null ? String(value) : String(copyValue);
+        const btn = mkEl("button", "button compact-btn info-copy-btn", "Copy");
+        btn.type = "button";
+        btn.setAttribute("aria-label", `Copy ${copyLabel}`);
+        btn.addEventListener("click", async () => {
+            const ok = await copyText(valToCopy, `${copyLabel} copied`);
+            if (ok) flashButtonCopied(btn, { label: "\u2713 Copied", duration: 1500 });
+        });
+        row.appendChild(btn);
+    }
+    dl.appendChild(row);
+}
+
+async function calculateInfoChecksum(algo = infoState.algo, { autoCopy = false } = {}) {
+    const stat = infoState.stat;
+    if (!stat || stat.is_dir || stat.broken || stat.escaped || stat.kind === "other") return;
+    const effAlgo = String(algo || "sha256").toLowerCase();
+    const label = checksumAlgoLabel(effAlgo);
+    infoState.algo = effAlgo;
+    const rev = stat.rev || (state.previewEntry && state.previewEntry.rev) || "";
+    const cached = getCachedChecksum(stat.path, rev, effAlgo);
+    if (cached && cached.digest) {
+        infoState.checksumLoading = false;
+        infoState.checksumError = "";
+        infoState.checksumDigest = cached.digest;
+        if (state.previewTab === "info") renderGetInfoBody();
+        if (autoCopy) {
+            await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
+        }
+        return;
+    }
+
+    const reqId = (infoState.checksumReqId += 1);
+    infoState.checksumLoading = true;
+    infoState.checksumError = "";
+    infoState.checksumDigest = "";
+    if (state.previewTab === "info") renderGetInfoBody();
+    try {
+        const qs = "/_tfb/api/checksum?path=" + encodeURIComponent(stat.path)
+            + (effAlgo === "sha256" ? "" : ("&algo=" + encodeURIComponent(effAlgo)));
+        const data = await apiGet(qs);
+        setCachedChecksum(stat.path, rev, effAlgo, data);
+        if (reqId !== infoState.checksumReqId || !infoState.stat || infoState.stat.path !== stat.path) return;
+        infoState.checksumLoading = false;
+        infoState.checksumDigest = data.digest || "";
+        if (state.previewTab === "info") renderGetInfoBody();
+        if (autoCopy && data.digest) {
+            await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
+        }
+    } catch (err) {
+        if (reqId !== infoState.checksumReqId || !infoState.stat || infoState.stat.path !== stat.path) return;
+        infoState.checksumLoading = false;
+        infoState.checksumError = formatApiError(err, `Failed to compute ${label}`);
+        if (state.previewTab === "info") renderGetInfoBody();
+    }
+}
+
+async function calculateDirStats() {
+    const stat = infoState.stat;
+    if (!stat || !stat.is_dir || stat.broken || stat.escaped) return;
+    cancelDirStats({ silent: true });
+    const reqId = (infoState.dirStatsReqId += 1);
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    infoState.dirStatsController = controller;
+    infoState.dirStatsLoading = true;
+    infoState.dirStatsError = "";
+    infoState.dirStatsCanceled = false;
+    if (state.previewTab === "info") renderGetInfoBody();
+    try {
+        const data = await apiGet(
+            "/_tfb/api/dir-stats?path=" + encodeURIComponent(stat.path),
+            controller ? { signal: controller.signal } : {}
+        );
+        if (reqId !== infoState.dirStatsReqId || !infoState.stat || infoState.stat.path !== stat.path) return;
+        infoState.dirStatsController = null;
+        infoState.dirStatsLoading = false;
+        infoState.dirStats = data;
+        if (state.previewTab === "info") renderGetInfoBody();
+    } catch (err) {
+        if (reqId !== infoState.dirStatsReqId) return;
+        infoState.dirStatsController = null;
+        infoState.dirStatsLoading = false;
+        if (err && err.name === "AbortError") {
+            infoState.dirStatsCanceled = true;
+        } else {
+            infoState.dirStatsError = formatApiError(err, "Failed to calculate folder statistics");
+        }
+        if (state.previewTab === "info") renderGetInfoBody();
+    }
+}
+
+function renderGetInfoBody() {
+    if (!el.previewInfoBody) return;
+    el.previewInfoBody.innerHTML = "";
+    if (infoState.loading) {
+        el.previewInfoBody.appendChild(mkEl("p", "muted-meta", "Loading file information..."));
+        return;
+    }
+    if (infoState.error) {
+        const errBox = mkEl("div", "info-section");
+        errBox.appendChild(mkEl("p", "muted-meta", infoState.error));
+        const retryBtn = mkEl("button", "button compact-btn", "Retry");
+        retryBtn.type = "button";
+        retryBtn.id = "info-refresh-btn";
+        retryBtn.addEventListener("click", () => state.previewEntry && loadGetInfoStat(state.previewEntry, { forceRefresh: true }));
+        errBox.appendChild(retryBtn);
+        el.previewInfoBody.appendChild(errBox);
+        return;
+    }
+    const stat = infoState.stat;
+    if (!stat) return;
+
+    const head = mkEl("div", "info-header-bar");
+    const headMain = mkEl("div", "info-header-main");
+    headMain.appendChild(createEntryIcon(stat));
+    headMain.appendChild(mkEl("span", "info-header-name", stat.name || "/"));
+    const kindLabel = stat.kind === "dir"
+        ? "Folder"
+        : (stat.kind === "symlink" ? (stat.broken ? "Broken symlink" : (stat.escaped ? "Symlink (outside root)" : "Symlink")) : (stat.kind === "file" ? "File" : "Special"));
+    headMain.appendChild(mkEl("span", "tag-pill" + (stat.broken ? " danger" : (stat.escaped ? " warn" : "")), kindLabel));
+    head.appendChild(headMain);
+
+    const refreshBtn = mkEl("button", "button compact-btn", "Refresh");
+    refreshBtn.type = "button";
+    refreshBtn.id = "info-refresh-btn";
+    refreshBtn.addEventListener("click", () => loadGetInfoStat(state.previewEntry || stat, { forceRefresh: true }));
+    head.appendChild(refreshBtn);
+    el.previewInfoBody.appendChild(head);
+
+    // Core metadata
+    const metaSec = mkEl("section", "info-section");
+    metaSec.appendChild(mkEl("h3", "info-section-title", "General"));
+    const dl = mkEl("dl", "info-dl");
+    _infoFormatCopyRow(dl, "Name", stat.name || "/");
+    _infoFormatCopyRow(dl, "Path", stat.path || "/");
+    _infoFormatCopyRow(dl, "Kind", kindLabel);
+    if (!stat.is_dir && stat.extension) _infoFormatCopyRow(dl, "Extension", stat.extension);
+    if (!stat.is_dir && stat.mime) _infoFormatCopyRow(dl, "MIME Type", stat.mime);
+    if (stat.image_dimensions && stat.image_dimensions.width && stat.image_dimensions.height) {
+        _infoFormatCopyRow(dl, "Dimensions", `${stat.image_dimensions.width} \u00d7 ${stat.image_dimensions.height} px`);
+    }
+    if (stat.size !== null && stat.size !== undefined) {
+        const sizeText = `${stat.size_human || humanSize(stat.size)} (${Number(stat.size).toLocaleString()} bytes)`;
+        _infoFormatCopyRow(dl, "Size", sizeText, { copyValue: String(stat.size) });
+    }
+    if (stat.kind === "symlink") {
+        if (stat.symlink_target) {
+            _infoFormatCopyRow(dl, "Symlink Target", stat.symlink_target);
+        } else if (stat.escaped) {
+            _infoFormatCopyRow(dl, "Symlink Target", "Outside browse root (hidden)", { copyValue: false });
+        } else if (stat.broken) {
+            _infoFormatCopyRow(dl, "Symlink Target", "Target not found (broken)", { copyValue: false });
+        }
+    }
+    if (stat.mode_str || stat.mode_octal) {
+        const modeText = [stat.mode_str, stat.mode_octal ? `(${stat.mode_octal})` : ""].filter(Boolean).join(" ");
+        _infoFormatCopyRow(dl, "Permissions", modeText, { copyValue: stat.mode_octal || modeText });
+    }
+    if (stat.owner || stat.group) {
+        const og = [stat.owner || "—", stat.group || "—"].join(" : ");
+        _infoFormatCopyRow(dl, "Owner / Group", og);
+    }
+    if (stat.nlink !== null && stat.nlink !== undefined) {
+        _infoFormatCopyRow(dl, "Hard Links", String(stat.nlink));
+    }
+    el.previewInfoBody.appendChild(metaSec);
+    metaSec.appendChild(dl);
+
+    // Timestamps (always second precision + timezone)
+    const tsSec = mkEl("section", "info-section");
+    tsSec.appendChild(mkEl("h3", "info-section-title", "Timestamps"));
+    const tsDl = mkEl("dl", "info-dl");
+    const fmtTs = (v) => formatTimestamp(v, { forceSeconds: true, includeTimezone: true, fallback: "" });
+    _infoFormatCopyRow(tsDl, "Modified", fmtTs(stat.mtime));
+    if (stat.birthtime !== null && stat.birthtime !== undefined) {
+        _infoFormatCopyRow(tsDl, "Created", fmtTs(stat.birthtime));
+    }
+    _infoFormatCopyRow(tsDl, "Changed", fmtTs(stat.ctime));
+    _infoFormatCopyRow(tsDl, "Accessed", fmtTs(stat.atime));
+    tsSec.appendChild(tsDl);
+    el.previewInfoBody.appendChild(tsSec);
+
+    // On-demand Checksum for accessible regular files
+    if (!stat.is_dir && !stat.broken && !stat.escaped && stat.kind !== "other") {
+        const chkSec = mkEl("section", "info-section");
+        chkSec.appendChild(mkEl("h3", "info-section-title", "Checksum"));
+        const controls = mkEl("div", "info-checksum-controls");
+
+        const dd = mkEl("div", "tfb-dropdown");
+        dd.id = "info-checksum-algo-dropdown";
+        dd.dataset.value = infoState.algo;
+        const trig = mkEl("button", "dropdown-trigger compact-btn");
+        trig.id = "info-checksum-algo-trigger";
+        trig.type = "button";
+        trig.setAttribute("aria-haspopup", "listbox");
+        trig.setAttribute("aria-expanded", "false");
+        trig.title = "Select checksum algorithm";
+        const valSpan = mkEl("span", "dropdown-value", checksumAlgoLabel(infoState.algo));
+        valSpan.id = "info-checksum-algo-label";
+        trig.appendChild(valSpan);
+        trig.insertAdjacentHTML(
+            "beforeend",
+            '<svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        );
+        const panel = mkEl("div", "dropdown-panel");
+        panel.id = "info-checksum-algo-panel";
+        panel.setAttribute("role", "listbox");
+        panel.setAttribute("aria-label", "Checksum algorithm");
+        panel.hidden = true;
+        for (const [algoKey, algoLbl] of CHECKSUM_ALGOS) {
+            const opt = mkEl("button", "menu-item" + (algoKey === infoState.algo ? " is-selected" : ""));
+            opt.type = "button";
+            opt.setAttribute("role", "option");
+            opt.dataset.value = algoKey;
+            opt.setAttribute("aria-selected", algoKey === infoState.algo ? "true" : "false");
+            opt.appendChild(mkEl("span", "", algoLbl));
+            const chk = mkEl("span", "menu-check", "\u2713");
+            chk.setAttribute("aria-hidden", "true");
+            opt.appendChild(chk);
+            panel.appendChild(opt);
+        }
+        trig.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = panel.hidden;
+            _closeAllDropdowns?.(willOpen ? panel : null);
+            panel.hidden = !willOpen;
+            trig.setAttribute("aria-expanded", willOpen ? "true" : "false");
+        });
+        panel.addEventListener("click", (ev) => {
+            const opt = ev.target.closest("[role='option']");
+            if (!opt) return;
+            const nextAlgo = opt.dataset.value;
+            infoState.algo = nextAlgo;
+            panel.hidden = true;
+            trig.setAttribute("aria-expanded", "false");
+            const rev = stat.rev || "";
+            const hit = getCachedChecksum(stat.path, rev, nextAlgo);
+            infoState.checksumError = "";
+            infoState.checksumDigest = hit ? hit.digest : "";
+            renderGetInfoBody();
+        });
+        _bindDropdownKeyboard?.(trig, panel);
+        dd.append(trig, panel);
+        controls.appendChild(dd);
+
+        const calcBtn = mkEl("button", "button compact-btn primary", infoState.checksumLoading ? "Hashing..." : (infoState.checksumDigest ? "Recalculate" : "Calculate"));
+        calcBtn.type = "button";
+        calcBtn.id = "info-checksum-calc-btn";
+        calcBtn.disabled = infoState.checksumLoading;
+        calcBtn.addEventListener("click", () => calculateInfoChecksum(infoState.algo, { autoCopy: false }));
+        controls.appendChild(calcBtn);
+        chkSec.appendChild(controls);
+
+        const rev = stat.rev || "";
+        const cached = infoState.checksumDigest ? { digest: infoState.checksumDigest } : getCachedChecksum(stat.path, rev, infoState.algo);
+        const digestText = (cached && cached.digest) || "";
+        if (infoState.checksumError) {
+            chkSec.appendChild(mkEl("div", "info-partial-note", infoState.checksumError));
+        } else if (digestText) {
+            const resBox = mkEl("div", "info-checksum-result");
+            resBox.id = "info-checksum-result";
+            resBox.appendChild(mkEl("span", "info-checksum-algo-tag", checksumAlgoLabel(infoState.algo)));
+            const code = mkEl("code", "info-checksum-digest", digestText);
+            code.id = "info-checksum-value";
+            resBox.appendChild(code);
+            const cpBtn = mkEl("button", "button compact-btn info-copy-btn", "Copy");
+            cpBtn.type = "button";
+            cpBtn.id = "info-checksum-copy-btn";
+            cpBtn.addEventListener("click", async () => {
+                const ok = await copyText(digestText, `${checksumAlgoLabel(infoState.algo)} copied`);
+                if (ok) flashButtonCopied(cpBtn, { label: "\u2713 Copied", duration: 1500 });
+            });
+            resBox.appendChild(cpBtn);
+            chkSec.appendChild(resBox);
+        }
+        el.previewInfoBody.appendChild(chkSec);
+    }
+
+    // On-demand cancellable Folder Statistics for directories
+    if (stat.is_dir && !stat.broken && !stat.escaped) {
+        const dsSec = mkEl("section", "info-section");
+        dsSec.appendChild(mkEl("h3", "info-section-title", "Folder Statistics"));
+        const controls = mkEl("div", "info-dirstats-controls");
+        const calcBtn = mkEl(
+            "button",
+            "button compact-btn primary",
+            infoState.dirStatsLoading ? "Calculating..." : (infoState.dirStats ? "Recalculate" : "Calculate folder size")
+        );
+        calcBtn.type = "button";
+        calcBtn.id = "info-dirstats-calc-btn";
+        calcBtn.disabled = infoState.dirStatsLoading;
+        calcBtn.addEventListener("click", () => calculateDirStats());
+        controls.appendChild(calcBtn);
+
+        const cancelBtn = mkEl("button", "button compact-btn", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.id = "info-dirstats-cancel-btn";
+        cancelBtn.hidden = !infoState.dirStatsLoading;
+        cancelBtn.addEventListener("click", () => cancelDirStats());
+        controls.appendChild(cancelBtn);
+        dsSec.appendChild(controls);
+
+        if (infoState.dirStatsCanceled) {
+            dsSec.appendChild(mkEl("p", "muted-meta", "Calculation canceled."));
+        } else if (infoState.dirStatsError) {
+            dsSec.appendChild(mkEl("div", "info-partial-note", infoState.dirStatsError));
+        }
+
+        if (infoState.dirStats) {
+            const ds = infoState.dirStats;
+            const grid = mkEl("div", "info-dirstats-grid");
+            grid.id = "info-dirstats-result";
+            const mkStatCard = (label, value, copyVal = null) => {
+                const card = mkEl("div", "info-stat-card");
+                card.appendChild(mkEl("span", "info-stat-label", label));
+                const vRow = mkEl("div", "info-stat-val-row");
+                vRow.appendChild(mkEl("span", "info-stat-val", value));
+                if (copyVal !== null) {
+                    const cBtn = mkEl("button", "button compact-btn info-copy-btn", "Copy");
+                    cBtn.type = "button";
+                    cBtn.addEventListener("click", async () => {
+                        const ok = await copyText(String(copyVal), `${label} copied`);
+                        if (ok) flashButtonCopied(cBtn, { label: "\u2713 Copied", duration: 1500 });
+                    });
+                    vRow.appendChild(cBtn);
+                }
+                card.appendChild(vRow);
+                return card;
+            };
+            grid.appendChild(mkStatCard("Total Size", ds.total_human || humanSize(ds.total_bytes || 0), String(ds.total_bytes || 0)));
+            grid.appendChild(mkStatCard("Files", Number(ds.file_count || 0).toLocaleString()));
+            grid.appendChild(mkStatCard("Folders", Number(ds.dir_count || 0).toLocaleString()));
+            grid.appendChild(mkStatCard("Symlinks", Number(ds.symlink_count || 0).toLocaleString()));
+            dsSec.appendChild(grid);
+            if (ds.partial) {
+                const reasonText = ds.reason === "timeout"
+                    ? "time limit reached"
+                    : (ds.reason === "max_entries" ? "entry limit reached" : (ds.reason || "limit reached"));
+                dsSec.appendChild(mkEl("div", "info-partial-note", `Partial result (${reasonText}). Totals may be incomplete.`));
+            }
+        }
+        el.previewInfoBody.appendChild(dsSec);
+    }
+}
+
+async function loadGetInfoStat(entry, { forceRefresh = false } = {}) {
+    if (!entry) return;
+    const reqId = (infoState.reqId += 1);
+    const prevRev = infoState.stat ? infoState.stat.rev : "";
+    infoState.path = entry.path;
+    infoState.entry = entry;
+    infoState.loading = true;
+    infoState.error = "";
+    if (forceRefresh) {
+        clearCachedChecksums(entry.path);
+        _clearInfoChecksumState();
+        infoState.dirStats = null;
+        infoState.dirStatsError = "";
+        infoState.dirStatsCanceled = false;
+    }
+    if (state.previewTab === "info") renderGetInfoBody();
+    try {
+        const data = await apiGet("/_tfb/api/stat?path=" + encodeURIComponent(entry.path));
+        if (reqId !== infoState.reqId || !state.previewEntry || state.previewEntry.path !== entry.path) return;
+        infoState.loading = false;
+        infoState.stat = data;
+        if (prevRev && data.rev && prevRev !== data.rev) {
+            clearCachedChecksums(entry.path);
+            _clearInfoChecksumState();
+        }
+        el.previewTitle.textContent = data.name || entry.name || "/";
+        el.previewTitle.title = data.name || entry.name || "/";
+        const metaText = data.is_dir
+            ? ["Folder", data.path || entry.path].filter(Boolean).join(" \u00b7 ")
+            : [data.size_human || "", data.mime || ""].filter(Boolean).join(" \u00b7 ");
+        el.previewMeta.textContent = metaText;
+        el.previewMeta.title = metaText;
+        if (state.previewTab === "info") renderGetInfoBody();
+        if (infoState.autoChecksum && !data.is_dir && !data.broken && !data.escaped && data.kind !== "other") {
+            infoState.autoChecksum = false;
+            calculateInfoChecksum(infoState.algo, { autoCopy: false });
+        }
+    } catch (err) {
+        if (reqId !== infoState.reqId || !state.previewEntry || state.previewEntry.path !== entry.path) return;
+        infoState.loading = false;
+        infoState.error = formatApiError(err, "Failed to load file information");
+        if (state.previewTab === "info") renderGetInfoBody();
+    }
+}
+
+function refreshGetInfoTimestamps() {
+    if (el.previewDialog && el.previewDialog.open && state.previewTab === "info" && infoState.stat) {
+        renderGetInfoBody();
+    }
+}
+
 function _resetPreviewChrome() {
     hideNameTooltip();
     teardownImageViewer();
     teardownHexViewer();
+    resetInfoState();
     setPreviewFullscreen(false);
     _clearPreviewShake();
     previewShaReqId += 1;
@@ -101,6 +655,7 @@ function _resetPreviewChrome() {
     state.previewSessionId += 1;
     state.previewViewReqId += 1;
     state.editorDraftEpoch += 1;
+    state.previewTab = "preview";
     state.previewTail = false;
     state.previewTruncated = false;
     state.previewEditable = false;
@@ -118,16 +673,21 @@ function _resetPreviewChrome() {
     state.previewQueuedSave = null;
     _setEditorPhase("viewing");
     state.previewMode = "text";
+    state.previewShaAlgo = "sha256";
     state.previewShaPath = "";
     state.previewShaRev = "";
     state.previewShaDigest = "";
+    syncPreviewShaAlgoUi("sha256");
     state.previewExifPath = "";
     state.previewExifData = null;
     state.previewExifOpen = false;
     el.previewDialog.classList.remove("has-exif-open");
+    el.previewDialog.classList.remove("is-info-tab");
     el.previewEditBtn.disabled = false;
     el.previewEditBtn.textContent = "Edit";
     el.previewSaveBtn.disabled = false;
+    if (el.previewTabs) el.previewTabs.hidden = true;
+    if (el.previewTabPreview) el.previewTabPreview.hidden = false;
     if (el.previewDirtyBadge) el.previewDirtyBadge.hidden = true;
     if (el.previewCancelEditBtn) {
         el.previewCancelEditBtn.hidden = true;
@@ -135,6 +695,7 @@ function _resetPreviewChrome() {
     }
     if (el.previewHexBtn) el.previewHexBtn.hidden = true;
     hidePreviewShaBar();
+    _syncPreviewTabsUi();
     resetButtonFeedback(el.previewShaBtn);
     resetButtonFeedback(el.previewCopyBtn);
     resetButtonFeedback(el.previewShaCopyBtn);
@@ -204,55 +765,48 @@ function _applyPreviewTextNotice(data, tail) {
 async function openPreview(entry, { startInHex = false, openExif = false } = {}) {
     state.previewEntry = entry;
     _resetPreviewChrome();
-    const isKnownBin = KNOWN_BINARY_EXTS.has(entryExt(entry.name));
-    state.previewIsBinary = entry.preview === null && (startInHex || isKnownBin);
 
     el.previewTitle.textContent = entry.name;
     el.previewTitle.title = entry.name;
     const metaText = [entry.size_human, entry.mime].filter(Boolean).join(" \u00b7 ");
     el.previewMeta.textContent = metaText;
     el.previewMeta.title = metaText;
-    el.previewDownloadLink.href = "/_tfb/download" + entry.href;
-    el.previewNotice.hidden = true;
-    el.previewHeadBtn.hidden = true;
-    el.previewTailBtn.hidden = true;
-    el.previewWrapBtn.hidden = true;
-    el.previewCopyBtn.hidden = true;
-    el.previewEditBtn.hidden = true;
-    el.previewSaveBtn.hidden = true;
-    el.previewBody.innerHTML = "<p class='muted-meta'>Loading preview...</p>";
-
-    el.previewDialog.classList.toggle("has-exif-open", Boolean(entry.preview === "image" && !startInHex && (openExif || state.previewExifPinned)));
+    if (el.previewTabs) el.previewTabs.hidden = false;
+    if (el.previewTabPreview) el.previewTabPreview.hidden = false;
+    state.previewTab = "preview";
+    _syncPreviewTabsUi();
+    el.previewDialog.classList.toggle(
+        "has-exif-open",
+        Boolean(entry.preview === "image" && !startInHex && (openExif || state.previewExifPinned))
+    );
     if (!el.previewDialog.open) openDialog(el.previewDialog);
+    await _mountFilePreviewContent(entry, { startInHex, openExif });
+}
 
-    if (startInHex) {
-        mountHexViewer(entry);
-        return;
-    }
+function openGetInfo(entry, { autoChecksum = false } = {}) {
+    if (!entry) return;
+    state.previewEntry = entry;
+    _resetPreviewChrome();
+    infoState.previewLoaded = false;
+    infoState.autoChecksum = Boolean(autoChecksum && !entry.is_dir);
 
-    const rawUrl = "/_tfb/raw" + entry.href;
-    if (entry.preview === "image") {
-        mountImagePreview(entry, rawUrl, { openExif });
-        return;
-    }
-    if (entry.preview === "video") {
-        el.previewBody.innerHTML = `<div class="preview-media-wrap"><video controls autoplay src="${rawUrl}"></video></div>`;
-        return;
-    }
-    if (entry.preview === "audio") {
-        el.previewBody.innerHTML = `<div class="preview-media-wrap"><audio controls autoplay src="${rawUrl}"></audio></div>`;
-        return;
-    }
-    if (entry.preview === "pdf") {
-        el.previewBody.innerHTML = `<iframe class="preview-iframe" src="${rawUrl}"></iframe>`;
-        return;
-    }
-    if (entry.preview === null && isKnownBin) {
-        renderBinarySummaryCard(entry);
-        return;
-    }
-
-    await loadTextPreview(entry, false);
+    el.previewTitle.textContent = entry.name || "/";
+    el.previewTitle.title = entry.name || "/";
+    const metaText = entry.is_dir
+        ? ["Folder", entry.path || "/"].filter(Boolean).join(" \u00b7 ")
+        : [entry.size_human, entry.mime].filter(Boolean).join(" \u00b7 ");
+    el.previewMeta.textContent = metaText;
+    el.previewMeta.title = metaText;
+    el.previewDownloadLink.href = entry.is_dir
+        ? ("/_tfb/archive" + entry.href + "?format=zip")
+        : ("/_tfb/download" + entry.href);
+    el.previewDownloadLink.textContent = entry.is_dir ? "Download ZIP" : "Download";
+    if (el.previewTabs) el.previewTabs.hidden = false;
+    if (el.previewTabPreview) el.previewTabPreview.hidden = Boolean(entry.is_dir);
+    state.previewTab = "info";
+    _syncPreviewTabsUi();
+    if (!el.previewDialog.open) openDialog(el.previewDialog);
+    loadGetInfoStat(entry);
 }
 
 async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = {}) {
@@ -778,13 +1332,23 @@ el.previewShaBtn.addEventListener("click", () => {
 });
 el.previewShaCopyBtn.addEventListener("click", async () => {
     if (!state.previewShaDigest) return;
-    const ok = await copyText(state.previewShaDigest, "SHA-256 copied");
+    const ok = await copyText(state.previewShaDigest, `${checksumAlgoLabel(state.previewShaAlgo)} copied`);
     if (ok) flashButtonCopied(el.previewShaCopyBtn);
 });
 el.previewShaCloseBtn.addEventListener("click", hidePreviewShaBar);
+if (el.previewTabPreview) {
+    el.previewTabPreview.addEventListener("click", () => switchPreviewTab("preview"));
+}
+if (el.previewTabInfo) {
+    el.previewTabInfo.addEventListener("click", () => switchPreviewTab("info"));
+}
 
 el.previewDialog.addEventListener("cancel", (ev) => {
     if (getTopOpenDialog() !== el.previewDialog) return;
+    if (_closeAllDropdowns?.()) {
+        ev.preventDefault();
+        return;
+    }
     if (state.previewFullscreen) {
         ev.preventDefault();
         setPreviewFullscreen(false);
@@ -857,7 +1421,7 @@ el.previewDialog.addEventListener("keydown", (ev) => {
         setPreviewFullscreen(!state.previewFullscreen);
         return;
     }
-    if (!imgState.active) return;
+    if (!imgState.active || state.previewTab === "info") return;
     if (ev.key === "ArrowLeft") {
         ev.preventDefault();
         stepGallery(-1);
@@ -886,3 +1450,5 @@ el.previewDialog.addEventListener("keydown", (ev) => {
 });
 
 _openPreview = openPreview;
+_openGetInfo = openGetInfo;
+_refreshGetInfoTimestamps = refreshGetInfoTimestamps;

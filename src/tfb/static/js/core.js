@@ -6,11 +6,50 @@ const STORAGE_CONFLICT = "tfb_conflict_v2";
 const STORAGE_THEME = "tfb_theme_v2";
 const STORAGE_VIEW = "tfb_view_v2";
 const STORAGE_EXIF_PIN = "tfb_exif_pin_v2";
+const STORAGE_PREFS = "tfb_prefs_v1";
 
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
 const ALPHA_IMAGE_EXTS = new Set([".png", ".svg", ".webp", ".gif", ".ico", ".avif"]);
-let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview;
+const CHECKSUM_ALGOS = [
+    ["sha256", "SHA-256"],
+    ["sha512", "SHA-512"],
+    ["sha384", "SHA-384"],
+    ["sha1", "SHA-1"],
+    ["md5", "MD5"],
+    ["blake2b", "BLAKE2b"],
+    ["blake2s", "BLAKE2s"],
+];
+const CHECKSUM_ALGO_LABELS = Object.fromEntries(CHECKSUM_ALGOS);
+function checksumAlgoLabel(algo) {
+    const key = String(algo || "sha256").toLowerCase();
+    return CHECKSUM_ALGO_LABELS[key] || key.toUpperCase();
+}
+const DEFAULT_PREFS = { dateFormat: "iso", timeFormat: "24h", showSeconds: false };
+const VALID_DATE_FORMATS = new Set(["iso", "dmy", "mdy", "locale"]);
+const VALID_TIME_FORMATS = new Set(["24h", "12h"]);
+function normalizePrefs(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    return {
+        dateFormat: VALID_DATE_FORMATS.has(src.dateFormat) ? src.dateFormat : DEFAULT_PREFS.dateFormat,
+        timeFormat: VALID_TIME_FORMATS.has(src.timeFormat) ? src.timeFormat : DEFAULT_PREFS.timeFormat,
+        showSeconds: typeof src.showSeconds === "boolean" ? src.showSeconds : DEFAULT_PREFS.showSeconds,
+    };
+}
+function loadPrefs() {
+    try {
+        const raw = lsGet(STORAGE_PREFS);
+        if (!raw) return { ...DEFAULT_PREFS };
+        return normalizePrefs(JSON.parse(raw));
+    } catch (_) {
+        return { ...DEFAULT_PREFS };
+    }
+}
+function savePrefs(prefs = state.prefs) {
+    state.prefs = normalizePrefs(prefs);
+    lsSet(STORAGE_PREFS, JSON.stringify(state.prefs));
+}
+let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview, _onPrefsChanged, _openGetInfo, _refreshGetInfoTimestamps, _refreshDiffTimestamps, _bindDropdownKeyboard;
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
 
 const state = {
@@ -28,6 +67,7 @@ const state = {
     showHidden: false,
     conflictPolicy: "rename",
     viewMode: "list",
+    prefs: { ...DEFAULT_PREFS },
     filterText: "",
     recursiveSearch: false,
     searchEntries: null,
@@ -53,6 +93,7 @@ const state = {
     bulkZipController: null,
     pendingUploadBatches: [],
     previewEntry: null,
+    previewTab: "preview",
     previewRawText: "",
     previewTail: false,
     previewTruncated: false,
@@ -77,9 +118,11 @@ const state = {
     previewMode: "text",
     previewWrap: true,
     previewFullscreen: false,
+    previewShaAlgo: "sha256",
     previewShaPath: "",
     previewShaRev: "",
     previewShaDigest: "",
+    checksumCache: new Map(),
     previewExifPath: "",
     previewExifData: null,
     previewExifOpen: false,
@@ -103,6 +146,7 @@ try {
         state.viewMode = savedView;
     }
     state.previewExifPinned = lsGet(STORAGE_EXIF_PIN) === "1";
+    state.prefs = loadPrefs();
 } catch (_) {}
 
 // DOM elements (auto-mapped from static HTML [id] attributes to camelCase)
@@ -172,6 +216,67 @@ function formatEta(seconds) {
     return mins + "m " + secs + "s left";
 }
 
+function _pad2(n) {
+    return String(n).padStart(2, "0");
+}
+
+function _formatLocalTimezone(dt) {
+    const offMin = -dt.getTimezoneOffset();
+    const sign = offMin >= 0 ? "+" : "-";
+    const absMin = Math.abs(offMin);
+    const offStr = `UTC${sign}${_pad2(Math.floor(absMin / 60))}:${_pad2(absMin % 60)}`;
+    try {
+        const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(dt);
+        const tzPart = parts.find((p) => p.type === "timeZoneName");
+        const tzName = tzPart ? tzPart.value.trim() : "";
+        if (tzName && tzName !== offStr && !tzName.startsWith("GMT") && !tzName.startsWith("UTC")) {
+            return `${tzName} (${offStr})`;
+        }
+    } catch (_) {}
+    return offStr;
+}
+
+function formatTimestamp(epochSec, { forceSeconds = false, includeTimezone = false, fallback = "" } = {}) {
+    if (epochSec === null || epochSec === undefined || epochSec === "") return fallback;
+    const num = Number(epochSec);
+    if (!Number.isFinite(num)) return fallback;
+    const dt = new Date(num * 1000);
+    if (!Number.isFinite(dt.getTime())) return fallback;
+
+    const prefs = state.prefs || DEFAULT_PREFS;
+    const showSec = Boolean(forceSeconds || prefs.showSeconds);
+    const dateFmt = prefs.dateFormat || "iso";
+    const timeFmt = prefs.timeFormat || "24h";
+
+    let dateStr;
+    if (dateFmt === "locale") {
+        try {
+            dateStr = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "2-digit", day: "2-digit" }).format(dt);
+        } catch (_) {
+            dateStr = `${dt.getFullYear()}-${_pad2(dt.getMonth() + 1)}-${_pad2(dt.getDate())}`;
+        }
+    } else if (dateFmt === "dmy") {
+        dateStr = `${_pad2(dt.getDate())}/${_pad2(dt.getMonth() + 1)}/${dt.getFullYear()}`;
+    } else if (dateFmt === "mdy") {
+        dateStr = `${_pad2(dt.getMonth() + 1)}/${_pad2(dt.getDate())}/${dt.getFullYear()}`;
+    } else {
+        dateStr = `${dt.getFullYear()}-${_pad2(dt.getMonth() + 1)}-${_pad2(dt.getDate())}`;
+    }
+
+    const hrs24 = dt.getHours();
+    const mins = _pad2(dt.getMinutes());
+    const secs = _pad2(dt.getSeconds());
+    let timeStr;
+    if (timeFmt === "12h") {
+        const suffix = hrs24 >= 12 ? "PM" : "AM";
+        const hrs12 = hrs24 % 12 || 12;
+        timeStr = `${_pad2(hrs12)}:${mins}${showSec ? ":" + secs : ""} ${suffix}`;
+    } else {
+        timeStr = `${_pad2(hrs24)}:${mins}${showSec ? ":" + secs : ""}`;
+    }
+    return includeTimezone ? `${dateStr} ${timeStr} ${_formatLocalTimezone(dt)}` : `${dateStr} ${timeStr}`;
+}
+
 function parseContentDispositionFilename(header) {
     if (!header) return "";
     const starMatch = header.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\s]+)/i);
@@ -193,6 +298,7 @@ const MODAL_DIALOGS = [
     el.promptDialog,
     el.pickerDialog,
     el.helpDialog,
+    el.prefsDialog,
     el.diffDialog,
     el.previewDialog,
 ];

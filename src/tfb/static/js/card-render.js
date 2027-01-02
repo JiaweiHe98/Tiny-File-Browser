@@ -404,7 +404,7 @@ function renderCards(visible) {
             if (state.searchEntries !== null) {
                 right.textContent = entry.path.slice(0, Math.max(1, entry.path.lastIndexOf("/")));
             } else {
-                right.textContent = entry.mtime_str || "";
+                right.textContent = formatTimestamp(entry.mtime, { fallback: entry.mtime_str || "" });
             }
             foot.appendChild(left);
             foot.appendChild(right);

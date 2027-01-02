@@ -70,6 +70,7 @@ _INT_ACTIVE_OP_DIRS: dict[tuple[int, int], int] = {}
 _INT_APPLEDOUBLE_GUARD = threading.Lock()
 _INT_APPLEDOUBLE_CACHE: dict[int, bool] = {}
 _INT_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07\x00\x02\x00\x00"
+_INT_CHECKSUM_ALGORITHMS = ("md5", "sha1", "sha256", "sha384", "sha512", "blake2b", "blake2s")
 
 
 class NoClobberUnsupportedError(OSError):
@@ -1155,6 +1156,55 @@ def verify_open_file_sha256(file_obj: object, chunk_size: int = 512 * 1024) -> t
     sha2, st2, ok2 = compute_open_file_sha256(file_obj, chunk_size=chunk_size)
     stable = bool(ok1 and ok2 and sha1 == sha2 and _fs_stat_sig(st1) == _fs_stat_sig(st2))
     return sha2, st2, stable
+
+
+def compute_open_file_digest(
+    file_obj: object,
+    algorithm: str = "sha256",
+    chunk_size: int = 512 * 1024,
+    *,
+    also_sha256: bool = False,
+) -> tuple[str, str | None, os.stat_result, bool]:
+    """Hash an open binary file object from offset 0 with optional parallel SHA-256 and fstat stability."""
+    fd = file_obj.fileno()  # type: ignore[attr-defined]
+    st_before = os.fstat(fd)
+    file_obj.seek(0)  # type: ignore[attr-defined]
+    algo = algorithm.lower()
+    digest = hashlib.sha256() if algo == "sha256" else hashlib.new(algo)
+    sha256_hasher = hashlib.sha256() if (also_sha256 and algo != "sha256") else None
+    bytes_read = 0
+    while True:
+        block = file_obj.read(chunk_size)  # type: ignore[attr-defined]
+        if not block:
+            break
+        digest.update(block)
+        if sha256_hasher is not None:
+            sha256_hasher.update(block)
+        bytes_read += len(block)
+    st_after = os.fstat(fd)
+    stable = (_fs_stat_sig(st_before) == _fs_stat_sig(st_after)) and (bytes_read == st_before.st_size)
+    sha256_hex = digest.hexdigest() if algo == "sha256" else (sha256_hasher.hexdigest() if sha256_hasher is not None else None)
+    return digest.hexdigest(), sha256_hex, st_after, stable
+
+
+def verify_open_file_digest(
+    file_obj: object,
+    algorithm: str = "sha256",
+    chunk_size: int = 512 * 1024,
+    *,
+    also_sha256: bool = False,
+) -> tuple[str, str | None, os.stat_result, bool]:
+    """Run unconditional two-pass open-fd digest verification via compute_open_file_digest."""
+    d1, s1, st1, ok1 = compute_open_file_digest(
+        file_obj, algorithm=algorithm, chunk_size=chunk_size, also_sha256=also_sha256
+    )
+    if not ok1:
+        return d1, s1, st1, False
+    d2, s2, st2, ok2 = compute_open_file_digest(
+        file_obj, algorithm=algorithm, chunk_size=chunk_size, also_sha256=also_sha256
+    )
+    stable = bool(ok1 and ok2 and d1 == d2 and s1 == s2 and _fs_stat_sig(st1) == _fs_stat_sig(st2))
+    return d2, s2, st2, stable
 
 
 def verify_open_range_sha256(

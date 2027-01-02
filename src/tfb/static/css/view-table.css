@@ -237,6 +237,8 @@ tbody tr.selected.focused > td:first-child { box-shadow: inset 3px 0 0 var(--acc
 .card-type-icon.is-config { color: var(--icon-config); }
 .item-icon.is-db,
 .card-type-icon.is-db { color: var(--icon-db); }
+.item-icon.is-font,
+.card-type-icon.is-font { color: var(--icon-font); }
 .item-icon.is-binary,
 .card-type-icon.is-binary { color: var(--icon-binary); }
 

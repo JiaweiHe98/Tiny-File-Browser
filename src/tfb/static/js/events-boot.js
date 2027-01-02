@@ -108,6 +108,80 @@ el.helpBtn.addEventListener("click", () => openDialog(el.helpDialog));
 el.helpCloseBtn.addEventListener("click", () => el.helpDialog.close());
 bindDialogBackdropClick(el.helpDialog, () => el.helpDialog.close());
 
+const PREFS_DATE_LABELS = {
+    iso: "YYYY-MM-DD (ISO)",
+    dmy: "DD/MM/YYYY",
+    mdy: "MM/DD/YYYY",
+    locale: "Browser locale",
+};
+const PREFS_TIME_LABELS = {
+    "24h": "24-hour (14:30)",
+    "12h": "12-hour (02:30 PM)",
+};
+const PREFS_SAMPLE_EPOCH = Date.UTC(2026, 11, 31, 14, 30, 45) / 1000;
+
+function syncPrefsModalControls() {
+    const prefs = state.prefs || DEFAULT_PREFS;
+    if (el.prefsDateDropdown) el.prefsDateDropdown.dataset.value = prefs.dateFormat;
+    if (el.prefsDateLabel) el.prefsDateLabel.textContent = PREFS_DATE_LABELS[prefs.dateFormat] || PREFS_DATE_LABELS.iso;
+    if (el.prefsDatePanel) {
+        for (const opt of el.prefsDatePanel.querySelectorAll("[role='option']")) {
+            const active = opt.dataset.value === prefs.dateFormat;
+            opt.classList.toggle("is-selected", active);
+            opt.setAttribute("aria-selected", active ? "true" : "false");
+        }
+    }
+    if (el.prefsTimeDropdown) el.prefsTimeDropdown.dataset.value = prefs.timeFormat;
+    if (el.prefsTimeLabel) el.prefsTimeLabel.textContent = PREFS_TIME_LABELS[prefs.timeFormat] || PREFS_TIME_LABELS["24h"];
+    if (el.prefsTimePanel) {
+        for (const opt of el.prefsTimePanel.querySelectorAll("[role='option']")) {
+            const active = opt.dataset.value === prefs.timeFormat;
+            opt.classList.toggle("is-selected", active);
+            opt.setAttribute("aria-selected", active ? "true" : "false");
+        }
+    }
+    if (el.prefsSecondsToggle) el.prefsSecondsToggle.checked = Boolean(prefs.showSeconds);
+    if (el.prefsDatetimePreview) {
+        el.prefsDatetimePreview.textContent = formatTimestamp(PREFS_SAMPLE_EPOCH, { fallback: "" });
+    }
+}
+
+function applyPrefsChange() {
+    savePrefs(state.prefs);
+    syncPrefsModalControls();
+    _renderView?.();
+    _refreshDiffTimestamps?.();
+    _refreshGetInfoTimestamps?.();
+}
+_onPrefsChanged = applyPrefsChange;
+
+if (el.prefsBtn && el.prefsDialog) {
+    el.prefsBtn.addEventListener("click", () => {
+        syncPrefsModalControls();
+        openDialog(el.prefsDialog);
+    });
+    if (el.prefsCloseBtn) el.prefsCloseBtn.addEventListener("click", () => el.prefsDialog.close());
+    if (el.prefsDoneBtn) el.prefsDoneBtn.addEventListener("click", () => el.prefsDialog.close());
+    if (el.prefsResetBtn) {
+        el.prefsResetBtn.addEventListener("click", () => {
+            state.prefs = { ...DEFAULT_PREFS };
+            applyPrefsChange();
+        });
+    }
+    if (el.prefsSecondsToggle) {
+        el.prefsSecondsToggle.addEventListener("change", () => {
+            state.prefs = { ...state.prefs, showSeconds: Boolean(el.prefsSecondsToggle.checked) };
+            applyPrefsChange();
+        });
+    }
+    el.prefsDialog.addEventListener("cancel", (ev) => {
+        if (getTopOpenDialog() === el.prefsDialog && closeAllDropdowns()) {
+            ev.preventDefault();
+        }
+    });
+    bindDialogBackdropClick(el.prefsDialog, () => el.prefsDialog.close());
+}
+
 el.chooseFiles.addEventListener("click", () => {
     closeAllDropdowns();
     el.fileInput.click();
@@ -415,6 +489,7 @@ document.addEventListener("keydown", (ev) => {
 // ---- Bootstrap (Strictly 2 RTTs) ----
 initTheme();
 initDropdowns();
+syncPrefsModalControls();
 initResizableColumns();
 initCardMarquee();
 _syncViewChrome();

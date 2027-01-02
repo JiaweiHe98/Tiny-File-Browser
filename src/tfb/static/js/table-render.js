@@ -120,7 +120,7 @@ function renderTable() {
 
         // Modified
         const modTd = document.createElement("td");
-        modTd.textContent = entry.mtime_str || "";
+        modTd.textContent = formatTimestamp(entry.mtime, { fallback: entry.mtime_str || "" });
         tr.appendChild(modTd);
 
         // Actions

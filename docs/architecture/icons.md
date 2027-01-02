@@ -1,6 +1,6 @@
 # Icon System & File-Type Mapping Specification
 
-> **Baseline:** `v2.3.5` (audit baseline) · **Target Alignment:** `v2.4.0` Wave 2  
+> **Baseline:** `v2.4.0` Wave 2 (implemented on `dev` atop `v2.3.5`)  
 > **Scope:** Single source of truth for all UI chrome SVGs, file-type glyphs, semantic color tokens, resolution precedence, extension/special-name mappings, and visual distinctiveness invariants across List View, Card View, Folder Picker, and Header/Modal controls.
 
 ---

@@ -9,11 +9,19 @@ try:
     import fcntl as _fcntl
 except ImportError:
     _fcntl = None  # type: ignore[assignment]
+try:
+    import grp as _grp
+except ImportError:
+    _grp = None  # type: ignore[assignment]
 import hashlib
 import mimetypes
 import os
 from pathlib import Path
 import posixpath
+try:
+    import pwd as _pwd
+except ImportError:
+    _pwd = None  # type: ignore[assignment]
 import shutil
 import stat as _stat
 import threading
@@ -1841,6 +1849,189 @@ def search_entries(
     if return_reason:
         return results, truncated, truncation_reason
     return results, truncated
+
+
+def stat_entry_details(
+    root: Path,
+    entry: Path,
+    *,
+    follow_symlinks: bool = False,
+) -> dict[str, object] | None:
+    """Return detailed lstat metadata for Get Info without exposing outside-root symlink targets."""
+    try:
+        lstat_res = entry.lstat()
+    except OSError:
+        return None
+
+    root_resolved = root.resolve()
+    mode = lstat_res.st_mode
+    kind = entry_kind_from_mode(mode)
+    is_symlink = kind == "symlink"
+    is_dir = kind == "dir"
+    symlink_target: str | None = None
+    broken = False
+    escaped = False
+    target_stat: os.stat_result | None = None
+
+    if is_symlink:
+        try:
+            resolved = entry.resolve(strict=True)
+            if not _is_within_root(root_resolved, resolved):
+                escaped = True
+                symlink_target = None
+            else:
+                symlink_target = display_path_for(root_resolved, resolved)
+                target_stat = resolved.stat()
+                is_dir = _stat.S_ISDIR(target_stat.st_mode)
+        except OSError:
+            broken = True
+            symlink_target = None
+
+    size: int | None
+    if kind == "file":
+        size = lstat_res.st_size
+    elif is_symlink and target_stat is not None and not is_dir and _stat.S_ISREG(target_stat.st_mode):
+        size = target_stat.st_size
+    else:
+        size = None
+
+    extension = "" if is_dir else entry.suffix.lower()
+    mime = "" if (is_dir or broken or escaped or kind == "other") else guess_mime(entry)
+    preview = None if (is_dir or broken or escaped or kind == "other") else preview_kind_for(entry, mime)
+
+    owner: str | None = None
+    if _pwd is not None:
+        try:
+            owner = _pwd.getpwuid(lstat_res.st_uid).pw_name
+        except (AttributeError, KeyError, OSError):
+            owner = None
+
+    group: str | None = None
+    if _grp is not None:
+        try:
+            group = _grp.getgrgid(lstat_res.st_gid).gr_name
+        except (AttributeError, KeyError, OSError):
+            group = None
+
+    bt = getattr(lstat_res, "st_birthtime", None)
+    birthtime = float(bt) if isinstance(bt, (int, float)) else None
+    mtime = lstat_res.st_mtime
+    return {
+        "name": entry.name or (root_resolved.name or "/"),
+        "path": display_path_for(root_resolved, entry),
+        "href": web_path_for(root_resolved, entry),
+        "kind": kind,
+        "is_dir": is_dir,
+        "extension": extension,
+        "mime": mime,
+        "preview": preview,
+        "size": size,
+        "size_human": "" if size is None else human_size(size),
+        "mtime": mtime,
+        "mtime_str": format_time(mtime),
+        "ctime": lstat_res.st_ctime,
+        "atime": lstat_res.st_atime,
+        "birthtime": birthtime,
+        "mode_octal": f"{_stat.S_IMODE(mode):04o}",
+        "mode_str": _stat.filemode(mode),
+        "nlink": int(lstat_res.st_nlink),
+        "owner": owner,
+        "group": group,
+        "symlink_target": symlink_target,
+        "broken": broken,
+        "escaped": escaped,
+        "rev": make_entry_rev(entry, lstat_res, allow_probe=False),
+    }
+
+
+def compute_dir_stats(
+    root: Path,
+    start_dir: Path,
+    *,
+    max_seconds: float = 5.0,
+    max_entries: int = 50000,
+    follow_symlinks: bool = False,
+) -> dict[str, object]:
+    """Compute bounded recursive folder statistics with inode cycle guard and staging exclusion."""
+    root_resolved = root.resolve()
+    deadline = time.monotonic() + max_seconds
+    visited_dirs: set[tuple[int, int]] = set()
+    stack: list[Path] = [start_dir]
+    total_bytes = 0
+    file_count = 0
+    dir_count = 0
+    symlink_count = 0
+    scanned = 0
+    partial = False
+    reason: str | None = None
+
+    while stack:
+        if time.monotonic() >= deadline:
+            partial = True
+            reason = "timeout"
+            break
+        current = stack.pop()
+        try:
+            st = current.stat()
+        except OSError:
+            continue
+        dir_key = (st.st_dev, st.st_ino)
+        if dir_key in visited_dirs:
+            continue
+        visited_dirs.add(dir_key)
+
+        try:
+            with os.scandir(current) as scanner:
+                for dirent in scanner:
+                    if time.monotonic() >= deadline:
+                        partial = True
+                        reason = "timeout"
+                        break
+                    child_path = Path(dirent.path)
+                    if is_active_staging_path(child_path):
+                        continue
+                    if scanned >= max_entries:
+                        partial = True
+                        reason = "max_entries"
+                        break
+                    scanned += 1
+                    try:
+                        cst = dirent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mode = cst.st_mode
+                    if _stat.S_ISLNK(mode):
+                        symlink_count += 1
+                        if follow_symlinks:
+                            try:
+                                if dirent.is_dir(follow_symlinks=True):
+                                    stack.append(child_path)
+                            except OSError:
+                                pass
+                    elif _stat.S_ISDIR(mode):
+                        dir_count += 1
+                        try:
+                            if follow_symlinks or _is_within_root(root_resolved, child_path.resolve()):
+                                stack.append(child_path)
+                        except OSError:
+                            pass
+                    elif _stat.S_ISREG(mode):
+                        file_count += 1
+                        total_bytes += cst.st_size
+        except OSError:
+            continue
+        if partial:
+            break
+
+    return {
+        "total_bytes": total_bytes,
+        "total_human": human_size(total_bytes),
+        "file_count": file_count,
+        "dir_count": dir_count,
+        "symlink_count": symlink_count,
+        "partial": partial,
+        "reason": reason,
+    }
 
 
 def compute_sha256(path: Path, chunk_size: int = 512 * 1024) -> str:

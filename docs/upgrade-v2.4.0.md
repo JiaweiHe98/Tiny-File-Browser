@@ -1,6 +1,6 @@
 # Tiny File Browser v2.4.0 — Reliability, Inspector, Preferences & Dual Distribution
 
-> **Current Step:** `Wave 1a` (implemented on `dev`, ready for `Wave 1b` independent QA) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ▶` · `Wave 2a ○` · `Wave 2b ○` · `Wave 3a ○` · `Wave 3b ○` · `Gov-1 ○` · `Wave 4b ○` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
+> **Current Step:** `Wave 2a` (implemented on `dev`, ready for `Wave 2b` independent QA) | **Progress:** `Prep-A ✓` · `Wave 1a ✓` · `Wave 1b ✓` · `Wave 2a ✓` · `Wave 2b ▶` · `Wave 3a ○` · `Wave 3b ○` · `Gov-1 ○` · `Wave 4b ○` · `Release-A ○` · `Release-B ○` · `Release-C ○`  
 > **Baseline:** `v2.3.5` (`65dbbe3`) | **Delivery:** Multi-wave (`3 Dev/Test Waves` + `1 isolated Governance Wave` + `Release-A/B/C`)  
 > **Canonical Contracts:** [architecture/overview.md](architecture/overview.md) · [architecture/file-semantics.md](architecture/file-semantics.md) · [architecture/backend-and-api.md](architecture/backend-and-api.md) · [architecture/frontend-ui.md](architecture/frontend-ui.md) · [architecture/icons.md](architecture/icons.md) · [architecture/security-model.md](architecture/security-model.md) · [architecture/build-and-budget.md](architecture/build-and-budget.md) · [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md)
 

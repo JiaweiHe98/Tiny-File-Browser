@@ -38,6 +38,51 @@ const imgState = {
     counterEl: null,
 };
 
+function _checksumCacheKey(path, rev, algo) {
+    return `${path}\0${rev || ""}\0${String(algo || "sha256").toLowerCase()}`;
+}
+
+function getCachedChecksum(path, rev, algo) {
+    if (!path || !state.checksumCache) return null;
+    const hit = state.checksumCache.get(_checksumCacheKey(path, rev, algo));
+    return hit || null;
+}
+
+function setCachedChecksum(path, rev, algo, data) {
+    if (!path || !data || !data.digest || !state.checksumCache) return;
+    const effAlgo = String(algo || data.algorithm || "sha256").toLowerCase();
+    state.checksumCache.set(_checksumCacheKey(path, rev, effAlgo), data);
+    if (data.rev && data.rev !== rev) {
+        state.checksumCache.set(_checksumCacheKey(path, data.rev, effAlgo), data);
+    }
+}
+
+function clearCachedChecksums(path = null) {
+    if (!state.checksumCache) return;
+    if (!path) {
+        state.checksumCache.clear();
+        return;
+    }
+    const prefix = `${path}\0`;
+    for (const key of Array.from(state.checksumCache.keys())) {
+        if (key.startsWith(prefix)) state.checksumCache.delete(key);
+    }
+}
+
+function syncPreviewShaAlgoUi(algo = state.previewShaAlgo) {
+    const key = String(algo || "sha256").toLowerCase();
+    state.previewShaAlgo = key;
+    if (el.previewShaAlgoDropdown) el.previewShaAlgoDropdown.dataset.value = key;
+    if (el.previewShaAlgoLabel) el.previewShaAlgoLabel.textContent = checksumAlgoLabel(key);
+    if (el.previewShaAlgoPanel) {
+        for (const opt of el.previewShaAlgoPanel.querySelectorAll("[role='option']")) {
+            const active = opt.dataset.value === key;
+            opt.classList.toggle("is-selected", active);
+            opt.setAttribute("aria-selected", active ? "true" : "false");
+        }
+    }
+}
+
 function hidePreviewShaBar() {
     el.previewShaBar.hidden = true;
     el.previewShaValue.textContent = "";
@@ -58,11 +103,14 @@ function syncPreviewDirtyBadge() {
 function invalidatePreviewCaches() {
     previewShaReqId += 1;
     previewExifReqId += 1;
+    clearCachedChecksums();
+    state.previewShaAlgo = "sha256";
     state.previewShaPath = "";
     state.previewShaRev = "";
     state.previewShaDigest = "";
     state.previewExifPath = "";
     state.previewExifData = null;
+    syncPreviewShaAlgoUi("sha256");
     hidePreviewShaBar();
     if (imgState.active && state.previewExifOpen && state.previewEntry) {
         loadExifForCurrentImage(state.previewEntry);
@@ -80,19 +128,23 @@ function setPreviewFullscreen(enabled) {
     }
 }
 
-async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = {}) {
+async function showChecksum(entry, { fromPreview = false, triggerBtn = null, algo = null, autoCopy = true } = {}) {
     if (!entry) return;
+    const effAlgo = String(algo || (fromPreview ? state.previewShaAlgo : "sha256") || "sha256").toLowerCase();
+    const label = checksumAlgoLabel(effAlgo);
     const expectedRev = (fromPreview && state.previewRev) || entry.rev || "";
-    if (
-        fromPreview &&
-        state.previewShaPath === entry.path &&
-        state.previewShaRev === expectedRev &&
-        state.previewShaDigest
-    ) {
-        el.previewShaValue.textContent = state.previewShaDigest;
+    const cached = getCachedChecksum(entry.path, expectedRev, effAlgo);
+    if (fromPreview && cached && cached.digest) {
+        syncPreviewShaAlgoUi(effAlgo);
+        state.previewShaPath = entry.path;
+        state.previewShaRev = cached.rev || expectedRev;
+        state.previewShaDigest = cached.digest;
+        el.previewShaValue.textContent = cached.digest;
         el.previewShaBar.hidden = false;
-        const ok = await copyText(state.previewShaDigest, "SHA-256 copied: " + state.previewShaDigest.slice(0, 16) + "...");
-        if (ok && triggerBtn) flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+        if (autoCopy) {
+            const ok = await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
+            if (ok && triggerBtn) flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+        }
         return;
     }
 
@@ -102,16 +154,24 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = 
         resetButtonFeedback(triggerBtn);
         triggerBtn.disabled = true;
         triggerBtn.textContent = "Hashing...";
+    } else if (fromPreview) {
+        syncPreviewShaAlgoUi(effAlgo);
+        el.previewShaValue.textContent = "Hashing...";
+        el.previewShaBar.hidden = false;
     } else {
-        toast("Computing SHA-256...");
+        toast(`Computing ${label}...`);
     }
 
     try {
-        const data = await apiGet("/_tfb/api/checksum?path=" + encodeURIComponent(entry.path));
+        const qs = "/_tfb/api/checksum?path=" + encodeURIComponent(entry.path)
+            + (effAlgo === "sha256" ? "" : ("&algo=" + encodeURIComponent(effAlgo)));
+        const data = await apiGet(qs);
+        setCachedChecksum(entry.path, expectedRev, effAlgo, data);
         if (fromPreview && (reqId !== previewShaReqId || !state.previewEntry || state.previewEntry.path !== entry.path)) {
             return;
         }
         if (fromPreview) {
+            syncPreviewShaAlgoUi(effAlgo);
             state.previewShaPath = entry.path;
             state.previewShaRev = data.rev || expectedRev;
             state.previewShaDigest = data.digest;
@@ -122,9 +182,11 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = 
             triggerBtn.disabled = false;
             triggerBtn.textContent = prevLabel || "SHA-256";
         }
-        const ok = await copyText(data.digest, "SHA-256 copied: " + data.digest.slice(0, 16) + "...");
-        if (ok && fromPreview && triggerBtn) {
-            flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+        if (autoCopy) {
+            const ok = await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
+            if (ok && fromPreview && triggerBtn) {
+                flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+            }
         }
     } catch (err) {
         if (fromPreview && triggerBtn && reqId === previewShaReqId) {
@@ -132,6 +194,9 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null } = 
             triggerBtn.textContent = prevLabel || "SHA-256";
         }
         if (!fromPreview || reqId === previewShaReqId) {
+            if (fromPreview && el.previewShaValue && !triggerBtn) {
+                el.previewShaValue.textContent = state.previewShaDigest || "";
+            }
             toast(err.message, "error");
         }
     }
@@ -265,10 +330,13 @@ function switchImageInGallery(entry) {
     previewShaReqId += 1;
     previewExifReqId += 1;
     state.previewEntry = entry;
+    state.previewShaAlgo = "sha256";
     state.previewShaPath = "";
+    state.previewShaRev = "";
     state.previewShaDigest = "";
     state.previewExifPath = "";
     state.previewExifData = null;
+    syncPreviewShaAlgoUi("sha256");
     hidePreviewShaBar();
     resetButtonFeedback(el.previewShaBtn);
 
