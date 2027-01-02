@@ -822,8 +822,21 @@ class E2ECoreLayoutTests(E2EBaseCase):
         header_ids = page.evaluate(
             "() => Array.from(document.querySelectorAll('.header-row > *')).map(el => el.id)"
         )
-        for hid in ("address-bar", "refresh-btn", "view-toggle", "download-dir-btn", "prefs-btn", "help-btn"):
+        for hid in ("address-bar", "refresh-btn", "view-toggle", "download-dir-dropdown", "prefs-btn", "help-btn"):
             self.assertIn(hid, header_ids)
+        dl_group_meta = page.evaluate(
+            """() => {
+                const grp = document.getElementById('download-dir-dropdown');
+                const main = document.getElementById('download-dir-btn');
+                const more = document.getElementById('download-dir-more-btn');
+                return {
+                    hasMain: Boolean(grp && main && grp.contains(main)),
+                    hasMore: Boolean(grp && more && grp.contains(more)),
+                    mainPrimary: Boolean(main && main.classList.contains('primary')),
+                };
+            }"""
+        )
+        self.assertEqual(dl_group_meta, {"hasMain": True, "hasMore": True, "mainPrimary": False})
 
         # Distinct SVG paths: Sun vs Preferences Gear vs Config Sliders
         svg_sigs = page.evaluate(
@@ -956,7 +969,9 @@ class E2ECoreLayoutTests(E2EBaseCase):
         initial_preview = page.locator("#prefs-datetime-preview").text_content() or ""
         self.assertRegex(initial_preview, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
 
-        # Switch to DMY, 12h, showSeconds=true
+        # Switch to DMY, 12h, showSeconds=true, defaultChecksumAlgo=sha512
+        self.assertEqual(page.evaluate("() => document.getElementById('prefs-checksum-dropdown').dataset.value"), "sha256")
+        self.assertEqual((page.locator("#prefs-checksum-label").text_content() or "").strip(), "SHA-256")
         page.click("#prefs-date-trigger")
         page.wait_for_selector("#prefs-date-panel:not([hidden])")
         page.click('#prefs-date-panel [data-value="dmy"]')
@@ -964,6 +979,10 @@ class E2ECoreLayoutTests(E2EBaseCase):
         page.wait_for_selector("#prefs-time-panel:not([hidden])")
         page.click('#prefs-time-panel [data-value="12h"]')
         page.click("#prefs-seconds-toggle")
+        page.click("#prefs-checksum-trigger")
+        page.wait_for_selector("#prefs-checksum-panel:not([hidden])")
+        self.assertEqual(page.locator("#prefs-checksum-panel [role='option']").count(), 7)
+        page.click('#prefs-checksum-panel [data-value="sha512"]')
         self._wait_raf(page, 2)
 
         updated_preview = page.locator("#prefs-datetime-preview").text_content() or ""
@@ -971,7 +990,10 @@ class E2ECoreLayoutTests(E2EBaseCase):
         self.assertRegex(updated_preview, dmy_12h_sec_re)
 
         saved_prefs = json.loads(page.evaluate("() => localStorage.getItem('tfb_prefs_v1') || '{}'"))
-        self.assertEqual(saved_prefs, {"dateFormat": "dmy", "timeFormat": "12h", "showSeconds": True})
+        self.assertEqual(
+            saved_prefs,
+            {"dateFormat": "dmy", "timeFormat": "12h", "showSeconds": True, "defaultChecksumAlgo": "sha512"},
+        )
 
         # Outside-rect backdrop click closes #prefs-dialog
         page.mouse.move(10, 10)
@@ -1055,33 +1077,42 @@ class E2ECoreLayoutTests(E2EBaseCase):
         page.reload(wait_until="networkidle")
         self._wait_ready(page)
         self._wait_raf(page, 2)
-        self.assertFalse(any("/_tfb/api/stat" in u for u in reload_urls))
+        for forbidden in ("/_tfb/api/stat", "/_tfb/api/entry-info", "/_tfb/api/directory-summary", "/_tfb/api/checksum"):
+            self.assertFalse(any(forbidden in u for u in reload_urls), f"unexpected reload call {forbidden}: {reload_urls}")
         reloaded_mod = page.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
         self.assertTrue(reloaded_mod.startswith("25/01/2025 "), reloaded_mod)
         self.assertRegex(reloaded_mod, dmy_12h_sec_re)
 
-        # Reset defaults restores iso / 24h / showSeconds=false immediately
+        # Reset defaults restores iso / 24h / showSeconds=false / defaultChecksumAlgo=sha256 immediately
         page.click("#prefs-btn")
         page.wait_for_selector("#prefs-dialog[open]")
+        self.assertEqual(page.evaluate("() => document.getElementById('prefs-checksum-dropdown').dataset.value"), "sha512")
+        self.assertEqual((page.locator("#prefs-checksum-label").text_content() or "").strip(), "SHA-512")
         page.click("#prefs-reset-btn")
         self._wait_raf(page, 2)
         self.assertEqual(
             json.loads(page.evaluate("() => localStorage.getItem('tfb_prefs_v1') || '{}'")),
-            {"dateFormat": "iso", "timeFormat": "24h", "showSeconds": False},
+            {"dateFormat": "iso", "timeFormat": "24h", "showSeconds": False, "defaultChecksumAlgo": "sha256"},
         )
+        self.assertEqual(page.evaluate("() => document.getElementById('prefs-checksum-dropdown').dataset.value"), "sha256")
         page.click("#prefs-done-btn")
         page.wait_for_function("() => !document.getElementById('prefs-dialog').open")
         reset_mod = page.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
         self.assertRegex(reset_mod, r"^2025-01-25 \d{2}:\d{2}$")
 
-        # Corrupt localStorage self-healing
-        for bad_val in ("{bad-json", '{"dateFormat":"nope","timeFormat":123,"showSeconds":"true"}'):
+        # Corrupt localStorage self-healing (including defaultChecksumAlgo)
+        for bad_val in (
+            "{bad-json",
+            '{"dateFormat":"nope","timeFormat":123,"showSeconds":"true","defaultChecksumAlgo":"bogus_algo"}',
+            '{"dateFormat":"iso","timeFormat":"24h","showSeconds":false,"defaultChecksumAlgo":123}',
+        ):
             page.evaluate("(v) => localStorage.setItem('tfb_prefs_v1', v)", bad_val)
             page.reload(wait_until="networkidle")
             self._wait_ready(page)
             self._wait_raf(page, 2)
             healed_mod = page.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
             self.assertRegex(healed_mod, r"^2025-01-25 \d{2}:\d{2}$", bad_val)
+            self.assertEqual(page.evaluate("() => document.getElementById('preview-sha-algo-dropdown').dataset.value"), "sha256", bad_val)
 
         # --read-only + 360x740 Dark + prefers-reduced-motion: dropdowns visible & clickable, 0px overflow
         ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
@@ -1097,11 +1128,14 @@ class E2ECoreLayoutTests(E2EBaseCase):
         mob.click("#prefs-time-trigger")
         mob.wait_for_selector("#prefs-time-panel:not([hidden])")
         mob.click('#prefs-time-panel [data-value="12h"]')
+        mob.click("#prefs-checksum-trigger")
+        mob.wait_for_selector("#prefs-checksum-panel:not([hidden])")
+        mob.click('#prefs-checksum-panel [data-value="blake2s"]')
         self._wait_raf(mob, 2)
         self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
         self.assertEqual(
             json.loads(mob.evaluate("() => localStorage.getItem('tfb_prefs_v1') || '{}'")),
-            {"dateFormat": "mdy", "timeFormat": "12h", "showSeconds": False},
+            {"dateFormat": "mdy", "timeFormat": "12h", "showSeconds": False, "defaultChecksumAlgo": "blake2s"},
         )
         mob.click("#prefs-done-btn")
         mob.wait_for_function("() => !document.getElementById('prefs-dialog').open")
@@ -1111,13 +1145,23 @@ class E2ECoreLayoutTests(E2EBaseCase):
     def test_v240_wave2_defect_escape_closes_modal_dropdown_before_dialog(self) -> None:
         root = self._make_temp_dir()
         (root / "hello.txt").write_bytes(b"hello modal escape\n")
+        (root / "sub").mkdir()
+        (root / "sub" / "nested.txt").write_bytes(b"nested\n")
 
         srv = self._start_bundle_server(root)
         page = self._open_page(viewport=(1280, 800), color_scheme="light")
         page.goto(srv.base_url + "/", wait_until="networkidle")
         self._wait_ready(page)
 
-        # 1. #prefs-dialog dropdown trigger + Escape
+        # 0. Header #download-dir-more-btn -> #download-dir-panel Escape closes panel & restores focus
+        page.click("#download-dir-more-btn")
+        page.wait_for_selector("#download-dir-panel:not([hidden])")
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('download-dir-panel').hidden"))
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "download-dir-more-btn")
+
+        # 1. #prefs-dialog dropdown triggers (#prefs-date-panel & #prefs-checksum-panel) + Escape
         page.click("#prefs-btn")
         page.wait_for_selector("#prefs-dialog[open]")
         page.click("#prefs-date-trigger")
@@ -1129,10 +1173,16 @@ class E2ECoreLayoutTests(E2EBaseCase):
             page.evaluate("() => document.getElementById('prefs-dialog').open"),
             "DEF-v2.4.0-04: Escape closed #prefs-dialog instead of only closing open #prefs-date-panel",
         )
+        page.click("#prefs-checksum-trigger")
+        page.wait_for_selector("#prefs-checksum-panel:not([hidden])")
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-checksum-panel').hidden"))
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-dialog').open"))
         page.click("#prefs-done-btn")
         page.wait_for_function("() => !document.getElementById('prefs-dialog').open")
 
-        # 2. #preview-dialog floating SHA bar dropdown trigger + Escape
+        # 2. #preview-dialog floating SHA bar dropdown trigger + Escape (Preview tab)
         page.dblclick('tr[data-path="/hello.txt"]')
         page.wait_for_selector("#preview-dialog[open] #preview-sha-btn")
         page.click("#preview-sha-btn")
@@ -1147,41 +1197,48 @@ class E2ECoreLayoutTests(E2EBaseCase):
             "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #preview-sha-algo-panel",
         )
 
-        # 3. #preview-dialog header checksum split-button menu + Escape
-        page.wait_for_selector("#preview-sha-more-btn")
-        page.click("#preview-sha-more-btn")
-        page.wait_for_selector("#preview-sha-menu:not([hidden])")
-        page.keyboard.press("Escape")
-        self._wait_raf(page, 2)
-        self.assertTrue(page.evaluate("() => document.getElementById('preview-sha-menu').hidden"))
-        self.assertTrue(
-            page.evaluate("() => document.getElementById('preview-dialog').open"),
-            "Escape closed #preview-dialog instead of only closing open #preview-sha-menu",
-        )
-
-        # 4. #preview-dialog Get Info checksum dropdown trigger + Escape (repro for DEF-v2.4.0-06)
+        # 3. #preview-dialog Get Info tab with shared #preview-sha-bar open -> #preview-sha-algo-panel Escape (DEF-v2.4.0-06)
         page.click("#preview-tab-info")
-        page.wait_for_selector("#info-checksum-algo-trigger")
-        page.click("#info-checksum-algo-trigger")
-        page.wait_for_selector("#info-checksum-algo-panel:not([hidden])")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        page.wait_for_selector("#preview-sha-algo-trigger:visible")
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
         self._wait_raf(page, 3)
         panel_still_open = page.evaluate(
-            "() => { const p = document.getElementById('info-checksum-algo-panel'); return Boolean(p && !p.hidden); }"
+            "() => { const p = document.getElementById('preview-sha-algo-panel'); return Boolean(p && !p.hidden); }"
         )
         self.assertTrue(
             panel_still_open,
-            "DEF-v2.4.0-06: #info-checksum-algo-panel closed immediately after click due to #preview-info-body scroll listener",
+            "DEF-v2.4.0-06: #preview-sha-algo-panel closed immediately after click while on Get Info tab",
         )
         page.keyboard.press("Escape")
         self._wait_raf(page, 2)
         self.assertTrue(
-            page.evaluate("() => { const p = document.getElementById('info-checksum-algo-panel'); return p ? p.hidden : null; }"),
-            "DEF-v2.4.0-04/06: #info-checksum-algo-panel missing after Escape (#preview-dialog likely closed)",
+            page.evaluate("() => { const p = document.getElementById('preview-sha-algo-panel'); return p ? p.hidden : null; }"),
+            "DEF-v2.4.0-04/06: #preview-sha-algo-panel missing after Escape (#preview-dialog likely closed)",
         )
         self.assertTrue(
             page.evaluate("() => document.getElementById('preview-dialog').open"),
-            "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #info-checksum-algo-panel",
+            "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #preview-sha-algo-panel",
         )
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 4. Folder Get Info -> #preview-download-more-btn -> #preview-download-panel Escape closes panel only
+        page.click('tr[data-path="/sub"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu > button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #preview-download-more-btn:not([hidden])")
+        page.click("#preview-download-more-btn")
+        page.wait_for_selector("#preview-download-panel:not([hidden])")
+        self._wait_raf(page, 3)
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-download-panel').hidden"))
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-download-panel').hidden"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
     def test_v240_wave2_fix_multistage_escape_unwinding_panel_fullscreen_dialog(self) -> None:
         root = self._make_temp_dir()

@@ -1256,15 +1256,30 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 "--icon-font:",
                 ".is-font",
                 'id="prefs-dialog"',
+                'id="prefs-checksum-dropdown"',
+                'id="prefs-checksum-trigger"',
+                'id="prefs-checksum-panel"',
                 'id="preview-tabs"',
                 'id="preview-tab-preview"',
                 'id="preview-tab-info"',
                 'id="preview-info-body"',
+                'id="preview-sha-btn"',
+                'id="preview-sha-bar"',
                 'id="preview-sha-algo-dropdown"',
+                'id="preview-sha-copy-btn"',
+                'id="preview-delete-btn"',
+                'id="download-dir-dropdown"',
+                'id="download-dir-more-btn"',
+                'id="download-dir-panel"',
+                'id="preview-download-dropdown"',
+                'id="preview-download-more-btn"',
+                'id="preview-download-panel"',
                 'id="row-submenu"',
-                'id="preview-sha-dropdown"',
-                'id="preview-sha-more-btn"',
-                'id="preview-sha-menu"',
+                "download-split-group",
+                "is-action-tip",
+                "is-submenu-hovered",
+                "tab-enter-right",
+                "tab-enter-left",
                 "@keyframes dropdownInUp",
                 ".dropdown-panel.is-dropup",
                 ".is-align-right",
@@ -1274,16 +1289,56 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 "api/directory-summary",
             ):
                 self.assertIn(needed, src_txt, f"{label} missing {needed!r}")
+            for removed_id in (
+                'id="preview-sha-dropdown"',
+                'id="preview-sha-more-btn"',
+                'id="preview-sha-menu"',
+                "info-checksum-calc-btn",
+            ):
+                self.assertNotIn(removed_id, src_txt, f"{label} retains removed {removed_id!r}")
             for old_route in ("/_tfb/api/stat", "/_tfb/api/dir-stats"):
                 self.assertNotIn(old_route, src_txt, f"{label} retains removed route {old_route!r}")
 
         reduced_block = diff_modal_css.split("@media (prefers-reduced-motion: reduce)", 1)[1]
-        self.assertIn(".dropdown-panel.is-dropup", reduced_block)
-        self.assertIn(".dropdown-panel", reduced_block)
+        for rm_sel in (
+            ".dropdown-panel.is-dropup",
+            ".dropdown-panel",
+            ".preview-body.tab-enter-left",
+            ".preview-body.tab-enter-right",
+            ".preview-info-body.tab-enter-left",
+            ".preview-info-body.tab-enter-right",
+            ".icon-button.is-spinning .ui-icon",
+            ".icon-button.is-pulsing .ui-icon",
+        ):
+            self.assertIn(rm_sel, reduced_block, f"missing reduced-motion selector {rm_sel}")
         self.assertIn("--icon-font: #6d28d9", tokens_css)
         self.assertIn("--icon-font: #c4b5fd", tokens_css)
         self.assertIn(".is-font", view_table_css)
         self.assertIn("el.prefsDialog", core_js.split("MODAL_DIALOGS = [", 1)[1].split("];", 1)[0])
+
+        # All 7 modal close buttons carry title="Close"
+        for close_id in (
+            "preview-close-btn",
+            "diff-close-btn",
+            "prefs-close-btn",
+            "help-close-btn",
+            "prompt-cancel-x",
+            "confirm-cancel-x",
+            "picker-cancel-x",
+        ):
+            m = re.search(rf'<button[^>]*id="{re.escape(close_id)}"[^>]*>', index_html)
+            self.assertIsNotNone(m, f"missing modal close button {close_id}")
+            assert m is not None
+            self.assertIn('title="Close"', m.group(0), f"{close_id} missing title='Close': {m.group(0)}")
+
+        # #preview-download-link is neutral (non-primary)
+        dl_link_m = re.search(r'<a[^>]*id="preview-download-link"[^>]*>', index_html)
+        self.assertIsNotNone(dl_link_m, "missing #preview-download-link")
+        assert dl_link_m is not None
+        dl_cls_m = re.search(r'class="([^"]*)"', dl_link_m.group(0))
+        self.assertIsNotNone(dl_cls_m)
+        assert dl_cls_m is not None
+        self.assertNotIn("primary", dl_cls_m.group(1).split())
 
         # Header layout placement in index.html
         title_actions = re.search(r'<div class="header-actions">(.*?)</div>\s*</div>\s*<div class="header-row">', index_html, re.S)
@@ -1297,7 +1352,7 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         header_row = re.search(r'<div class="header-row">(.*?)</header>', index_html, re.S)
         self.assertIsNotNone(header_row, "missing .header-row")
         assert header_row is not None
-        for hid in ("address-bar", "refresh-btn", "view-toggle", "download-dir-btn", "prefs-btn", "help-btn"):
+        for hid in ("address-bar", "refresh-btn", "view-toggle", "download-dir-dropdown", "download-dir-btn", "download-dir-more-btn", "prefs-btn", "help-btn"):
             self.assertIn(f'id="{hid}"', header_row.group(1))
 
         # Distinct SVG invariants for #prefs-btn (closed gear), config (sliders), font, pdf
