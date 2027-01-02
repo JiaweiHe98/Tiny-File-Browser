@@ -104,10 +104,10 @@ class FileBrowserHandler(
         if parsed.path == f"{INTERNAL_PREFIX}/api/diff":
             self.api_diff(query, head_only=head_only)
             return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/stat":
+        if parsed.path == f"{INTERNAL_PREFIX}/api/entry-info":
             self.api_stat(query, head_only=head_only)
             return
-        if parsed.path == f"{INTERNAL_PREFIX}/api/dir-stats":
+        if parsed.path == f"{INTERNAL_PREFIX}/api/directory-summary":
             self.api_dir_stats(query, head_only=head_only)
             return
 

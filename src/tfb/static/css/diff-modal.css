@@ -337,6 +337,7 @@ col.diff-meta-col-prop { width: 124px; }
     .diff-meta-hash { flex-direction: column; }
     .info-row { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; }
     .info-row dt { grid-column: 1 / -1; font-size: 11px; }
+    .info-checksum-controls-cell { grid-column: 1 / -1; }
     .preview-info-body { padding: 10px; gap: 10px; }
     .info-section { padding: 10px; }
     .prefs-modal { max-height: 90vh; overflow: auto; }
@@ -371,12 +372,16 @@ col.diff-meta-col-prop { width: 124px; }
     .bulk-bar,
     .upload-status,
     .name-tooltip,
+    .dropdown-panel,
+    .dropdown-panel.is-dropup,
     #preview-dialog.is-shaking { animation: none !important; }
     #preview-dialog.is-shaking {
         border-color: var(--warn);
         box-shadow: 0 0 0 2px var(--warn), var(--shadow);
     }
     .upload-chevron,
+    .dropdown-chevron,
+    .menu-submenu-chevron,
     .preview-modal,
     #preview-image,
     .preview-exif-drawer,

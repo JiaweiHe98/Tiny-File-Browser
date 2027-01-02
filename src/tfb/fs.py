@@ -1671,6 +1671,7 @@ def inspect_entry(
     broken = False
     escaped = False
     is_dir = False
+    is_regular = False
     kind = "file"
     dir_id: str | None = None
     size: int | None = lstat_res.st_size
@@ -1691,9 +1692,10 @@ def inspect_entry(
             else:
                 target_stat = resolved.stat()
                 is_dir = _stat.S_ISDIR(target_stat.st_mode)
+                is_regular = _stat.S_ISREG(target_stat.st_mode)
                 if is_dir:
                     dir_id = make_dir_id(resolved, target_stat)
-                size = None if is_dir else target_stat.st_size
+                size = target_stat.st_size if is_regular else None
                 mtime = target_stat.st_mtime
         except OSError:
             broken = True
@@ -1706,14 +1708,15 @@ def inspect_entry(
     elif _stat.S_ISREG(mode):
         kind = "file"
         is_dir = False
+        is_regular = True
         size = lstat_res.st_size
     else:
         kind = "other"
         size = None
 
     coarse_ts = _fs_is_coarse_timestamp_dev(entry.parent, allow_probe=allow_probe) if kind == "file" else False
-    mime = "" if (is_dir or broken or escaped) else guess_mime(entry)
-    preview = None if (is_dir or broken or escaped or kind == "other") else preview_kind_for(entry, mime)
+    mime = "" if (is_dir or broken or escaped or not is_regular) else guess_mime(entry)
+    preview = None if (is_dir or broken or escaped or not is_regular) else preview_kind_for(entry, mime)
     return {
         "name": entry.name,
         "path": display_path_for(root_resolved, entry),

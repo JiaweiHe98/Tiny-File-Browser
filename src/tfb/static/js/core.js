@@ -49,7 +49,7 @@ function savePrefs(prefs = state.prefs) {
     state.prefs = normalizePrefs(prefs);
     lsSet(STORAGE_PREFS, JSON.stringify(state.prefs));
 }
-let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview, _onPrefsChanged, _openGetInfo, _refreshGetInfoTimestamps, _refreshDiffTimestamps, _bindDropdownKeyboard, _resetGetInfoState;
+let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview, _onPrefsChanged, _openGetInfo, _refreshGetInfoTimestamps, _refreshDiffTimestamps, _bindDropdownKeyboard, _resetGetInfoState, _setDropdownOpen;
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
 
 const state = {
@@ -441,6 +441,16 @@ function _formatShortList(items, maxShow) {
 }
 
 function formatApiError(err, fallback = "Request failed") {
+    const hasStatus = Boolean(err && typeof err.status === "number" && err.status > 0);
+    const rawMsg = (err && typeof err.message === "string" && err.message) || "";
+    if (
+        err
+        && !hasStatus
+        && err.name !== "AbortError"
+        && (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(rawMsg))
+    ) {
+        return "Network request failed \u2014 check server connection or browser content blockers.";
+    }
     const data = err && err.data && typeof err.data === "object" ? err.data : null;
     const code = data && typeof data.code === "string" ? data.code : "";
     let base = (err && err.message) || (data && data.error) || fallback;

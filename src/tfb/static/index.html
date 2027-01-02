@@ -215,7 +215,21 @@
                 <button class="button compact-btn preview-only-action" id="preview-cancel-edit-btn" type="button" hidden>Cancel</button>
                 <button class="button compact-btn primary preview-only-action" id="preview-save-btn" type="button" title="Save (Ctrl+S)" hidden>Save</button>
                 <button class="button compact-btn preview-only-action" id="preview-hex-btn" type="button" title="Toggle Hex viewer" hidden>Hex</button>
-                <button class="button compact-btn preview-only-action" id="preview-sha-btn" type="button">SHA-256</button>
+                <div class="tfb-dropdown preview-sha-group preview-only-action" id="preview-sha-dropdown" data-value="sha256">
+                    <button class="button compact-btn preview-sha-main-btn" id="preview-sha-btn" type="button" title="Calculate checksum (default: SHA-256)">Checksum</button>
+                    <button class="preview-sha-more-trigger" id="preview-sha-more-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Select checksum algorithm" title="Choose checksum algorithm">
+                        <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
+                    <div class="dropdown-panel" id="preview-sha-menu" role="listbox" aria-label="Checksum algorithm" hidden>
+                        <button class="menu-item is-selected" type="button" role="option" data-value="sha256" aria-selected="true"><span>SHA-256</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="sha512" aria-selected="false"><span>SHA-512</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="sha384" aria-selected="false"><span>SHA-384</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="sha1" aria-selected="false"><span>SHA-1</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="md5" aria-selected="false"><span>MD5</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="blake2b" aria-selected="false"><span>BLAKE2b</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="blake2s" aria-selected="false"><span>BLAKE2s</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                    </div>
+                </div>
                 <a class="button compact-btn primary" id="preview-download-link" href="#">Download</a>
             </div>
             <div class="modal-window-controls">
@@ -469,6 +483,7 @@
 
     <!-- Floating Row Action Menu -->
     <div id="row-menu" class="dropdown-panel menu-popover" role="menu" hidden></div>
+    <div id="row-submenu" class="dropdown-panel menu-popover row-submenu" role="menu" aria-label="Checksum algorithms" hidden></div>
 
     <!-- Floating Breadcrumb Overflow Menu -->
     <div id="crumb-menu" class="dropdown-panel menu-popover" role="menu" hidden></div>

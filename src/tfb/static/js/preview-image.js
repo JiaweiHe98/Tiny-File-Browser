@@ -72,10 +72,12 @@ function clearCachedChecksums(path = null) {
 function syncPreviewShaAlgoUi(algo = state.previewShaAlgo) {
     const key = String(algo || "sha256").toLowerCase();
     state.previewShaAlgo = key;
+    if (el.previewShaDropdown) el.previewShaDropdown.dataset.value = key;
     if (el.previewShaAlgoDropdown) el.previewShaAlgoDropdown.dataset.value = key;
     if (el.previewShaAlgoLabel) el.previewShaAlgoLabel.textContent = checksumAlgoLabel(key);
-    if (el.previewShaAlgoPanel) {
-        for (const opt of el.previewShaAlgoPanel.querySelectorAll("[role='option']")) {
+    for (const listEl of [el.previewShaAlgoPanel, el.previewShaMenu]) {
+        if (!listEl) continue;
+        for (const opt of listEl.querySelectorAll("[role='option']")) {
             const active = opt.dataset.value === key;
             opt.classList.toggle("is-selected", active);
             opt.setAttribute("aria-selected", active ? "true" : "false");
@@ -103,6 +105,7 @@ function syncPreviewDirtyBadge() {
 function invalidatePreviewCaches() {
     previewShaReqId += 1;
     previewExifReqId += 1;
+    _closeAllDropdowns?.();
     clearCachedChecksums();
     state.previewShaAlgo = "sha256";
     state.previewShaPath = "";
@@ -134,24 +137,27 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null, alg
     const label = checksumAlgoLabel(effAlgo);
     const expectedRev = (fromPreview && state.previewRev) || entry.rev || "";
     const cached = getCachedChecksum(entry.path, expectedRev, effAlgo);
-    if (fromPreview && cached && cached.digest) {
-        syncPreviewShaAlgoUi(effAlgo);
-        state.previewShaPath = entry.path;
-        state.previewShaRev = cached.rev || expectedRev;
-        state.previewShaDigest = cached.digest;
-        el.previewShaValue.textContent = cached.digest;
-        el.previewShaBar.hidden = false;
+    if (cached && cached.digest) {
+        if (fromPreview) {
+            syncPreviewShaAlgoUi(effAlgo);
+            state.previewShaPath = entry.path;
+            state.previewShaRev = cached.rev || expectedRev;
+            state.previewShaDigest = cached.digest;
+            el.previewShaValue.textContent = cached.digest;
+            el.previewShaBar.hidden = false;
+        }
         if (autoCopy) {
             const ok = await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
-            if (ok && triggerBtn) flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
+            if (ok && fromPreview && triggerBtn) flashButtonCopied(triggerBtn, { label: "\u2713 Copied", duration: 2000 });
         }
         return;
     }
 
     const reqId = (previewShaReqId += 1);
+    if (fromPreview && triggerBtn) resetButtonFeedback(triggerBtn);
     const prevLabel = triggerBtn ? triggerBtn.textContent : "";
+    const baseLabel = (prevLabel && prevLabel !== "Hashing...") ? prevLabel : "Checksum";
     if (fromPreview && triggerBtn) {
-        resetButtonFeedback(triggerBtn);
         triggerBtn.disabled = true;
         triggerBtn.textContent = "Hashing...";
     } else if (fromPreview) {
@@ -180,7 +186,7 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null, alg
         }
         if (fromPreview && triggerBtn) {
             triggerBtn.disabled = false;
-            triggerBtn.textContent = prevLabel || "SHA-256";
+            triggerBtn.textContent = baseLabel;
         }
         if (autoCopy) {
             const ok = await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
@@ -191,13 +197,13 @@ async function showChecksum(entry, { fromPreview = false, triggerBtn = null, alg
     } catch (err) {
         if (fromPreview && triggerBtn && reqId === previewShaReqId) {
             triggerBtn.disabled = false;
-            triggerBtn.textContent = prevLabel || "SHA-256";
+            triggerBtn.textContent = baseLabel;
         }
         if (!fromPreview || reqId === previewShaReqId) {
             if (fromPreview && el.previewShaValue && !triggerBtn) {
                 el.previewShaValue.textContent = state.previewShaDigest || "";
             }
-            toast(err.message, "error");
+            toast(formatApiError(err, `Failed to compute ${label}`), "error");
         }
     }
 }
@@ -337,9 +343,14 @@ function switchImageInGallery(entry) {
     state.previewExifPath = "";
     state.previewExifData = null;
     syncPreviewShaAlgoUi("sha256");
+    _closeAllDropdowns?.();
     hidePreviewShaBar();
     _resetGetInfoState?.();
     resetButtonFeedback(el.previewShaBtn);
+    if (el.previewShaBtn) {
+        el.previewShaBtn.disabled = false;
+        el.previewShaBtn.textContent = "Checksum";
+    }
 
     el.previewTitle.textContent = entry.name;
     el.previewTitle.title = entry.name;
