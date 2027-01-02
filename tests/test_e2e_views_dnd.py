@@ -3023,3 +3023,275 @@ class E2EViewsDndTests(E2EBaseCase):
         _assert_readable_and_aligned(wide, "ScenarioC-2560drag-widen-back-2560")
         restored_ths = _measure(wide)["ths"]
         self.assertGreater(restored_ths[2], 800.0, f"ScenarioC: Size column did not restore after widen-back ({restored_ths})")
+
+    def test_v240_wave1_issue58_truncated_search_banner_limit_timeout_views_scroll_and_mobile_e2e(self) -> None:
+        root = self._make_temp_dir()
+        for idx in range(201):
+            (root / f"tfbmatch-{idx + 1:03d}.txt").write_bytes(b"0123456789")
+        small_dir = root / "small"
+        small_dir.mkdir()
+        (small_dir / "tfbmatch-only.txt").write_bytes(b"s")
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        ro_srv = self._start_bundle_server(root, ["--read-only"])
+        ro_proxy = self._start_delaying_proxy(ro_srv.port)
+
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # A. Real 201-file limit truncation (unmodified server)
+        page.check("#recursive-toggle")
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=tfbmatch" in r.url and r.status == 200):
+            page.fill("#filter-input", "tfbmatch")
+        page.wait_for_selector("#search-truncated-banner:not([hidden])")
+        self.assertEqual(page.locator("#search-truncated-banner").get_attribute("data-reason"), "limit")
+        self.assertEqual(
+            page.locator("#search-truncated-text").text_content(),
+            "Showing first 200 matches. Additional results may exist. Refine your search.",
+        )
+        self.assertTrue(page.locator("#search-retry-btn").is_hidden())
+        footer_lim = page.locator("#footer-stats").text_content() or ""
+        self.assertIn("200+ matches (partial:", footer_lim)
+        self.assertIn("search truncated", footer_lim)
+        self.assertIn("Showing 1\u2013", footer_lim)
+        self.assertNotIn("200 items", footer_lim)
+
+        # Scroll persistence and #bulk-bar separation in List View
+        list_banner_before = page.locator("#search-truncated-banner").bounding_box()
+        list_sa_box = page.locator("#select-all").bounding_box()
+        self.assertIsNotNone(list_banner_before)
+        self.assertIsNotNone(list_sa_box)
+        page.evaluate("() => { const w = document.getElementById('table-wrap'); w.scrollTop = w.scrollHeight; }")
+        self._wait_raf(page, 2)
+        list_banner_after = page.locator("#search-truncated-banner").bounding_box()
+        self.assertIsNotNone(list_banner_after)
+        self.assertLessEqual(abs(list_banner_after["y"] - list_banner_before["y"]), 1.0)
+        self.assertGreaterEqual(list_banner_after["y"], 0.0)
+        self.assertLessEqual(list_banner_after["y"] + list_banner_after["height"], 800.0)
+
+        page.locator("#file-tbody input[type='checkbox']").first.click()
+        page.wait_for_selector("#bulk-bar:not([hidden])")
+        bulk_box = page.locator("#bulk-bar").bounding_box()
+        self.assertIsNotNone(bulk_box)
+        self.assertGreaterEqual(bulk_box["y"], list_banner_after["y"] + list_banner_after["height"] - 1.0)
+        page.click("#bulk-clear-btn")
+        page.wait_for_selector("#bulk-bar[hidden]", state="attached")
+
+        # Card View parity, alignment, and scroll persistence
+        page.click("#view-card-btn")
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.locator("#search-truncated-banner").is_visible())
+        self.assertEqual(page.locator("#search-truncated-banner").get_attribute("data-reason"), "limit")
+        card_sa_box = page.locator("#card-select-all").bounding_box()
+        self.assertIsNotNone(card_sa_box)
+        self.assertLessEqual(abs((card_sa_box["x"] + card_sa_box["width"] / 2.0) - (list_sa_box["x"] + list_sa_box["width"] / 2.0)), 1.0)
+        card_banner_before = page.locator("#search-truncated-banner").bounding_box()
+        page.evaluate("() => { const w = document.getElementById('table-wrap'); w.scrollTop = w.scrollHeight; }")
+        self._wait_raf(page, 2)
+        card_banner_after = page.locator("#search-truncated-banner").bounding_box()
+        self.assertLessEqual(abs(card_banner_after["y"] - card_banner_before["y"]), 1.0)
+        page.click("#view-list-btn")
+        page.wait_for_selector("#file-table:not([hidden])")
+
+        # B. Refining search clears banner and partial footer
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=tfbmatch-001" in r.url and r.status == 200):
+            page.fill("#filter-input", "tfbmatch-001")
+        page.wait_for_selector("#search-truncated-banner[hidden]", state="attached")
+        self.assertEqual(page.locator("#search-truncated-banner").get_attribute("data-reason"), "")
+        self.assertTrue(page.locator("#search-retry-btn").is_hidden())
+        footer_ref = page.locator("#footer-stats").text_content() or ""
+        self.assertIn("1 item (", footer_ref)
+        self.assertNotIn("search truncated", footer_ref)
+        self.assertNotIn("partial", footer_ref)
+
+        # C. Timeout truncation (0 matches and 1 partial match) + Retry clears banner
+        timeout_step = [0]
+
+        def _timeout_hook(method, target, req_body, status, resp_body):
+            if "q=raretimeout" not in target:
+                return None
+            timeout_step[0] += 1
+            if timeout_step[0] == 1:
+                payload = {
+                    "ok": True,
+                    "query": "raretimeout",
+                    "path": "/",
+                    "entries": [],
+                    "truncated": True,
+                    "truncation_reason": "timeout",
+                    "result_limit": 200,
+                    "include_hidden": False,
+                }
+                return {"action": "replace", "status": 200, "body": json.dumps(payload).encode("utf-8")}
+            if timeout_step[0] == 2:
+                entry = BUNDLE.inspect_entry(root, small_dir / "tfbmatch-only.txt", follow_symlinks=False, allow_probe=False)
+                payload = {
+                    "ok": True,
+                    "query": "raretimeout",
+                    "path": "/",
+                    "entries": [entry],
+                    "truncated": True,
+                    "truncation_reason": "timeout",
+                    "result_limit": 200,
+                    "include_hidden": False,
+                }
+                return {"action": "replace", "status": 200, "body": json.dumps(payload).encode("utf-8")}
+            return None
+
+        proxy.add_rule("GET", "/_tfb/api/search", hook=_timeout_hook)
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=raretimeout" in r.url and r.status == 200):
+            page.fill("#filter-input", "raretimeout")
+        page.wait_for_selector('#search-truncated-banner[data-reason="timeout"]:not([hidden])')
+        self.assertEqual(
+            page.locator("#search-truncated-text").text_content(),
+            "Search time limit reached. Some directories were not scanned.",
+        )
+        self.assertTrue(page.locator("#search-retry-btn").is_visible())
+        self.assertEqual(page.locator("#footer-stats").text_content(), "0+ matches (partial) \u2014 search truncated")
+
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=raretimeout" in r.url and r.status == 200):
+            page.click("#search-retry-btn")
+        page.wait_for_function("() => (document.getElementById('footer-stats')?.textContent || '').includes('1+ match (partial: 1 file:')")
+        self.assertIn("search truncated", page.locator("#footer-stats").text_content() or "")
+        self.assertEqual(page.locator("#search-truncated-banner").get_attribute("data-reason"), "timeout")
+        self.assertTrue(page.locator("#search-retry-btn").is_visible())
+
+        proxy.clear_rules()
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=raretimeout" in r.url and r.status == 200):
+            page.click("#search-retry-btn")
+        page.wait_for_selector("#search-truncated-banner[hidden]", state="attached")
+        self.assertTrue(page.locator("#search-retry-btn").is_hidden())
+        self.assertEqual(page.locator("#footer-stats").text_content(), "0 items")
+
+        # D. Uncheck Recursive, clear input, navigate into /small, and stale out-of-order response race
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=tfbmatch" in r.url and r.status == 200):
+            page.fill("#filter-input", "tfbmatch")
+        page.wait_for_selector("#search-truncated-banner:not([hidden])")
+        page.uncheck("#recursive-toggle")
+        page.wait_for_selector("#search-truncated-banner[hidden]", state="attached")
+
+        page.check("#recursive-toggle")
+        page.wait_for_selector("#search-truncated-banner:not([hidden])")
+        page.fill("#filter-input", "")
+        page.wait_for_selector("#search-truncated-banner[hidden]", state="attached")
+
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=tfbmatch" in r.url and r.status == 200):
+            page.fill("#filter-input", "tfbmatch")
+        page.wait_for_selector("#search-truncated-banner:not([hidden])")
+        page.keyboard.press("Control+l")
+        page.wait_for_selector("#path-edit-input:visible")
+        with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "path=%2Fsmall" in r.url and r.status == 200):
+            page.fill("#path-edit-input", "/small")
+            page.press("#path-edit-input", "Enter")
+        page.wait_for_selector("#search-truncated-banner[hidden]", state="attached")
+        page.wait_for_selector('.name-link[title="tfbmatch-only.txt"]')
+
+        page.locator("#breadcrumbs .crumb-root").click()
+        page.wait_for_selector("#search-truncated-banner:not([hidden])")
+        page.fill("#filter-input", "")
+        page.wait_for_selector("#search-truncated-banner[hidden]", state="attached")
+
+        held_stale = []
+
+        def _stale_route(route) -> None:
+            if "q=tfbmatch" in route.request.url and "q=tfbmatch-001" not in route.request.url:
+                held_stale.append(route)
+                return
+            route.continue_()
+
+        page.route("**/_tfb/api/search*", _stale_route)
+        try:
+            with page.expect_request(lambda r: "/_tfb/api/search" in r.url and "q=tfbmatch" in r.url and "q=tfbmatch-001" not in r.url):
+                page.fill("#filter-input", "tfbmatch")
+            with page.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=tfbmatch-001" in r.url and r.status == 200):
+                page.fill("#filter-input", "tfbmatch-001")
+            page.wait_for_selector('#file-tbody .name-link[title="tfbmatch-001.txt"]')
+            self.assertTrue(page.locator("#search-truncated-banner").is_hidden())
+            self.assertEqual(len(held_stale), 1)
+            try:
+                held_stale.pop(0).continue_()
+            except Exception as exc:
+                self.assertIn("aborted", str(exc).lower())
+            self._wait_raf(page, 3)
+            self.assertTrue(page.locator("#search-truncated-banner").is_hidden())
+            self.assertEqual(page.locator("#file-tbody tr").count(), 1)
+            self.assertTrue(page.locator('#file-tbody .name-link[title="tfbmatch-001.txt"]').is_visible())
+        finally:
+            page.unroute("**/_tfb/api/search*", _stale_route)
+
+        # Light theme banner contrast check
+        light_colors = page.evaluate(
+            """() => {
+                const b = document.getElementById('search-truncated-banner');
+                const cs = getComputedStyle(b);
+                return { bg: cs.backgroundColor, fg: cs.color };
+            }"""
+        )
+        self.assertNotEqual(light_colors["bg"], "rgba(0, 0, 0, 0)")
+        self.assertNotEqual(light_colors["bg"], light_colors["fg"])
+
+        # E. Mobile 360x740 Dark reduced-motion --read-only (limit and timeout)
+        def _mob_timeout(method, target, req_body, status, resp_body):
+            if "q=mobtimeout" not in target:
+                return None
+            payload = {
+                "ok": True,
+                "query": "mobtimeout",
+                "path": "/",
+                "entries": [],
+                "truncated": True,
+                "truncation_reason": "timeout",
+                "result_limit": 200,
+                "include_hidden": False,
+            }
+            return {"action": "replace", "status": 200, "body": json.dumps(payload).encode("utf-8")}
+
+        ro_proxy.add_rule("GET", "/_tfb/api/search", hook=_mob_timeout)
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(f"{ro_proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.check("#recursive-toggle")
+        with mob.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=tfbmatch" in r.url and r.status == 200):
+            mob.fill("#filter-input", "tfbmatch")
+        mob.wait_for_selector('#search-truncated-banner[data-reason="limit"]:not([hidden])')
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        mob_colors = mob.evaluate(
+            """() => {
+                const b = document.getElementById('search-truncated-banner');
+                const cs = getComputedStyle(b);
+                return { bg: cs.backgroundColor, fg: cs.color };
+            }"""
+        )
+        self.assertNotEqual(mob_colors["bg"], "rgba(0, 0, 0, 0)")
+        self.assertNotEqual(mob_colors["bg"], mob_colors["fg"])
+
+        mob_b_before = mob.locator("#search-truncated-banner").bounding_box()
+        self.assertGreaterEqual(mob_b_before["x"], 0.0)
+        self.assertLessEqual(mob_b_before["x"] + mob_b_before["width"], 360.0)
+        mob.evaluate("() => { const w = document.getElementById('table-wrap'); w.scrollTop = w.scrollHeight; }")
+        self._wait_raf(mob, 2)
+        mob_b_after = mob.locator("#search-truncated-banner").bounding_box()
+        self.assertLessEqual(abs(mob_b_after["y"] - mob_b_before["y"]), 1.0)
+
+        mob.click("#view-card-btn")
+        mob.wait_for_selector("#card-grid-view:not([hidden])")
+        self.assertTrue(mob.locator("#search-truncated-banner").is_visible())
+        mob.evaluate("() => { const w = document.getElementById('table-wrap'); w.scrollTop = w.scrollHeight; }")
+        self._wait_raf(mob, 2)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        self.assertTrue(mob.locator("#search-truncated-banner").is_visible())
+
+        with mob.expect_response(lambda r: "/_tfb/api/search" in r.url and "q=mobtimeout" in r.url and r.status == 200):
+            mob.fill("#filter-input", "mobtimeout")
+        mob.wait_for_selector('#search-truncated-banner[data-reason="timeout"]:not([hidden])')
+        retry_box = mob.locator("#search-retry-btn").bounding_box()
+        self.assertIsNotNone(retry_box)
+        self.assertGreaterEqual(retry_box["x"], 0.0)
+        self.assertLessEqual(retry_box["x"] + retry_box["width"], 360.0)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        self.assertEqual(proxy.hook_errors, [])
+        self.assertEqual(ro_proxy.hook_errors, [])
+

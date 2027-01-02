@@ -154,7 +154,7 @@ class _DelayingHttpProxy:
         self.base_url: str = f"http://127.0.0.1:{self.port}"
         self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._rules: list[tuple[str, str, float, object]] = []
+        self._rules: list[tuple[str, str, float, object, object]] = []
         self.log: list[dict[str, object]] = []
         self.hook_errors: list[BaseException] = []
         self._accept_thread: threading.Thread | None = None
@@ -173,9 +173,9 @@ class _DelayingHttpProxy:
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2.0)
 
-    def add_rule(self, method: str, path_prefix: str, delay: float = 0.0, hook=None) -> None:
+    def add_rule(self, method: str, path_prefix: str, delay: float = 0.0, hook=None, pre_hook=None) -> None:
         with self._lock:
-            self._rules.append((method.upper(), path_prefix, float(delay), hook))
+            self._rules.append((method.upper(), path_prefix, float(delay), hook, pre_hook))
 
     def clear_rules(self) -> None:
         with self._lock:
@@ -240,10 +240,9 @@ class _DelayingHttpProxy:
             method = parts[0].upper()
             target = parts[1]
 
-            upstream = socket.create_connection((self.upstream_host, self.upstream_port), timeout=15.0)
-            upstream.settimeout(30.0)
-
             if hdr_map.get("upgrade", "").lower() == "websocket":
+                upstream = socket.create_connection((self.upstream_host, self.upstream_port), timeout=15.0)
+                upstream.settimeout(30.0)
                 upstream.sendall(raw_head + b"\r\n\r\n" + leftover)
                 self._relay_ws(client, upstream)
                 return
@@ -260,6 +259,41 @@ class _DelayingHttpProxy:
                         break
                     body_buf.extend(chunk)
                 req_body = bytes(body_buf[:cl])
+
+            with self._lock:
+                matched_pre = [
+                    pre_hook
+                    for r_method, r_prefix, _delay, _hook, pre_hook in self._rules
+                    if pre_hook is not None and (r_method in ("*", method)) and target.startswith(r_prefix)
+                ]
+            pre_action: dict[str, object] | None = None
+            for pre_hook in matched_pre:
+                try:
+                    res = pre_hook(method, target, req_body)
+                    if isinstance(res, dict) and pre_action is None:
+                        pre_action = res
+                except BaseException as exc:
+                    with self._lock:
+                        self.hook_errors.append(exc)
+            if pre_action is not None:
+                act = pre_action.get("action")
+                if act == "drop":
+                    return
+                if act == "replace":
+                    rep_status = int(pre_action.get("status", 500))  # type: ignore[arg-type]
+                    rep_body = bytes(pre_action.get("body", b""))  # type: ignore[arg-type]
+                    rep_ct = str(pre_action.get("content_type", "application/json"))
+                    out_lines = [
+                        f"HTTP/1.1 {rep_status} OK",
+                        f"Content-Type: {rep_ct}",
+                        f"Content-Length: {len(rep_body)}",
+                        "Connection: close",
+                    ]
+                    client.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + rep_body)
+                    return
+
+            upstream = socket.create_connection((self.upstream_host, self.upstream_port), timeout=15.0)
+            upstream.settimeout(30.0)
 
             # Forward to upstream with Connection: close and explicit Content-Length (preserving Host/Origin for CSRF).
             fwd_lines = [start_line]
@@ -306,7 +340,7 @@ class _DelayingHttpProxy:
             with self._lock:
                 matched_rules = [
                     (delay, hook)
-                    for r_method, r_prefix, delay, hook in self._rules
+                    for r_method, r_prefix, delay, hook, _pre_hook in self._rules
                     if (r_method in ("*", method)) and target.startswith(r_prefix)
                 ]
                 self.log.append({
@@ -447,6 +481,7 @@ class E2EBaseCase(unittest.TestCase):
         device_scale_factor: float = 1,
         expected_http_error_statuses: tuple[int, ...] = (),
         expected_net_errors: tuple[str, ...] = (),
+        beforeunload_handler=None,
     ):
         ctx = self._browser.new_context(
             viewport={"width": viewport[0], "height": viewport[1]},
@@ -462,7 +497,15 @@ class E2EBaseCase(unittest.TestCase):
         outbound_requests: list[str] = []
         page.on("pageerror", lambda err: page_errors.append(str(err)))
         page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-        page.on("dialog", lambda d: (native_dialogs.append((d.type, d.message)), d.dismiss()))
+
+        def _on_dialog(d) -> None:
+            if d.type == "beforeunload" and beforeunload_handler is not None:
+                beforeunload_handler(d)
+                return
+            native_dialogs.append((d.type, d.message))
+            d.dismiss()
+
+        page.on("dialog", _on_dialog)
         page.on(
             "request",
             lambda req: outbound_requests.append(req.url) if not _is_allowed_browser_request_url(req.url) else None,

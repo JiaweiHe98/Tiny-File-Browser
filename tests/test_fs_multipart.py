@@ -2988,3 +2988,122 @@ class FilesystemAndMultipartTests(unittest.TestCase):
                     self.assertFalse(BUNDLE.uses_appledouble_xattrs(orphan_only, allow_probe=False))
                     self.assertFalse(BUNDLE.uses_appledouble_xattrs(literal_only, allow_probe=False))
 
+    def test_v240_wave1_search_entries_truncation_reason_and_boundaries(self) -> None:
+        # Empty / whitespace query
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.assertEqual(BUNDLE.search_entries(root, root, ""), ([], False))
+            self.assertEqual(BUNDLE.search_entries(root, root, "   "), ([], False))
+            self.assertEqual(BUNDLE.search_entries(root, root, "", return_reason=True), ([], False, None))
+            self.assertEqual(BUNDLE.search_entries(root, root, "   ", return_reason=True), ([], False, None))
+
+        # Exact limit boundaries: limit-1, ==limit, >limit
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for idx in range(4):
+                (root / f"bnd_{idx}.txt").write_text("x", encoding="utf-8")
+            r2, t2 = BUNDLE.search_entries(root, root, "bnd_", limit=5, return_reason=False)
+            self.assertEqual(len(r2), 4)
+            self.assertFalse(t2)
+            r3, t3, reason3 = BUNDLE.search_entries(root, root, "bnd_", limit=5, return_reason=True)
+            self.assertEqual(len(r3), 4)
+            self.assertFalse(t3)
+            self.assertIsNone(reason3)
+
+            (root / "bnd_4.txt").write_text("x", encoding="utf-8")
+            r_eq, t_eq, reason_eq = BUNDLE.search_entries(root, root, "bnd_", limit=5, return_reason=True)
+            self.assertEqual(len(r_eq), 5)
+            self.assertTrue(t_eq)
+            self.assertEqual(reason_eq, "limit")
+
+            for idx in range(5, 8):
+                (root / f"bnd_{idx}.txt").write_text("x", encoding="utf-8")
+            r_gt2, t_gt2 = BUNDLE.search_entries(root, root, "bnd_", limit=5, return_reason=False)
+            self.assertEqual(len(r_gt2), 5)
+            self.assertTrue(t_gt2)
+            r_gt3, t_gt3, reason_gt3 = BUNDLE.search_entries(root, root, "bnd_", limit=5, return_reason=True)
+            self.assertEqual(len(r_gt3), 5)
+            self.assertTrue(t_gt3)
+            self.assertEqual(reason_gt3, "limit")
+
+        # Hidden-subtree pruning with return_reason=True
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hidden_dir = root / ".hidden_sub"
+            hidden_dir.mkdir()
+            for idx in range(210):
+                (hidden_dir / f"match_{idx:03d}.txt").write_text("h", encoding="utf-8")
+            (root / "visible_a.txt").write_text("v", encoding="utf-8")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "match_visible.txt").write_text("v", encoding="utf-8")
+            (root / "match_root.txt").write_text("v", encoding="utf-8")
+
+            vis_res, vis_trunc, vis_reason = BUNDLE.search_entries(
+                root, root, "match", limit=200, include_hidden=False, return_reason=True
+            )
+            self.assertEqual(len(vis_res), 2)
+            self.assertFalse(vis_trunc)
+            self.assertIsNone(vis_reason)
+
+            all_res, all_trunc, all_reason = BUNDLE.search_entries(
+                root, root, "match", limit=200, include_hidden=True, return_reason=True
+            )
+            self.assertEqual(len(all_res), 200)
+            self.assertTrue(all_trunc)
+            self.assertEqual(all_reason, "limit")
+
+        # Immediate timeout (max_seconds=0.0) and mid-scan timeout with no fd leak
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            root = Path(tmp).resolve()
+            outside = Path(outside_tmp).resolve()
+            (outside / "tout_outside.txt").write_text("o", encoding="utf-8")
+            (root / "ext_link").symlink_to(outside)
+            for idx in range(50):
+                (root / f"tout_{idx:02d}.txt").write_text("x", encoding="utf-8")
+
+            imm_res, imm_trunc, imm_reason = BUNDLE.search_entries(
+                root, root, "tout_", limit=200, max_seconds=0.0, return_reason=True
+            )
+            self.assertEqual(imm_res, [])
+            self.assertTrue(imm_trunc)
+            self.assertEqual(imm_reason, "timeout")
+
+            proc_fd = Path("/proc/self/fd")
+            fds_before = len(list(proc_fd.iterdir())) if proc_fd.exists() else -1
+            calls = {"n": 0}
+
+            def _fake_monotonic() -> float:
+                calls["n"] += 1
+                return 100.0 if calls["n"] <= 5 else 200.0
+
+            with mock.patch.object(BUNDLE.time, "monotonic", side_effect=_fake_monotonic):
+                mid_res, mid_trunc, mid_reason = BUNDLE.search_entries(
+                    root, root, "tout_", limit=200, max_seconds=1.0, return_reason=True
+                )
+            self.assertLess(len(mid_res), 50)
+            self.assertTrue(mid_trunc)
+            self.assertEqual(mid_reason, "timeout")
+            if fds_before >= 0:
+                fds_after = len(list(proc_fd.iterdir()))
+                self.assertLessEqual(fds_after, fds_before, f"fd leak: before={fds_before} after={fds_after}")
+
+            # Symlink confinement and active staging exclusion stay intact with return_reason=True
+            with BUNDLE.StagingScope(root, root=root, kind="upload", is_dir=False) as sc:
+                fd = sc.open_file()
+                os.write(fd, b"staged")
+                os.close(fd)
+                stg_res, stg_trunc, stg_reason = BUNDLE.search_entries(
+                    root, root, ".tfb-tmp-", limit=200, return_reason=True
+                )
+                self.assertEqual(stg_res, [])
+                self.assertFalse(stg_trunc)
+                self.assertIsNone(stg_reason)
+                sym_res, sym_trunc, sym_reason = BUNDLE.search_entries(
+                    root, root, "tout_outside", limit=200, follow_symlinks=False, return_reason=True
+                )
+                self.assertEqual(sym_res, [])
+                self.assertFalse(sym_trunc)
+                self.assertIsNone(sym_reason)
+
+

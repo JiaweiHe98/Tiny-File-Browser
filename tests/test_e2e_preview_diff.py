@@ -2377,7 +2377,10 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
         self.assertEqual((root / "combo_ack.txt").read_bytes(), b"COMBO-ACK-BYTES")
         page.wait_for_selector('.name-link[title="combo_ack.txt"]', timeout=5000)
-        self.assertIn("Saved on server", page.locator("#upload-results li").first.text_content() or "")
+        row_txt = page.locator("#upload-results li").first.text_content() or ""
+        self.assertIn("Unconfirmed \u2014 check server", row_txt)
+        self.assertNotIn("Saved on server", row_txt)
+        self.assertNotIn("Saved as ", row_txt)
         self.assertEqual(proxy.hook_errors, [])
 
     def test_v230_d05_editor_fsm_locked_reload_delayed_proxy_and_combined_a06_a10(self) -> None:
