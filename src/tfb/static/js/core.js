@@ -25,16 +25,36 @@ function checksumAlgoLabel(algo) {
     const key = String(algo || "sha256").toLowerCase();
     return CHECKSUM_ALGO_LABELS[key] || key.toUpperCase();
 }
-const DEFAULT_PREFS = { dateFormat: "iso", timeFormat: "24h", showSeconds: false };
+const VALID_CHECKSUM_ALGOS = new Set(CHECKSUM_ALGOS.map(([k]) => k));
+const ARCHIVE_FORMATS = [
+    ["zip", "ZIP", "format=zip", false, ".zip", "application/zip"],
+    ["tar.gz", "TAR.GZ", "format=tar&compress=1", true, ".tar.gz", "application/gzip"],
+    ["tar", "TAR", "format=tar&compress=0", false, ".tar", "application/x-tar"],
+];
+function archiveFormatInfo(fmt) {
+    const key = String(fmt || "zip").toLowerCase();
+    const row = ARCHIVE_FORMATS.find((item) => item[0] === key) || ARCHIVE_FORMATS[0];
+    return { key: row[0], label: row[1], query: row[2], format: row[0] === "zip" ? "zip" : "tar", compress: row[3], ext: row[4], mime: row[5] };
+}
+function archiveUrlForPath(encodedHref, fmt = "zip") {
+    const clean = encodedHref && encodedHref.startsWith("/") ? encodedHref : "/" + String(encodedHref || "").replace(/^\/+/, "");
+    return "/_tfb/archive" + clean + "?" + archiveFormatInfo(fmt).query;
+}
+const DEFAULT_PREFS = { dateFormat: "iso", timeFormat: "24h", showSeconds: false, defaultChecksumAlgo: "sha256" };
 const VALID_DATE_FORMATS = new Set(["iso", "dmy", "mdy", "locale"]);
 const VALID_TIME_FORMATS = new Set(["24h", "12h"]);
 function normalizePrefs(raw) {
     const src = raw && typeof raw === "object" ? raw : {};
+    const algo = typeof src.defaultChecksumAlgo === "string" ? src.defaultChecksumAlgo.toLowerCase() : "";
     return {
         dateFormat: VALID_DATE_FORMATS.has(src.dateFormat) ? src.dateFormat : DEFAULT_PREFS.dateFormat,
         timeFormat: VALID_TIME_FORMATS.has(src.timeFormat) ? src.timeFormat : DEFAULT_PREFS.timeFormat,
         showSeconds: typeof src.showSeconds === "boolean" ? src.showSeconds : DEFAULT_PREFS.showSeconds,
+        defaultChecksumAlgo: VALID_CHECKSUM_ALGOS.has(algo) ? algo : DEFAULT_PREFS.defaultChecksumAlgo,
     };
+}
+function getDefaultChecksumAlgo() {
+    return (state.prefs && state.prefs.defaultChecksumAlgo) || "sha256";
 }
 function loadPrefs() {
     try {
@@ -132,6 +152,8 @@ const state = {
     previewWrap: true,
     previewFullscreen: false,
     previewShaAlgo: "sha256",
+    previewDownloadFormat: "zip",
+    dirDownloadFormat: "zip",
     previewShaPath: "",
     previewShaRev: "",
     previewShaDigest: "",
@@ -160,6 +182,7 @@ try {
     }
     state.previewExifPinned = lsGet(STORAGE_EXIF_PIN) === "1";
     state.prefs = loadPrefs();
+    state.previewShaAlgo = getDefaultChecksumAlgo();
 } catch (_) {}
 
 // DOM elements (auto-mapped from static HTML [id] attributes to camelCase)

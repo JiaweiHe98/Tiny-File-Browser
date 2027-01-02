@@ -150,11 +150,24 @@ function syncPrefsModalControls() {
     if (el.prefsDatetimePreview) {
         el.prefsDatetimePreview.textContent = formatTimestamp(PREFS_SAMPLE_EPOCH, { fallback: "" });
     }
+    const defAlgo = getDefaultChecksumAlgo();
+    if (el.prefsChecksumDropdown) el.prefsChecksumDropdown.dataset.value = defAlgo;
+    if (el.prefsChecksumLabel) el.prefsChecksumLabel.textContent = checksumAlgoLabel(defAlgo);
+    if (el.prefsChecksumPanel) {
+        for (const opt of el.prefsChecksumPanel.querySelectorAll("[role='option']")) {
+            const active = opt.dataset.value === defAlgo;
+            opt.classList.toggle("is-selected", active);
+            opt.setAttribute("aria-selected", active ? "true" : "false");
+        }
+    }
 }
 
 function applyPrefsChange() {
     savePrefs(state.prefs);
     syncPrefsModalControls();
+    if (!el.previewDialog || !el.previewDialog.open || !el.previewShaBar || el.previewShaBar.hidden) {
+        syncPreviewShaAlgoUi(getDefaultChecksumAlgo());
+    }
     _renderView?.();
     _refreshDiffTimestamps?.();
     _refreshGetInfoTimestamps?.();

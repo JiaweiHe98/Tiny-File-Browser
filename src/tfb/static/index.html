@@ -59,7 +59,15 @@
                     <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1"/><rect x="9" y="2.25" width="4.75" height="4.75" rx="1"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1"/><rect x="9" y="9" width="4.75" height="4.75" rx="1"/></svg>
                 </button>
             </div>
-            <a class="icon-button header-row-btn dir-zip-btn" id="download-dir-btn" href="/_tfb/archive/?format=zip" title="Download current folder as ZIP" aria-label="Download current folder as ZIP"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.25h11v2.25h-11Z"/><path d="M3.5 6.5v6a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1v-6"/><path d="M8 8.25v3.5M6.5 10.5 8 12l1.5-1.5"/></svg></a>
+            <div class="tfb-dropdown download-split-group has-format-menu header-download-group" id="download-dir-dropdown" data-value="zip">
+                <a class="icon-button header-row-btn split-main-btn dir-zip-btn" id="download-dir-btn" href="/_tfb/archive/?format=zip" title="Download current folder as ZIP" aria-label="Download current folder as ZIP"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.75M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 12.75h10.5"/></svg></a>
+                <button class="icon-button header-row-btn split-more-trigger" id="download-dir-more-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Archive format: ZIP" aria-label="Choose archive format (ZIP)"><svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                <div class="dropdown-panel" id="download-dir-panel" role="listbox" aria-label="Archive format" hidden>
+                    <button class="menu-item is-selected" type="button" role="option" data-value="zip" aria-selected="true"><span>ZIP</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                    <button class="menu-item" type="button" role="option" data-value="tar.gz" aria-selected="false"><span>TAR.GZ</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                    <button class="menu-item" type="button" role="option" data-value="tar" aria-selected="false"><span>TAR</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                </div>
+            </div>
             <button class="icon-button header-row-btn" id="prefs-btn" type="button" title="Preferences" aria-label="Preferences">
                 <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.1"/><path d="M7 1.8h2l.3 1.7 1 .4 1.4-1 1.4 1.4-1 1.4.4 1 1.7.3v2l-1.7.3-.4 1 1 1.4-1.4 1.4-1.4-1-1 .4-.3 1.7H7l-.3-1.7-1-.4-1.4 1-1.4-1.4 1-1.4-.4-1-1.7-.3V7l1.7-.3.4-1-1-1.4 1.4-1.4 1.4 1 1-.4Z"/></svg>
             </button>
@@ -216,14 +224,23 @@
                 <button class="button compact-btn primary preview-only-action" id="preview-save-btn" type="button" title="Save (Ctrl+S)" hidden>Save</button>
                 <button class="icon-button preview-action-icon preview-only-action" id="preview-hex-btn" type="button" aria-pressed="false" title="Inspect in Hex viewer" aria-label="Inspect in Hex viewer" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.75"/><path d="M5 6h2M9 6h2M5 10h2M9 10h2"/></svg><span class="sr-only">Hex</span></button>
                 <button class="icon-button preview-action-icon" id="preview-sha-btn" type="button" aria-pressed="false" title="Show checksum" aria-label="Show checksum" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.25 2.75 4.75 13.25M11.25 2.75 9.75 13.25M2.75 6h10.5M2.25 10h10.5"/></svg></button>
-                <a class="icon-button primary preview-action-icon" id="preview-download-link" href="#" title="Download" aria-label="Download"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.75M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 12.75h10.5"/></svg></a>
+                <div class="tfb-dropdown download-split-group preview-download-group" id="preview-download-dropdown" data-value="zip">
+                    <a class="icon-button preview-action-icon split-main-btn" id="preview-download-link" href="#" title="Download" aria-label="Download"><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.75M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.75 12.75h10.5"/></svg></a>
+                    <button class="icon-button preview-action-icon split-more-trigger" id="preview-download-more-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Archive format: ZIP" aria-label="Choose archive format (ZIP)" hidden><svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+                    <div class="dropdown-panel" id="preview-download-panel" role="listbox" aria-label="Archive format" hidden>
+                        <button class="menu-item is-selected" type="button" role="option" data-value="zip" aria-selected="true"><span>ZIP</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="tar.gz" aria-selected="false"><span>TAR.GZ</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="tar" aria-selected="false"><span>TAR</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                    </div>
+                </div>
+                <button class="icon-button danger preview-action-icon preview-delete-btn" id="preview-delete-btn" type="button" title="Delete" aria-label="Delete" hidden><svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.75 4.25h10.5M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25M4.25 4.25l.6 8.5a1.25 1.25 0 0 0 1.25 1.15h3.8a1.25 1.25 0 0 0 1.25-1.15l.6-8.5"/><path d="M6.75 7v4.25M9.25 7v4.25"/></svg></button>
             </div>
             <div class="modal-window-controls">
                 <button class="icon-button" id="preview-fullscreen-btn" type="button" title="Fullscreen (f)" aria-label="Enter fullscreen" aria-pressed="false">
                     <svg class="ui-icon icon-expand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
                     <svg class="ui-icon icon-collapse" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5V6H2.5M10 2.5V6h3.5M13.5 10H10v3.5M2.5 10H6v3.5"/></svg>
                 </button>
-                <button class="icon-button modal-close-btn" id="preview-close-btn" type="button" aria-label="Close preview">&times;</button>
+                <button class="icon-button modal-close-btn" id="preview-close-btn" type="button" title="Close" aria-label="Close preview">&times;</button>
             </div>
         </div>
         <div id="preview-tabs" class="preview-tabs" role="tablist" aria-label="Inspector view" hidden>
@@ -262,7 +279,7 @@
         <form id="prompt-form" method="dialog">
             <div class="modal-header">
                 <strong id="prompt-title">Input</strong>
-                <button class="icon-button" id="prompt-cancel-x" type="button" aria-label="Close">&times;</button>
+                <button class="icon-button" id="prompt-cancel-x" type="button" title="Close" aria-label="Close">&times;</button>
             </div>
             <div class="modal-body">
                 <label id="prompt-label" for="prompt-input"></label>
@@ -280,7 +297,7 @@
     <dialog id="confirm-dialog" class="modal compact-modal">
         <div class="modal-header">
             <strong id="confirm-title">Confirm</strong>
-            <button class="icon-button" id="confirm-cancel-x" type="button" aria-label="Close">&times;</button>
+            <button class="icon-button" id="confirm-cancel-x" type="button" title="Close" aria-label="Close">&times;</button>
         </div>
         <div class="modal-body">
             <p id="confirm-message" class="confirm-message"></p>
@@ -300,7 +317,7 @@
                 <strong id="picker-title">Move</strong>
                 <span id="picker-subtitle" class="muted-meta"></span>
             </div>
-            <button class="icon-button" id="picker-cancel-x" type="button" aria-label="Close">&times;</button>
+            <button class="icon-button" id="picker-cancel-x" type="button" title="Close" aria-label="Close">&times;</button>
         </div>
         <div class="picker-toolbar">
             <div class="address-bar picker-address-bar" id="picker-address-bar">
@@ -356,7 +373,7 @@
                     <svg class="ui-icon icon-expand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
                     <svg class="ui-icon icon-collapse" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5V6H2.5M10 2.5V6h3.5M13.5 10H10v3.5M2.5 10H6v3.5"/></svg>
                 </button>
-                <button class="icon-button modal-close-btn" id="diff-close-btn" type="button" aria-label="Close diff">&times;</button>
+                <button class="icon-button modal-close-btn" id="diff-close-btn" type="button" title="Close" aria-label="Close diff">&times;</button>
             </div>
         </div>
         <div id="diff-toolbar" class="diff-toolbar" hidden>
@@ -391,7 +408,7 @@
     <dialog id="help-dialog" class="modal compact-modal" tabindex="-1">
         <div class="modal-header">
             <strong>Keyboard Shortcuts</strong>
-            <button class="icon-button" id="help-close-btn" type="button" aria-label="Close">&times;</button>
+            <button class="icon-button" id="help-close-btn" type="button" title="Close" aria-label="Close">&times;</button>
         </div>
         <div class="modal-body">
             <dl class="shortcuts-list">
@@ -420,7 +437,7 @@
     <dialog id="prefs-dialog" class="modal compact-modal prefs-modal" tabindex="-1">
         <div class="modal-header">
             <strong>Preferences</strong>
-            <button class="icon-button" id="prefs-close-btn" type="button" aria-label="Close preferences">&times;</button>
+            <button class="icon-button" id="prefs-close-btn" type="button" title="Close" aria-label="Close preferences">&times;</button>
         </div>
         <div class="modal-body prefs-body">
             <h3 class="prefs-section-title">Date &amp; Time</h3>
@@ -459,6 +476,25 @@
             <div class="prefs-preview-row">
                 <span class="muted-meta">Example</span>
                 <code id="prefs-datetime-preview" class="prefs-preview-val"></code>
+            </div>
+            <h3 class="prefs-section-title">Checksum</h3>
+            <div class="prefs-row">
+                <span class="prefs-label" id="prefs-checksum-row-label">Default algorithm</span>
+                <div class="tfb-dropdown prefs-dropdown" id="prefs-checksum-dropdown" data-value="sha256">
+                    <button class="dropdown-trigger compact-btn" id="prefs-checksum-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="prefs-checksum-row-label prefs-checksum-label">
+                        <span class="dropdown-value" id="prefs-checksum-label">SHA-256</span>
+                        <svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
+                    <div class="dropdown-panel" id="prefs-checksum-panel" role="listbox" aria-label="Default checksum algorithm" hidden>
+                        <button class="menu-item is-selected" type="button" role="option" data-value="sha256" aria-selected="true"><span>SHA-256</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="sha512" aria-selected="false"><span>SHA-512</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="sha384" aria-selected="false"><span>SHA-384</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="sha1" aria-selected="false"><span>SHA-1</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="md5" aria-selected="false"><span>MD5</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="blake2b" aria-selected="false"><span>BLAKE2b</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                        <button class="menu-item" type="button" role="option" data-value="blake2s" aria-selected="false"><span>BLAKE2s</span><span class="menu-check" aria-hidden="true">&#10003;</span></button>
+                    </div>
+                </div>
             </div>
         </div>
         <div class="modal-footer prefs-footer">

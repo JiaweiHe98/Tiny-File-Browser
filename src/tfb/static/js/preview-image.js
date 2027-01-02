@@ -139,6 +139,114 @@ function _syncPreviewShaBtnUi() {
     el.previewShaBtn.setAttribute("aria-label", tip);
 }
 
+function _syncPreviewDownloadLink(entry) {
+    if (!el.previewDownloadLink) return;
+    if (!entry || entry.broken || entry.escaped) {
+        if (el.previewDownloadDropdown) el.previewDownloadDropdown.hidden = true;
+        return;
+    }
+    if (el.previewDownloadDropdown) el.previewDownloadDropdown.hidden = false;
+    if (entry.is_dir) {
+        const info = archiveFormatInfo(state.previewDownloadFormat);
+        if (el.previewDownloadDropdown) {
+            el.previewDownloadDropdown.classList.add("has-format-menu");
+            el.previewDownloadDropdown.dataset.value = info.key;
+        }
+        if (el.previewDownloadMoreBtn) {
+            el.previewDownloadMoreBtn.hidden = false;
+            el.previewDownloadMoreBtn.title = `Archive format: ${info.label}`;
+            el.previewDownloadMoreBtn.setAttribute("aria-label", `Choose archive format (${info.label})`);
+        }
+        if (el.previewDownloadPanel) {
+            for (const opt of el.previewDownloadPanel.querySelectorAll("[role='option']")) {
+                const active = opt.dataset.value === info.key;
+                opt.classList.toggle("is-selected", active);
+                opt.setAttribute("aria-selected", active ? "true" : "false");
+            }
+        }
+        el.previewDownloadLink.href = archiveUrlForPath(entry.href, info.key);
+        const tip = `Download folder as ${info.label}`;
+        el.previewDownloadLink.title = tip;
+        el.previewDownloadLink.setAttribute("aria-label", tip);
+    } else {
+        if (el.previewDownloadDropdown) {
+            el.previewDownloadDropdown.classList.remove("has-format-menu");
+        }
+        if (el.previewDownloadMoreBtn) {
+            el.previewDownloadMoreBtn.hidden = true;
+            el.previewDownloadMoreBtn.setAttribute("aria-expanded", "false");
+        }
+        if (el.previewDownloadPanel) el.previewDownloadPanel.hidden = true;
+        el.previewDownloadLink.href = "/_tfb/download" + entry.href;
+        el.previewDownloadLink.title = "Download";
+        el.previewDownloadLink.setAttribute("aria-label", "Download");
+    }
+}
+
+function _syncPreviewDeleteBtn(entry) {
+    if (!el.previewDeleteBtn) return;
+    const show = Boolean(
+        entry
+        && !state.info.read_only
+        && entry.path
+        && entry.path !== "/"
+        && !isEditorActive()
+    );
+    el.previewDeleteBtn.hidden = !show;
+    if (show) {
+        const label = entry.kind === "symlink"
+            ? "Delete symlink"
+            : (entry.is_dir ? "Delete folder" : "Delete file");
+        el.previewDeleteBtn.title = label;
+        el.previewDeleteBtn.setAttribute("aria-label", label);
+    }
+}
+
+function _lookupPreviewCachedChecksum(entry, algo) {
+    if (!entry) return null;
+    const effAlgo = String(algo || getDefaultChecksumAlgo()).toLowerCase();
+    const expectedRev = state.previewRev || entry.rev || "";
+    let cached = getCachedChecksum(entry.path, expectedRev, effAlgo);
+    if (!cached && entry.rev && entry.rev !== expectedRev && _revContentCompatible(entry.rev, expectedRev)) {
+        cached = getCachedChecksum(entry.path, entry.rev, effAlgo);
+    }
+    return cached;
+}
+
+function _renderPreviewShaBarState(entry, algo = state.previewShaAlgo) {
+    const key = String(algo || getDefaultChecksumAlgo()).toLowerCase();
+    const label = checksumAlgoLabel(key);
+    syncPreviewShaAlgoUi(key);
+    const cached = _lookupPreviewCachedChecksum(entry, key);
+    if (cached && cached.digest) {
+        state.previewShaPath = entry.path;
+        state.previewShaRev = cached.rev || state.previewRev || entry.rev || "";
+        state.previewShaDigest = cached.digest;
+        if (el.previewShaValue) {
+            el.previewShaValue.textContent = cached.digest;
+            el.previewShaValue.classList.remove("is-placeholder");
+        }
+        if (el.previewShaCopyBtn) {
+            el.previewShaCopyBtn.disabled = false;
+            el.previewShaCopyBtn.title = `Copy ${label}`;
+            el.previewShaCopyBtn.setAttribute("aria-label", `Copy ${label}`);
+        }
+    } else {
+        state.previewShaPath = entry ? entry.path : "";
+        state.previewShaRev = "";
+        state.previewShaDigest = "";
+        if (el.previewShaValue) {
+            el.previewShaValue.textContent = `Click Copy to compute ${label}`;
+            el.previewShaValue.classList.add("is-placeholder");
+        }
+        if (el.previewShaCopyBtn) {
+            el.previewShaCopyBtn.disabled = false;
+            el.previewShaCopyBtn.title = `Compute and copy ${label}`;
+            el.previewShaCopyBtn.setAttribute("aria-label", `Compute and copy ${label}`);
+        }
+    }
+}
+
 function _syncPreviewShaAvailability(entry) {
     const eligible = isChecksumEligibleEntry(entry);
     if (el.previewShaBtn) el.previewShaBtn.hidden = !eligible;
@@ -147,7 +255,7 @@ function _syncPreviewShaAvailability(entry) {
 }
 
 function syncPreviewShaAlgoUi(algo = state.previewShaAlgo) {
-    const key = String(algo || "sha256").toLowerCase();
+    const key = String(algo || getDefaultChecksumAlgo()).toLowerCase();
     state.previewShaAlgo = key;
     if (el.previewShaAlgoDropdown) el.previewShaAlgoDropdown.dataset.value = key;
     if (el.previewShaAlgoLabel) el.previewShaAlgoLabel.textContent = checksumAlgoLabel(key);
@@ -160,13 +268,42 @@ function syncPreviewShaAlgoUi(algo = state.previewShaAlgo) {
     }
 }
 
+function openPreviewShaBar(entry) {
+    if (!entry || !isChecksumEligibleEntry(entry) || !el.previewShaBar) return;
+    _setPreviewShaBusy(false);
+    resetButtonFeedback(el.previewShaCopyBtn);
+    _renderPreviewShaBarState(entry, state.previewShaAlgo || getDefaultChecksumAlgo());
+    el.previewShaBar.hidden = false;
+    _syncPreviewShaBtnUi();
+}
+
+function selectPreviewShaAlgo(nextAlgo) {
+    previewShaReqId += 1;
+    _setPreviewShaBusy(false);
+    resetButtonFeedback(el.previewShaCopyBtn);
+    if (state.previewEntry && isChecksumEligibleEntry(state.previewEntry)) {
+        _renderPreviewShaBarState(state.previewEntry, nextAlgo);
+    } else {
+        syncPreviewShaAlgoUi(nextAlgo);
+    }
+    _syncPreviewShaBarOffset();
+}
+
 function hidePreviewShaBar() {
     previewShaReqId += 1;
     _setPreviewShaBusy(false);
     if (el.previewShaBar) el.previewShaBar.hidden = true;
-    if (el.previewShaValue) el.previewShaValue.textContent = "";
+    if (el.previewShaValue) {
+        el.previewShaValue.textContent = "";
+        el.previewShaValue.classList.remove("is-placeholder");
+    }
     state.previewShaDigest = "";
-    if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = true;
+    if (el.previewShaCopyBtn) {
+        el.previewShaCopyBtn.disabled = false;
+        el.previewShaCopyBtn.title = "Copy checksum";
+        el.previewShaCopyBtn.setAttribute("aria-label", "Copy checksum");
+        resetButtonFeedback(el.previewShaCopyBtn);
+    }
     _syncPreviewShaBtnUi();
 }
 
@@ -187,13 +324,14 @@ function invalidatePreviewCaches() {
     previewExifReqId += 1;
     _closeAllDropdowns?.();
     clearCachedChecksums();
-    state.previewShaAlgo = "sha256";
+    const defAlgo = getDefaultChecksumAlgo();
+    state.previewShaAlgo = defAlgo;
     state.previewShaPath = "";
     state.previewShaRev = "";
     state.previewShaDigest = "";
     state.previewExifPath = "";
     state.previewExifData = null;
-    syncPreviewShaAlgoUi("sha256");
+    syncPreviewShaAlgoUi(defAlgo);
     hidePreviewShaBar();
     if (imgState.active && state.previewExifOpen && state.previewEntry) {
         loadExifForCurrentImage(state.previewEntry);
@@ -212,16 +350,16 @@ function setPreviewFullscreen(enabled) {
     _syncPreviewShaBarOffset();
 }
 
-async function showChecksum(entry, { fromPreview = false, algo = null, autoCopy = !fromPreview } = {}) {
+async function showChecksum(entry, { fromPreview = false, algo = null, autoCopy = true, flashBtn = null } = {}) {
     if (!entry) return;
-    const effAlgo = String(algo || (fromPreview ? state.previewShaAlgo : "sha256") || "sha256").toLowerCase();
+    const defAlgo = getDefaultChecksumAlgo();
+    const effAlgo = String(algo || (fromPreview ? state.previewShaAlgo : defAlgo) || defAlgo).toLowerCase();
     const label = checksumAlgoLabel(effAlgo);
     const reqId = fromPreview ? (previewShaReqId += 1) : 0;
     const expectedRev = (fromPreview && state.previewRev) || entry.rev || "";
-    let cached = getCachedChecksum(entry.path, expectedRev, effAlgo);
-    if (fromPreview && !cached && entry.rev && entry.rev !== expectedRev && _revContentCompatible(entry.rev, expectedRev)) {
-        cached = getCachedChecksum(entry.path, entry.rev, effAlgo);
-    }
+    const cached = fromPreview
+        ? _lookupPreviewCachedChecksum(entry, effAlgo)
+        : getCachedChecksum(entry.path, expectedRev, effAlgo);
     if (cached && cached.digest) {
         if (fromPreview) {
             _setPreviewShaBusy(false);
@@ -229,13 +367,21 @@ async function showChecksum(entry, { fromPreview = false, algo = null, autoCopy 
             state.previewShaPath = entry.path;
             state.previewShaRev = cached.rev || expectedRev;
             state.previewShaDigest = cached.digest;
-            el.previewShaValue.textContent = cached.digest;
-            el.previewShaBar.hidden = false;
-            if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = false;
+            if (el.previewShaValue) {
+                el.previewShaValue.textContent = cached.digest;
+                el.previewShaValue.classList.remove("is-placeholder");
+            }
+            if (el.previewShaBar) el.previewShaBar.hidden = false;
+            if (el.previewShaCopyBtn) {
+                el.previewShaCopyBtn.disabled = false;
+                el.previewShaCopyBtn.title = `Copy ${label}`;
+                el.previewShaCopyBtn.setAttribute("aria-label", `Copy ${label}`);
+            }
             _syncPreviewShaBtnUi();
         }
         if (autoCopy) {
-            await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
+            const ok = await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
+            if (ok && flashBtn) flashButtonCopied(flashBtn, { iconHtml: CHECK_ICON_SVG, duration: 1600 });
         }
         return;
     }
@@ -243,8 +389,11 @@ async function showChecksum(entry, { fromPreview = false, algo = null, autoCopy 
     if (fromPreview) {
         syncPreviewShaAlgoUi(effAlgo);
         state.previewShaDigest = "";
-        el.previewShaValue.textContent = "Hashing...";
-        el.previewShaBar.hidden = false;
+        if (el.previewShaValue) {
+            el.previewShaValue.textContent = "Computing...";
+            el.previewShaValue.classList.add("is-placeholder");
+        }
+        if (el.previewShaBar) el.previewShaBar.hidden = false;
         if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = true;
         _setPreviewShaBusy(true);
         _syncPreviewShaBtnUi();
@@ -266,20 +415,31 @@ async function showChecksum(entry, { fromPreview = false, algo = null, autoCopy 
             state.previewShaPath = entry.path;
             state.previewShaRev = data.rev || expectedRev;
             state.previewShaDigest = data.digest;
-            el.previewShaValue.textContent = data.digest;
-            el.previewShaBar.hidden = false;
-            if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = false;
+            if (el.previewShaValue) {
+                el.previewShaValue.textContent = data.digest;
+                el.previewShaValue.classList.remove("is-placeholder");
+            }
+            if (el.previewShaBar) el.previewShaBar.hidden = false;
+            if (el.previewShaCopyBtn) {
+                el.previewShaCopyBtn.disabled = false;
+                el.previewShaCopyBtn.title = `Copy ${label}`;
+                el.previewShaCopyBtn.setAttribute("aria-label", `Copy ${label}`);
+            }
             _syncPreviewShaBtnUi();
         }
         if (autoCopy) {
-            await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
+            const ok = await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
+            if (ok && flashBtn) flashButtonCopied(flashBtn, { iconHtml: CHECK_ICON_SVG, duration: 1600 });
         }
     } catch (err) {
         if (fromPreview) {
             if (reqId !== previewShaReqId) return;
             _setPreviewShaBusy(false);
-            if (el.previewShaValue) el.previewShaValue.textContent = state.previewShaDigest || "";
-            if (el.previewShaCopyBtn) el.previewShaCopyBtn.disabled = !state.previewShaDigest;
+            if (!state.previewShaDigest) {
+                _renderPreviewShaBarState(entry, effAlgo);
+            } else if (el.previewShaCopyBtn) {
+                el.previewShaCopyBtn.disabled = false;
+            }
             _syncPreviewShaBarOffset();
             toast(formatApiError(err, `Failed to compute ${label}`), "error");
         } else {
@@ -419,16 +579,19 @@ function switchImageInGallery(entry) {
     previewShaReqId += 1;
     previewExifReqId += 1;
     state.previewEntry = entry;
-    state.previewShaAlgo = "sha256";
+    const defAlgo = getDefaultChecksumAlgo();
+    state.previewShaAlgo = defAlgo;
     state.previewShaPath = "";
     state.previewShaRev = "";
     state.previewShaDigest = "";
     state.previewExifPath = "";
     state.previewExifData = null;
-    syncPreviewShaAlgoUi("sha256");
+    syncPreviewShaAlgoUi(defAlgo);
     _closeAllDropdowns?.();
     hidePreviewShaBar();
     _syncPreviewShaAvailability(entry);
+    _syncPreviewDownloadLink(entry);
+    _syncPreviewDeleteBtn(entry);
     _resetGetInfoState?.();
 
     el.previewTitle.textContent = entry.name;
@@ -436,9 +599,6 @@ function switchImageInGallery(entry) {
     const metaText = [entry.size_human, entry.mime].filter(Boolean).join(" \u00b7 ");
     el.previewMeta.textContent = metaText;
     el.previewMeta.title = metaText;
-    el.previewDownloadLink.href = "/_tfb/download" + entry.href;
-    el.previewDownloadLink.title = "Download";
-    el.previewDownloadLink.setAttribute("aria-label", "Download");
 
     imgState.gridOn = ALPHA_IMAGE_EXTS.has(entryExt(entry.name));
     imgState.imgEl.classList.toggle("has-grid", imgState.gridOn);

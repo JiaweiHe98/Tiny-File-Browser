@@ -41,7 +41,7 @@ function closeRowSubmenu({ restoreFocus = false } = {}) {
         rowSubmenuInlineEl = null;
     }
     if (activeRowSubmenuTrigger) {
-        activeRowSubmenuTrigger.classList.remove("is-submenu-open", "is-inline-expanded");
+        activeRowSubmenuTrigger.classList.remove("is-submenu-open", "is-submenu-hovered", "is-inline-expanded");
         activeRowSubmenuTrigger.setAttribute("aria-expanded", "false");
         activeRowSubmenuTrigger = null;
     }
@@ -74,6 +74,32 @@ function _positionRowSubmenu(trigger) {
     el.rowSubmenu.style.top = top + "px";
 }
 
+function _populateChecksumMenuItems(container, pinned) {
+    const defAlgo = getDefaultChecksumAlgo();
+    for (const [algoKey, algoLbl] of CHECKSUM_ALGOS) {
+        const isDef = algoKey === defAlgo;
+        const opt = document.createElement("button");
+        opt.type = "button";
+        opt.className = "menu-item" + (isDef ? " is-selected" : "");
+        opt.setAttribute("role", "menuitemradio");
+        opt.setAttribute("aria-checked", isDef ? "true" : "false");
+        opt.dataset.algo = algoKey;
+        const labelEl = document.createElement("span");
+        labelEl.textContent = algoLbl;
+        const checkEl = document.createElement("span");
+        checkEl.className = "menu-check";
+        checkEl.setAttribute("aria-hidden", "true");
+        checkEl.textContent = "\u2713";
+        opt.append(labelEl, checkEl);
+        opt.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            closeRowMenu();
+            showChecksum(pinned, { fromPreview: false, algo: algoKey, autoCopy: true });
+        });
+        container.appendChild(opt);
+    }
+}
+
 function _openRowChecksumFlyout(trigger, pinned, { focusFirst = false } = {}) {
     if (!el.rowSubmenu || !trigger || !pinned) return;
     _clearRowSubmenuTimer();
@@ -82,26 +108,13 @@ function _openRowChecksumFlyout(trigger, pinned, { focusFirst = false } = {}) {
         rowSubmenuInlineEl = null;
     }
     if (activeRowSubmenuTrigger && activeRowSubmenuTrigger !== trigger) {
-        activeRowSubmenuTrigger.classList.remove("is-submenu-open", "is-inline-expanded");
+        activeRowSubmenuTrigger.classList.remove("is-submenu-open", "is-submenu-hovered", "is-inline-expanded");
         activeRowSubmenuTrigger.setAttribute("aria-expanded", "false");
     }
     el.rowSubmenu.innerHTML = "";
-    for (const [algoKey, algoLbl] of CHECKSUM_ALGOS) {
-        const opt = document.createElement("button");
-        opt.type = "button";
-        opt.className = "menu-item";
-        opt.setAttribute("role", "menuitem");
-        opt.dataset.algo = algoKey;
-        opt.textContent = algoLbl;
-        opt.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            closeRowMenu();
-            showChecksum(pinned, { fromPreview: false, algo: algoKey, autoCopy: true });
-        });
-        el.rowSubmenu.appendChild(opt);
-    }
+    _populateChecksumMenuItems(el.rowSubmenu, pinned);
     activeRowSubmenuTrigger = trigger;
-    trigger.classList.add("is-submenu-open");
+    trigger.classList.add("is-submenu-open", "is-submenu-hovered");
     trigger.classList.remove("is-inline-expanded");
     trigger.setAttribute("aria-expanded", "true");
     el.rowSubmenu.hidden = false;
@@ -134,10 +147,23 @@ function _bindSubmenuListKeyboard(container) {
 }
 
 if (el.rowSubmenu) {
-    el.rowSubmenu.addEventListener("pointerenter", () => _clearRowSubmenuTimer());
+    el.rowSubmenu.addEventListener("pointerenter", () => {
+        _clearRowSubmenuTimer();
+        if (activeRowSubmenuTrigger) activeRowSubmenuTrigger.classList.add("is-submenu-hovered");
+    });
+    el.rowSubmenu.addEventListener("focusin", () => {
+        _clearRowSubmenuTimer();
+        if (activeRowSubmenuTrigger) activeRowSubmenuTrigger.classList.add("is-submenu-hovered");
+    });
     el.rowSubmenu.addEventListener("pointerleave", (ev) => {
         if (ev.pointerType !== "touch" && window.innerWidth > 480) {
+            if (activeRowSubmenuTrigger) activeRowSubmenuTrigger.classList.remove("is-submenu-hovered");
             _scheduleCloseRowSubmenu(200);
+        }
+    });
+    el.rowSubmenu.addEventListener("focusout", (ev) => {
+        if (!el.rowSubmenu.contains(ev.relatedTarget) && activeRowSubmenuTrigger) {
+            activeRowSubmenuTrigger.classList.remove("is-submenu-hovered");
         }
     });
     _bindSubmenuListKeyboard(el.rowSubmenu);
@@ -190,6 +216,7 @@ function _appendMenuButton(label, onClick, className = "") {
     btn.textContent = label;
     btn.addEventListener("pointerenter", (ev) => {
         if (ev.pointerType !== "touch" && window.innerWidth > 480 && activeRowSubmenuTrigger) {
+            activeRowSubmenuTrigger.classList.remove("is-submenu-hovered");
             _scheduleCloseRowSubmenu(160);
         }
     });
@@ -209,6 +236,7 @@ function _appendMenuLink(label, href) {
     a.textContent = label;
     a.addEventListener("pointerenter", (ev) => {
         if (ev.pointerType !== "touch" && window.innerWidth > 480 && activeRowSubmenuTrigger) {
+            activeRowSubmenuTrigger.classList.remove("is-submenu-hovered");
             _scheduleCloseRowSubmenu(160);
         }
     });
@@ -238,20 +266,7 @@ function _appendChecksumSubmenu(pinned) {
     inlineBox.setAttribute("role", "menu");
     inlineBox.setAttribute("aria-label", "Checksum algorithms");
     inlineBox.hidden = true;
-    for (const [algoKey, algoLbl] of CHECKSUM_ALGOS) {
-        const opt = document.createElement("button");
-        opt.type = "button";
-        opt.className = "menu-item";
-        opt.setAttribute("role", "menuitem");
-        opt.dataset.algo = algoKey;
-        opt.textContent = algoLbl;
-        opt.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            closeRowMenu();
-            showChecksum(pinned, { fromPreview: false, algo: algoKey, autoCopy: true });
-        });
-        inlineBox.appendChild(opt);
-    }
+    _populateChecksumMenuItems(inlineBox, pinned);
     _bindSubmenuListKeyboard(inlineBox);
 
     const toggleInline = ({ focusFirst = false } = {}) => {
@@ -280,6 +295,7 @@ function _appendChecksumSubmenu(pinned) {
     });
     trig.addEventListener("pointerleave", (ev) => {
         if (ev.pointerType !== "touch" && window.innerWidth > 480) {
+            trig.classList.remove("is-submenu-hovered");
             _scheduleCloseRowSubmenu(200);
         }
     });
@@ -570,6 +586,7 @@ function setDropdownOpen(trigger, panel, isOpen) {
         }
         return;
     }
+    _hideTooltip?.();
     panel.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
     positionDropdownPanel(trigger, panel);
@@ -611,6 +628,18 @@ function closeAllDropdowns(exceptPanel = null) {
         setDropdownOpen(el.prefsTimeTrigger, el.prefsTimePanel, false);
         closed = true;
     }
+    if (exceptPanel !== el.prefsChecksumPanel && el.prefsChecksumPanel && !el.prefsChecksumPanel.hidden) {
+        setDropdownOpen(el.prefsChecksumTrigger, el.prefsChecksumPanel, false);
+        closed = true;
+    }
+    if (exceptPanel !== el.downloadDirPanel && el.downloadDirPanel && !el.downloadDirPanel.hidden) {
+        setDropdownOpen(el.downloadDirMoreBtn, el.downloadDirPanel, false);
+        closed = true;
+    }
+    if (exceptPanel !== el.previewDownloadPanel && el.previewDownloadPanel && !el.previewDownloadPanel.hidden) {
+        setDropdownOpen(el.previewDownloadMoreBtn, el.previewDownloadPanel, false);
+        closed = true;
+    }
     if (exceptPanel !== el.previewShaAlgoPanel && el.previewShaAlgoPanel && !el.previewShaAlgoPanel.hidden) {
         setDropdownOpen(el.previewShaAlgoTrigger, el.previewShaAlgoPanel, false);
         closed = true;
@@ -633,6 +662,39 @@ function closeAllDropdowns(exceptPanel = null) {
         closed = true;
     }
     return closed;
+}
+
+function syncDirDownloadFormatUi(fmt = state.dirDownloadFormat) {
+    const info = archiveFormatInfo(fmt);
+    state.dirDownloadFormat = info.key;
+    if (el.downloadDirDropdown) el.downloadDirDropdown.dataset.value = info.key;
+    if (el.downloadDirBtn) {
+        el.downloadDirBtn.href = archiveUrlForPath(encodePathSegments(state.currentPath), info.key);
+        const tip = `Download current folder as ${info.label}`;
+        el.downloadDirBtn.title = tip;
+        el.downloadDirBtn.setAttribute("aria-label", tip);
+    }
+    if (el.downloadDirMoreBtn) {
+        el.downloadDirMoreBtn.title = `Archive format: ${info.label}`;
+        el.downloadDirMoreBtn.setAttribute("aria-label", `Choose archive format (${info.label})`);
+    }
+    if (el.downloadDirPanel) {
+        for (const opt of el.downloadDirPanel.querySelectorAll("[role='option']")) {
+            const selected = opt.dataset.value === info.key;
+            opt.classList.toggle("is-selected", selected);
+            opt.setAttribute("aria-selected", selected ? "true" : "false");
+        }
+    }
+}
+
+function setDirDownloadFormat(fmt) {
+    syncDirDownloadFormatUi(fmt);
+}
+
+function setPreviewDownloadFormat(fmt) {
+    const info = archiveFormatInfo(fmt);
+    state.previewDownloadFormat = info.key;
+    _syncPreviewDownloadLink(state.previewEntry);
 }
 
 function setConflictPolicy(value) {
@@ -699,6 +761,7 @@ function bindDropdownKeyboard(trigger, panel) {
 
 function initDropdowns() {
     setConflictPolicy(state.conflictPolicy);
+    syncDirDownloadFormatUi(state.dirDownloadFormat);
 
     if (el.uploadMoreBtn && el.uploadMorePanel) {
         el.uploadMoreBtn.addEventListener("click", (ev) => {
@@ -708,6 +771,40 @@ function initDropdowns() {
             setDropdownOpen(el.uploadMoreBtn, el.uploadMorePanel, willOpen);
         });
         bindDropdownKeyboard(el.uploadMoreBtn, el.uploadMorePanel);
+    }
+
+    if (el.downloadDirMoreBtn && el.downloadDirPanel) {
+        el.downloadDirMoreBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = el.downloadDirPanel.hidden;
+            closeAllDropdowns(willOpen ? el.downloadDirPanel : null);
+            setDropdownOpen(el.downloadDirMoreBtn, el.downloadDirPanel, willOpen);
+        });
+        el.downloadDirPanel.addEventListener("click", (ev) => {
+            const option = ev.target.closest("[role='option']");
+            if (!option) return;
+            setDirDownloadFormat(option.dataset.value);
+            closeAllDropdowns();
+            el.downloadDirMoreBtn.focus();
+        });
+        bindDropdownKeyboard(el.downloadDirMoreBtn, el.downloadDirPanel);
+    }
+
+    if (el.previewDownloadMoreBtn && el.previewDownloadPanel) {
+        el.previewDownloadMoreBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = el.previewDownloadPanel.hidden;
+            closeAllDropdowns(willOpen ? el.previewDownloadPanel : null);
+            setDropdownOpen(el.previewDownloadMoreBtn, el.previewDownloadPanel, willOpen);
+        });
+        el.previewDownloadPanel.addEventListener("click", (ev) => {
+            const option = ev.target.closest("[role='option']");
+            if (!option) return;
+            setPreviewDownloadFormat(option.dataset.value);
+            closeAllDropdowns();
+            el.previewDownloadMoreBtn.focus();
+        });
+        bindDropdownKeyboard(el.previewDownloadMoreBtn, el.previewDownloadPanel);
     }
 
     if (el.conflictTrigger && el.conflictPanel) {
@@ -799,6 +896,24 @@ function initDropdowns() {
         bindDropdownKeyboard(el.prefsTimeTrigger, el.prefsTimePanel);
     }
 
+    if (el.prefsChecksumTrigger && el.prefsChecksumPanel) {
+        el.prefsChecksumTrigger.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const willOpen = el.prefsChecksumPanel.hidden;
+            closeAllDropdowns(willOpen ? el.prefsChecksumPanel : null);
+            setDropdownOpen(el.prefsChecksumTrigger, el.prefsChecksumPanel, willOpen);
+        });
+        el.prefsChecksumPanel.addEventListener("click", (ev) => {
+            const option = ev.target.closest("[role='option']");
+            if (!option) return;
+            state.prefs = { ...state.prefs, defaultChecksumAlgo: option.dataset.value };
+            closeAllDropdowns();
+            _onPrefsChanged?.();
+            el.prefsChecksumTrigger.focus();
+        });
+        bindDropdownKeyboard(el.prefsChecksumTrigger, el.prefsChecksumPanel);
+    }
+
     if (el.previewShaAlgoTrigger && el.previewShaAlgoPanel) {
         el.previewShaAlgoTrigger.addEventListener("click", (ev) => {
             ev.stopPropagation();
@@ -811,11 +926,7 @@ function initDropdowns() {
             if (!option) return;
             const nextAlgo = option.dataset.value;
             closeAllDropdowns();
-            if (state.previewEntry) {
-                showChecksum(state.previewEntry, { fromPreview: true, algo: nextAlgo, autoCopy: false });
-            } else {
-                syncPreviewShaAlgoUi(nextAlgo);
-            }
+            selectPreviewShaAlgo(nextAlgo);
             el.previewShaAlgoTrigger.focus();
         });
         bindDropdownKeyboard(el.previewShaAlgoTrigger, el.previewShaAlgoPanel);

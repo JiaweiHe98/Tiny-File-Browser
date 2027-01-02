@@ -135,7 +135,7 @@ function applyBatchResults(results) {
 }
 
 async function deleteEntries(paths, entryOrLabel) {
-    if (!paths || !paths.length) return;
+    if (!paths || !paths.length) return false;
     const resolvedItems = [];
     for (const p of paths) {
         const item = (paths.length === 1 && entryOrLabel && typeof entryOrLabel === "object")
@@ -143,7 +143,7 @@ async function deleteEntries(paths, entryOrLabel) {
             : resolvePinnedEntry(p);
         if (!item) {
             toast("Selection is no longer valid; refresh and reselect.", "error");
-            return;
+            return false;
         }
         resolvedItems.push(item);
     }
@@ -199,7 +199,7 @@ async function deleteEntries(paths, entryOrLabel) {
         confirmText: "Delete",
         danger: true,
     });
-    if (!confirmed) return;
+    if (!confirmed) return false;
     try {
         const res = await apiPost("/_tfb/api/delete", { paths, expected });
         if (Array.isArray(res.results)) applyBatchResults(res.results);
@@ -209,6 +209,7 @@ async function deleteEntries(paths, entryOrLabel) {
         }
         toast(`Deleted ${res.deleted} item${res.deleted === 1 ? "" : "s"}`, "ok");
         await loadDirectory(state.currentPath, { preserveScroll: true });
+        return Boolean(res.deleted > 0);
     } catch (err) {
         const resList = err && err.data && err.data.results;
         const summary = Array.isArray(resList) ? applyBatchResults(resList) : null;
@@ -235,7 +236,7 @@ async function deleteEntries(paths, entryOrLabel) {
                         const totalDeleted = (summary ? summary.completed.length : 0) + (fres.deleted || 0);
                         toast(`Deleted ${totalDeleted} item${totalDeleted === 1 ? "" : "s"}`, "ok");
                         await loadDirectory(state.currentPath, { preserveScroll: true });
-                        return;
+                        return Boolean(fres.deleted > 0);
                     } catch (forceErr) {
                         const fList = forceErr && forceErr.data && forceErr.data.results;
                         const fSummary = Array.isArray(fList) ? applyBatchResults(fList) : null;
@@ -246,13 +247,13 @@ async function deleteEntries(paths, entryOrLabel) {
                             toast(formatApiError(forceErr, "Delete failed"), "error");
                         }
                         await loadDirectory(state.currentPath, { preserveScroll: true });
-                        return;
+                        return false;
                     }
                 }
                 const doneCount = summary ? summary.completed.length : 0;
                 toast(doneCount > 0 ? `Deleted ${doneCount} item${doneCount === 1 ? "" : "s"}; remaining canceled` : "Delete canceled");
                 await loadDirectory(state.currentPath, { preserveScroll: true });
-                return;
+                return false;
             }
         }
         const errMsg = formatApiError(err, "delete stopped");
@@ -265,6 +266,7 @@ async function deleteEntries(paths, entryOrLabel) {
                 await loadDirectory(state.currentPath, { preserveScroll: true });
             }
         }
+        return false;
     }
 }
 

@@ -10,7 +10,7 @@ function renderHeader() {
         delete el.backBtn.dataset.dropDir;
         delete el.backBtn.dataset.dropDirId;
     }
-    el.downloadDirBtn.href = "/_tfb/archive" + encodePathSegments(state.currentPath) + "?format=zip";
+    syncDirDownloadFormatUi(state.dirDownloadFormat);
     if (el.copyPathBtn) {
         el.copyPathBtn.title = "Copy path: " + (state.currentPath || "/");
     }

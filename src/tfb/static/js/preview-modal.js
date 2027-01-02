@@ -140,16 +140,6 @@ function resetInfoState({ keepPreviewLoaded = false } = {}) {
     if (el.previewInfoBody) el.previewInfoBody.innerHTML = "";
 }
 
-function _syncPreviewDownloadLink(entry) {
-    if (!el.previewDownloadLink || !entry) return;
-    el.previewDownloadLink.href = entry.is_dir
-        ? ("/_tfb/archive" + entry.href + "?format=zip")
-        : ("/_tfb/download" + entry.href);
-    const tip = entry.is_dir ? "Download ZIP" : "Download";
-    el.previewDownloadLink.title = tip;
-    el.previewDownloadLink.setAttribute("aria-label", tip);
-}
-
 function _playPreviewTabTransition(panel, dir) {
     if (!panel) return;
     for (const p of [el.previewBody, el.previewInfoBody]) {
@@ -182,6 +172,7 @@ function _mountFilePreviewContent(entry, { startInHex = false, openExif = false 
     state.previewIsBinary = entry.preview === null && (startInHex || isKnownBin);
     _syncPreviewDownloadLink(entry);
     _syncPreviewShaAvailability(entry);
+    _syncPreviewDeleteBtn(entry);
     el.previewNotice.hidden = true;
     el.previewHeadBtn.hidden = true;
     el.previewTailBtn.hidden = true;
@@ -519,12 +510,9 @@ async function loadGetInfoStat(entry, { forceRefresh = false } = {}) {
             };
         }
         _syncPreviewShaAvailability(data);
+        _syncPreviewDeleteBtn(data);
         if (isChecksumEligibleEntry(data) && shaBarWasOpen && (forceRefresh || revChanged) && el.previewShaBar && !el.previewShaBar.hidden) {
-            showChecksum(state.previewEntry, {
-                fromPreview: true,
-                algo: state.previewShaAlgo || "sha256",
-                autoCopy: false,
-            });
+            openPreviewShaBar(state.previewEntry);
         } else if (!shaBarWasOpen && (forceRefresh || revChanged)) {
             state.previewShaDigest = "";
         }
@@ -584,11 +572,13 @@ function _resetPreviewChrome() {
     state.previewQueuedSave = null;
     _setEditorPhase("viewing");
     state.previewMode = "text";
-    state.previewShaAlgo = "sha256";
+    const defAlgo = getDefaultChecksumAlgo();
+    state.previewShaAlgo = defAlgo;
+    state.previewDownloadFormat = "zip";
     state.previewShaPath = "";
     state.previewShaRev = "";
     state.previewShaDigest = "";
-    syncPreviewShaAlgoUi("sha256");
+    syncPreviewShaAlgoUi(defAlgo);
     state.previewExifPath = "";
     state.previewExifData = null;
     state.previewExifOpen = false;
@@ -608,6 +598,7 @@ function _resetPreviewChrome() {
         el.previewCancelEditBtn.disabled = false;
     }
     if (el.previewHexBtn) el.previewHexBtn.hidden = true;
+    if (el.previewDeleteBtn) el.previewDeleteBtn.hidden = true;
     hidePreviewShaBar();
     if (el.previewShaBtn) el.previewShaBtn.hidden = true;
     _closeAllDropdowns?.();
@@ -713,6 +704,7 @@ function openGetInfo(entry) {
     el.previewMeta.title = metaText;
     _syncPreviewDownloadLink(entry);
     _syncPreviewShaAvailability(entry);
+    _syncPreviewDeleteBtn(entry);
     if (el.previewTabs) el.previewTabs.hidden = false;
     if (el.previewTabPreview) el.previewTabPreview.hidden = Boolean(entry.is_dir);
     state.previewTab = "info";
@@ -892,6 +884,7 @@ function renderTextPreviewContent() {
     el.previewWrapBtn.setAttribute("aria-pressed", state.previewWrap ? "true" : "false");
     el.previewWrapBtn.setAttribute("aria-label", wrapText);
     el.previewWrapBtn.title = state.previewWrap ? "Line wrap: On (click to disable)" : "Line wrap: Off (click to enable)";
+    _syncPreviewDeleteBtn(state.previewEntry);
     el.previewBody.innerHTML = "";
     if (isEditorActive()) {
         state.previewEditBaseline = state.previewRawText;
@@ -1059,11 +1052,12 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, i
             }
             previewShaReqId += 1;
             clearCachedChecksums(entry.path);
-            state.previewShaAlgo = "sha256";
+            const defAlgo = getDefaultChecksumAlgo();
+            state.previewShaAlgo = defAlgo;
             state.previewShaPath = "";
             state.previewShaRev = "";
             state.previewShaDigest = "";
-            syncPreviewShaAlgoUi("sha256");
+            syncPreviewShaAlgoUi(defAlgo);
             _closeAllDropdowns?.();
             hidePreviewShaBar();
             resetInfoState({ keepPreviewLoaded: true });
@@ -1277,18 +1271,29 @@ el.previewShaBtn.addEventListener("click", () => {
     if (el.previewShaBar && !el.previewShaBar.hidden) {
         hidePreviewShaBar();
     } else {
-        showChecksum(state.previewEntry, {
-            fromPreview: true,
-            algo: state.previewShaAlgo || "sha256",
-            autoCopy: false,
-        });
+        openPreviewShaBar(state.previewEntry);
     }
 });
-el.previewShaCopyBtn.addEventListener("click", async () => {
-    if (!state.previewShaDigest) return;
-    const ok = await copyText(state.previewShaDigest, `${checksumAlgoLabel(state.previewShaAlgo)} copied`);
-    if (ok) flashButtonCopied(el.previewShaCopyBtn, { iconHtml: CHECK_ICON_SVG, duration: 1600 });
+el.previewShaCopyBtn.addEventListener("click", () => {
+    if (!state.previewEntry || !isChecksumEligibleEntry(state.previewEntry)) return;
+    showChecksum(state.previewEntry, {
+        fromPreview: true,
+        algo: state.previewShaAlgo || getDefaultChecksumAlgo(),
+        autoCopy: true,
+        flashBtn: el.previewShaCopyBtn,
+    });
 });
+if (el.previewDeleteBtn) {
+    el.previewDeleteBtn.addEventListener("click", async () => {
+        const entry = state.previewEntry;
+        if (!entry || state.info.read_only || !entry.path || entry.path === "/" || isEditorActive()) return;
+        const targetPath = entry.path;
+        const deleted = await deleteEntries([targetPath], entry);
+        if (deleted && state.previewEntry && state.previewEntry.path === targetPath) {
+            closePreview();
+        }
+    });
+}
 if (el.previewDownloadLink) {
     el.previewDownloadLink.addEventListener("click", () => pulseIconButton(el.previewDownloadLink, "is-pulsing", 320));
 }

@@ -242,6 +242,41 @@ body {
     color: #ffffff;
 }
 :root[data-theme="dark"] .icon-button.primary:hover:not(:disabled) { color: #0c1926; }
+.icon-button.danger:hover:not(:disabled) {
+    background: var(--danger-soft);
+    border-color: var(--danger);
+    color: var(--danger);
+}
+.download-split-group {
+    display: inline-flex;
+    align-items: stretch;
+    flex: 0 0 auto;
+}
+.download-split-group .split-main-btn:hover,
+.download-split-group .split-more-trigger:hover,
+.download-split-group .split-more-trigger[aria-expanded="true"] {
+    z-index: 1;
+}
+.download-split-group.has-format-menu .split-main-btn {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+}
+.download-split-group .split-more-trigger {
+    width: 20px;
+    flex: 0 0 20px;
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+    margin-left: -1px;
+}
+.preview-download-group .split-more-trigger {
+    width: 18px;
+    flex: 0 0 18px;
+}
+.split-more-trigger[aria-expanded="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+}
 .icon-button.is-spinning .ui-icon { animation: iconSpinOnce 0.45s cubic-bezier(0.22, 1, 0.36, 1); }
 .icon-button.is-pulsing {
     border-color: var(--accent);
@@ -303,10 +338,12 @@ body {
     transition: transform 0.14s ease;
 }
 .dropdown-trigger[aria-expanded="true"] .dropdown-chevron,
-.upload-more-trigger[aria-expanded="true"] .dropdown-chevron {
+.upload-more-trigger[aria-expanded="true"] .dropdown-chevron,
+.split-more-trigger[aria-expanded="true"] .dropdown-chevron {
     transform: rotate(180deg);
 }
-.dropdown-trigger[aria-expanded="true"] .dropdown-chevron {
+.dropdown-trigger[aria-expanded="true"] .dropdown-chevron,
+.split-more-trigger[aria-expanded="true"] .dropdown-chevron {
     color: var(--accent);
 }
 .dropdown-panel {
@@ -359,9 +396,19 @@ body {
     overflow-y: auto;
 }
 .row-submenu { z-index: 41; }
-.menu-submenu-trigger.is-submenu-open {
+.menu-submenu-trigger.is-submenu-hovered,
+.menu-submenu-trigger.is-inline-expanded {
     background: var(--accent-soft);
     color: var(--accent);
+}
+#row-menu:has(> .menu-item:not(.menu-submenu-trigger):hover) > .menu-submenu-trigger.is-submenu-open,
+#row-menu:has(> .menu-item:not(.menu-submenu-trigger):focus-visible) > .menu-submenu-trigger.is-submenu-open {
+    background: transparent;
+    color: var(--text);
+}
+#row-menu:has(> .menu-item:not(.menu-submenu-trigger):hover) > .menu-submenu-trigger.is-submenu-open .menu-submenu-chevron,
+#row-menu:has(> .menu-item:not(.menu-submenu-trigger):focus-visible) > .menu-submenu-trigger.is-submenu-open .menu-submenu-chevron {
+    color: var(--muted);
 }
 .menu-submenu-chevron {
     width: 12px;
@@ -371,7 +418,8 @@ body {
     transition: transform 0.14s ease;
 }
 .menu-submenu-trigger:hover .menu-submenu-chevron,
-.menu-submenu-trigger.is-submenu-open .menu-submenu-chevron {
+.menu-submenu-trigger.is-submenu-hovered .menu-submenu-chevron,
+.menu-submenu-trigger.is-inline-expanded .menu-submenu-chevron {
     color: var(--accent);
 }
 .menu-submenu-trigger.is-inline-expanded .menu-submenu-chevron {

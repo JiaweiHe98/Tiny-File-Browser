@@ -361,6 +361,11 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     overflow-x: auto;
     white-space: nowrap;
 }
+.preview-sha-value.is-placeholder {
+    color: var(--muted);
+    user-select: none;
+    font-family: inherit;
+}
 .preview-sha-close-btn { flex: 0 0 auto; }
 
 .preview-body {
@@ -630,6 +635,11 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--muted);
+}
+.prefs-section-title:not(:first-child) {
+    margin-top: 4px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
 }
 .prefs-row {
     display: flex;
