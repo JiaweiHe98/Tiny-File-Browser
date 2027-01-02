@@ -1764,24 +1764,27 @@ def search_entries(
     include_hidden: bool = True,
     *,
     allow_probe: bool = True,
-) -> tuple[list[dict[str, object]], bool]:
+    return_reason: bool = False,
+) -> tuple[list[dict[str, object]], bool] | tuple[list[dict[str, object]], bool, str | None]:
     """Recursively search for entries matching query under start_dir within cooperative time/count bounds.
 
     Note: Individual blocking OS syscalls (os.scandir/stat) may exceed the soft deadline.
     """
     needle = query.strip().lower()
     if not needle:
-        return [], False
+        return ([], False, None) if return_reason else ([], False)
     root_resolved = root.resolve()
     deadline = time.monotonic() + max_seconds
     results: list[dict[str, object]] = []
     truncated = False
+    truncation_reason: str | None = None
     visited_dirs: set[tuple[int, int]] = set()
     stack: list[Path] = [start_dir]
 
     while stack:
         if time.monotonic() >= deadline:
             truncated = True
+            truncation_reason = "timeout"
             break
         current = stack.pop()
         try:
@@ -1798,6 +1801,7 @@ def search_entries(
                 for dirent in scanner:
                     if time.monotonic() >= deadline:
                         truncated = True
+                        truncation_reason = "timeout"
                         break
                     if not include_hidden and dirent.name.startswith("."):
                         continue
@@ -1815,6 +1819,7 @@ def search_entries(
                             results.append(info)
                             if len(results) >= limit:
                                 truncated = True
+                                truncation_reason = "limit"
                                 break
                     try:
                         is_symlink = dirent.is_symlink()
@@ -1833,6 +1838,8 @@ def search_entries(
             break
 
     results.sort(key=lambda item: (not bool(item["is_dir"]), str(item["path"]).lower()))
+    if return_reason:
+        return results, truncated, truncation_reason
     return results, truncated
 
 

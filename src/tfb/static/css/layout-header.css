@@ -309,6 +309,36 @@ h1 {
 .table-shell.is-search-stale #card-grid-view {
     opacity: 0.65;
 }
+.search-truncated-banner {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 7px 12px;
+    border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+    border-radius: 8px;
+    background: var(--warn-soft);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.4;
+}
+.search-truncated-banner[hidden] { display: none; }
+.search-truncated-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    color: var(--warn);
+}
+.search-truncated-text {
+    flex: 1 1 200px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+#search-retry-btn {
+    flex: 0 0 auto;
+}
 
 .app-main {
     flex: 1 1 auto;

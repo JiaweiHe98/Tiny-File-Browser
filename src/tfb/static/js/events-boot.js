@@ -173,8 +173,7 @@ el.filterInput.addEventListener("input", () => {
         if (!state.filterText.trim()) runRecursiveSearch();
         else searchTimer = setTimeout(() => runRecursiveSearch(), 220);
     } else {
-        state.searchEntries = null;
-        state.searchTruncated = false;
+        resetSearchState();
         renderTable();
         updateBulkBar();
     }
@@ -187,12 +186,18 @@ el.recursiveToggle.addEventListener("change", () => {
     if (state.recursiveSearch && state.filterText.trim()) {
         runRecursiveSearch();
     } else {
-        state.searchEntries = null;
-        state.searchTruncated = false;
+        resetSearchState();
         renderTable();
         updateBulkBar();
     }
 });
+if (el.searchRetryBtn) {
+    el.searchRetryBtn.addEventListener("click", () => {
+        if (state.recursiveSearch && state.filterText.trim()) {
+            runRecursiveSearch({ fromRefresh: true });
+        }
+    });
+}
 el.hiddenToggle.addEventListener("change", () => {
     state.showHidden = el.hiddenToggle.checked;
     state.lastCheckedIndex = -1;
@@ -325,7 +330,7 @@ window.addEventListener("popstate", () => {
     loadDirectory(decodePath(window.location.pathname), { pushHistory: false });
 });
 window.addEventListener("beforeunload", (ev) => {
-    if (isPreviewDirty()) {
+    if (isPreviewDirty() || hasActiveUploads()) {
         ev.preventDefault();
         ev.returnValue = "";
     }

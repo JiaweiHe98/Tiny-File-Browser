@@ -228,8 +228,7 @@ async function recoverDeletedDirectory(missingPath, reqId = null) {
             state.breadcrumbDirIds = data.breadcrumb_dir_ids || {};
             state.entries = data.entries || [];
             state.disk = data.disk || null;
-            state.searchEntries = null;
-            state.searchTruncated = false;
+            resetSearchState();
             clearSelection();
             state.focusedPath = null;
             window.history.replaceState({ path: state.currentPath }, "", encodePathSegments(state.currentPath));
@@ -254,6 +253,37 @@ async function recoverDeletedDirectory(missingPath, reqId = null) {
 let searchTimer = null;
 let searchReqId = 0;
 let searchAbortController = null;
+
+function resetSearchState() {
+    state.searchEntries = null;
+    state.searchTruncated = false;
+    state.searchTruncationReason = null;
+    state.searchResultLimit = 200;
+}
+
+function renderSearchTruncationBanner() {
+    if (!el.searchTruncatedBanner || !el.searchTruncatedText) return;
+    const active = Boolean(state.searchEntries !== null && state.searchTruncated);
+    el.searchTruncatedBanner.hidden = !active;
+    if (!active) {
+        el.searchTruncatedBanner.dataset.reason = "";
+        el.searchTruncatedText.textContent = "";
+        if (el.searchRetryBtn) el.searchRetryBtn.hidden = true;
+        return;
+    }
+    const reason = state.searchTruncationReason === "timeout" ? "timeout" : "limit";
+    const limit = Number.isFinite(state.searchResultLimit) && state.searchResultLimit > 0
+        ? state.searchResultLimit
+        : 200;
+    el.searchTruncatedBanner.dataset.reason = reason;
+    if (reason === "timeout") {
+        el.searchTruncatedText.textContent = "Search time limit reached. Some directories were not scanned.";
+        if (el.searchRetryBtn) el.searchRetryBtn.hidden = false;
+    } else {
+        el.searchTruncatedText.textContent = `Showing first ${limit} matches. Additional results may exist. Refine your search.`;
+        if (el.searchRetryBtn) el.searchRetryBtn.hidden = true;
+    }
+}
 
 function cancelPendingSearch() {
     searchReqId += 1;
@@ -297,8 +327,7 @@ async function loadDirectory(path, { pushHistory = false, preserveScroll = false
             syncStatusBadge();
         }
         if (!keepRecursive) {
-            state.searchEntries = null;
-            state.searchTruncated = false;
+            resetSearchState();
         }
 
         if (!preserveScroll) {
@@ -366,8 +395,7 @@ async function runRecursiveSearch({ fromRefresh = false } = {}) {
         searchAbortController = null;
     }
     if (!state.recursiveSearch || !q) {
-        state.searchEntries = null;
-        state.searchTruncated = false;
+        resetSearchState();
         state.searchLoading = false;
         state.searchStale = false;
         if (el.tableShell) el.tableShell.classList.remove("is-search-stale");
@@ -403,6 +431,10 @@ async function runRecursiveSearch({ fromRefresh = false } = {}) {
         searchAbortController = null;
         state.searchEntries = data.entries || [];
         state.searchTruncated = Boolean(data.truncated);
+        state.searchTruncationReason = data.truncation_reason || (state.searchTruncated ? "limit" : null);
+        state.searchResultLimit = typeof data.result_limit === "number" && data.result_limit > 0
+            ? data.result_limit
+            : 200;
         state.searchLoading = false;
         state.searchStale = false;
         if (el.tableShell) el.tableShell.classList.remove("is-search-stale");
@@ -847,6 +879,7 @@ function setViewMode(mode) {
 
 
 function renderFooter(visible) {
+    renderSearchTruncationBanner();
     let dirs = 0;
     let sizedFiles = 0;
     let totalBytes = 0;
@@ -864,10 +897,17 @@ function renderFooter(visible) {
     if (dirs > 0) parts.push(`${dirs} folder${dirs === 1 ? "" : "s"}`);
     if (sizedFiles > 0) parts.push(`${sizedFiles} file${sizedFiles === 1 ? "" : "s"}: ${humanSize(totalBytes)}`);
     if (otherItems > 0) parts.push(`${otherItems} other`);
-    let text = parts.length
-        ? `${visible.length} item${visible.length === 1 ? "" : "s"} (${parts.join(", ")})`
-        : "0 items";
-    if (state.searchTruncated) text += " \u2014 search truncated";
+    let text;
+    if (state.searchEntries !== null && state.searchTruncated) {
+        const countLabel = `${visible.length}+ match${visible.length === 1 ? "" : "es"}`;
+        text = parts.length
+            ? `${countLabel} (partial: ${parts.join(", ")}) \u2014 search truncated`
+            : `${countLabel} (partial) \u2014 search truncated`;
+    } else {
+        text = parts.length
+            ? `${visible.length} item${visible.length === 1 ? "" : "s"} (${parts.join(", ")})`
+            : "0 items";
+    }
     if (state.searchStale) text += " \u2014 refreshing...";
     if (state.watchFreshness === "uncertain") text += " \u2014 manual refresh (>2,000 items)";
     footerBaseText = text;

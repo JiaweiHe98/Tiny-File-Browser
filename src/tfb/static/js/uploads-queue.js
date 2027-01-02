@@ -1,5 +1,14 @@
 // ---- Queued Atomic Uploads & Folder Drop Traversal ----
 
+function hasActiveUploads() {
+    if (state.uploadCanceled) return false;
+    return Boolean(
+        state.uploadInProgress ||
+        (Array.isArray(state.activeUploads) && state.activeUploads.length > 0) ||
+        (Array.isArray(state.pendingUploadBatches) && state.pendingUploadBatches.length > 0)
+    );
+}
+
 function cleanRelativePath(path, fallback) {
     const raw = path || fallback || "upload";
     const parts = raw.split("/").filter((part) => part && part !== "." && part !== "..");
@@ -123,7 +132,27 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
         return cleanRel ? (cleanBase + "/" + cleanRel) : (cleanBase || "/");
     };
 
-    const _reconcileUncertainUploads = async (items, preNames, preTarget) => {
+    const _snapshotEntries = (entries) => {
+        const map = new Map();
+        for (const e of entries || []) {
+            if (!e || !e.name) continue;
+            map.set(e.name, {
+                kind: e.kind || (e.is_dir ? "dir" : "file"),
+                rev: e.rev || "",
+                size: e.size ?? null,
+                mtime: e.mtime ?? null,
+            });
+        }
+        return map;
+    };
+
+    const _isUnchangedEntry = (pre, cur) => {
+        if (!pre || !cur) return false;
+        if (pre.rev && cur.rev) return pre.rev === cur.rev;
+        return pre.size === (cur.size ?? null) && pre.mtime === (cur.mtime ?? null);
+    };
+
+    const _reconcileUncertainUploads = async (items, preSnapshot, preTarget) => {
         const byParent = new Map();
         for (const item of items) {
             const slash = item.rel.lastIndexOf("/");
@@ -148,12 +177,12 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 } catch (_) {}
             }
             if (!entries) continue;
-            const knownPre = parentDir === preTarget ? preNames : null;
+            const knownPre = parentDir === preTarget ? preSnapshot : null;
             for (const { item, base } of group) {
                 if (item.kind === "dir") {
                     const foundDir = entries.find((e) => e.kind === "dir" && e.name === base);
                     item.right.textContent = foundDir
-                        ? "Saved on server"
+                        ? "Unconfirmed \u2014 check server"
                         : "Not saved";
                 } else {
                     const dot = base.lastIndexOf(".");
@@ -161,20 +190,25 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                     const ext = dot > 0 ? base.slice(dot) : "";
                     const renRe = new RegExp("^" + escRe(stem) + " \\(\\d+\\)" + escRe(ext) + "$");
                     const exact = entries.find((e) => e.kind === "file" && e.name === base);
-                    const renamedNew = entries.find((e) => e.kind === "file" && renRe.test(e.name) && e.size === item.size && (!knownPre || !knownPre.has(e.name)));
-                    const renamedAny = renamedNew || entries.find((e) => e.kind === "file" && renRe.test(e.name) && e.size === item.size);
-                    if (renamedNew || (renamedAny && item.conflict === "rename" && knownPre && knownPre.has(base))) {
-                        item.left.title = _joinRel(parentDir, renamedAny.name);
-                        item.right.textContent = `Saved as ${renamedAny.name}`;
-                    } else if (exact) {
-                        item.right.textContent = (item.conflict === "rename" && knownPre && knownPre.has(base))
-                            ? "Not saved"
-                            : "Saved on server";
-                    } else if (renamedAny) {
-                        item.left.title = _joinRel(parentDir, renamedAny.name);
-                        item.right.textContent = `Saved as ${renamedAny.name}`;
-                    } else {
+                    const preExact = knownPre ? knownPre.get(base) : null;
+                    const exactExistedBefore = Boolean(preExact && preExact.kind === "file");
+                    const exactUnchanged = Boolean(exact && exactExistedBefore && _isUnchangedEntry(preExact, exact));
+                    const hasNewOrChangedRenamed = entries.some((e) => {
+                        if (e.kind !== "file" || !renRe.test(e.name)) return false;
+                        if (!knownPre) return true;
+                        const preRen = knownPre.get(e.name);
+                        return !preRen || preRen.kind !== "file" || !_isUnchangedEntry(preRen, e);
+                    });
+                    if (item.conflict === "rename") {
+                        if ((!exact || exactUnchanged) && !hasNewOrChangedRenamed) {
+                            item.right.textContent = "Not saved";
+                        } else {
+                            item.right.textContent = "Unconfirmed \u2014 check server";
+                        }
+                    } else if (!exact) {
                         item.right.textContent = "Not saved";
+                    } else {
+                        item.right.textContent = "Unconfirmed \u2014 check server";
                     }
                 }
                 item.right.className = "status-skip";
@@ -207,9 +241,20 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
     try {
         while (!state.uploadCanceled && state.pendingUploadBatches.length) {
             const currentBatch = state.pendingUploadBatches.shift();
-            const preExistingNames = currentBatch.targetDir === state.currentPath && Array.isArray(state.entries)
-                ? new Set(state.entries.map((e) => e.name))
+            let preExistingSnapshot = currentBatch.targetDir === state.currentPath && Array.isArray(state.entries)
+                ? _snapshotEntries(state.entries)
                 : null;
+            if (!preExistingSnapshot) {
+                try {
+                    const snapResp = await fetch("/_tfb/api/list?path=" + encodeURIComponent(currentBatch.targetDir));
+                    if (snapResp.ok) {
+                        const snapData = await snapResp.json();
+                        if (snapData && snapData.ok && Array.isArray(snapData.entries)) {
+                            preExistingSnapshot = _snapshotEntries(snapData.entries);
+                        }
+                    }
+                } catch (_) {}
+            }
             const batchUncertain = [];
             const overwrittenPaths = [];
             if (Array.isArray(currentBatch.enumErrors) && currentBatch.enumErrors.length) {
@@ -453,6 +498,11 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                     resolve();
                 });
 
+                xhr.addEventListener("loadend", () => {
+                    const idxActive = state.activeUploads.indexOf(xhr);
+                    if (idxActive >= 0) state.activeUploads.splice(idxActive, 1);
+                });
+
                 const url = `/_tfb/api/upload?path=${encodeURIComponent(currentBatch.targetDir)}&conflict=${encodeURIComponent(currentBatch.conflict)}`;
                 xhr.open("POST", url);
                 xhr.setRequestHeader("Content-Type", "application/octet-stream");
@@ -498,7 +548,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
                 await loadDirectory(state.currentPath, { preserveScroll: true });
             }
             if (batchUncertain.length && !state.uploadCanceled) {
-                await _reconcileUncertainUploads(batchUncertain, preExistingNames, currentBatch.targetDir);
+                await _reconcileUncertainUploads(batchUncertain, preExistingSnapshot, currentBatch.targetDir);
             }
         }
 
@@ -543,6 +593,7 @@ async function uploadQueue(files, emptyDirs = [], targetDir = "", { conflict = "
     } finally {
         state.uploadInProgress = false;
         state.activeUploads = [];
+        state.pendingUploadBatches.length = 0;
         state.uploadAbortController = null;
         el.cancelUploadBtn.hidden = true;
         el.closeUploadStatus.title = "Close";

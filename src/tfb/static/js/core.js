@@ -32,6 +32,8 @@ const state = {
     recursiveSearch: false,
     searchEntries: null,
     searchTruncated: false,
+    searchTruncationReason: null,
+    searchResultLimit: 200,
     searchLoading: false,
     searchStale: false,
     watchFreshness: "live",

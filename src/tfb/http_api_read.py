@@ -161,13 +161,16 @@ class _HttpReadApiMixin:
         if not target.exists() or not target.is_dir():
             self.send_json({"ok": False, "error": "search path must be an existing directory"}, HTTPStatus.BAD_REQUEST, head_only=head_only)
             return
-        results, truncated = search_entries(
+        result_limit = 200
+        results, truncated, truncation_reason = search_entries(
             self.root,
             target,
             needle,
+            limit=result_limit,
             follow_symlinks=self.cfg.follow_symlinks,
             include_hidden=include_hidden,
             allow_probe=False,
+            return_reason=True,
         )
         self.send_json(
             {
@@ -176,6 +179,8 @@ class _HttpReadApiMixin:
                 "path": display_path_for(self.root, target),
                 "entries": results,
                 "truncated": truncated,
+                "truncation_reason": truncation_reason,
+                "result_limit": result_limit,
                 "include_hidden": include_hidden,
             },
             head_only=head_only,

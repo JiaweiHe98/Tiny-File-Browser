@@ -109,6 +109,14 @@
             </div>
         </section>
 
+        <div id="search-truncated-banner" class="search-truncated-banner" role="status" aria-live="polite" hidden>
+            <span class="search-truncated-icon" aria-hidden="true">
+                <svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.25L14.25 13.25H1.75L8 2.25Z"/><path d="M8 6.25v3.25"/><circle cx="8" cy="11.5" r="0.6" fill="currentColor" stroke="none"/></svg>
+            </span>
+            <span id="search-truncated-text" class="search-truncated-text"></span>
+            <button class="button compact-btn" id="search-retry-btn" type="button" hidden>Retry</button>
+        </div>
+
         <div class="table-shell" id="table-shell">
             <div id="bulk-bar" class="bulk-bar" hidden>
                 <div class="bulk-summary-group">
