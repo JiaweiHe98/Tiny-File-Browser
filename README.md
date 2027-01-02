@@ -252,7 +252,7 @@ python3 -BP -m unittest test_file_browser.py
 - [Documentation Index](docs/README.md) — master index of living architecture docs, screenshots, budgets, waivers, and archives
 - [Design Document](docs/design.md) — stable architecture entry point linking to living specs under `docs/architecture/`
 - [File Operation Semantics & Non-Goals](docs/architecture/file-semantics.md) — hard guarantees, best-effort defaults, escape hatches, and explicit non-goals
-- [v2.3.5 Upgrade Plan](docs/upgrade-v2.3.5.md) — Select All alignment fix (#48), Card Mode sort control, and inline dropdown width polish
+- [v2.4.0 Upgrade Plan](docs/upgrade-v2.4.0.md) — Reliability, Inspector, Preferences & Dual Distribution (`#55`, `#56`, `#58`, `#43`, `#44`, `#45`, `#57`, `#52`, `#54`)
 - [Changelog](CHANGELOG.md) — versioned release history (`v1.0.0` – `v2.3.5`)
 
 <details>

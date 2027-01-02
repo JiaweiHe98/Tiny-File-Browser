@@ -13,6 +13,7 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | [architecture/file-semantics.md](architecture/file-semantics.md) | File operation behavioral contract: hard guarantees, best-effort/escape hatches, and explicit non-goals |
 | [architecture/backend-and-api.md](architecture/backend-and-api.md) | 20-module backend inventory, flat namespace rules, HTTP/1.1, `/_tfb/*` contract, WS/watcher |
 | [architecture/frontend-ui.md](architecture/frontend-ui.md) | Static asset inventory, SPA subsystems, responsive/theme invariants, z-index contract |
+| [architecture/icons.md](architecture/icons.md) | Canonical UI chrome SVGs, file-type icons, color tokens, extension mapping & disambiguation rules |
 | [architecture/security-model.md](architecture/security-model.md) | VPN trust boundary, confinement, CSRF, token auth, read-only mode, CSP, atomic writes |
 | [architecture/build-and-budget.md](architecture/build-and-budget.md) | `scripts/build.py` pipeline, byte-unit convention, ceilings, and waiver policy |
 | [architecture/budgets.json](architecture/budgets.json) | Canonical machine-readable artifact ceilings, context caps, and test-count floors |
@@ -28,10 +29,11 @@ Master navigation guide for **Tiny File Browser** documentation. Documents are s
 | Adding or modifying a backend route or module | [architecture/backend-and-api.md](architecture/backend-and-api.md) + [architecture/security-model.md](architecture/security-model.md) |
 | Checking file-operation guarantees, escape hatches, or non-goals | [architecture/file-semantics.md](architecture/file-semantics.md) |
 | Modifying UI layout, modals, themes, or mobile responsiveness | [architecture/frontend-ui.md](architecture/frontend-ui.md) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
+| Adding or auditing UI chrome SVGs or file-type icon mappings | [architecture/icons.md](architecture/icons.md) + [architecture/frontend-ui.md](architecture/frontend-ui.md) |
 | Rebuilding `file_browser.py` or checking size/context caps | [architecture/build-and-budget.md](architecture/build-and-budget.md) + [architecture/budgets.json](architecture/budgets.json) |
 | Running feature dev, independent QA, PRs, or releases | [architecture/dev-test-workflow.md](architecture/dev-test-workflow.md) |
 | Requesting a test/budget/security exception | [waivers.json](waivers.json) + [architecture/build-and-budget.md](architecture/build-and-budget.md) |
-| Checking `v2.3.5` active Select All alignment fix plan | [upgrade-v2.3.5.md](upgrade-v2.3.5.md) |
+| Checking `v2.4.0` active upgrade plan | [upgrade-v2.4.0.md](upgrade-v2.4.0.md) |
 | Reviewing independent audit findings & evidence | [Independent Audits](#6-independent-audits-docsaudits) |
 | Researching why a past version made a specific choice | [Historical Archive](#7-historical-archive-docsarchive) |
 
@@ -72,7 +74,7 @@ All 8 screenshots are `1280×800` PNGs referenced by `README.md` and regenerated
 
 ## 5. Active Upgrade Plan
 
-- [upgrade-v2.3.5.md](upgrade-v2.3.5.md) — `v2.3.5` Select All checkbox alignment fix (#48) *(active)*
+- [upgrade-v2.4.0.md](upgrade-v2.4.0.md) — `v2.4.0` Reliability, Inspector, Preferences & Dual Distribution (`#55`, `#56`, `#58`, `#43`, `#44`, `#45`, `#57`, `#52`, `#54`) *(active)*
 
 ---
 
@@ -90,6 +92,7 @@ Immutable independent audit and handoff reports preserved verbatim for baseline 
 
 These documents are preserved verbatim as **immutable historical records**. Do not treat their paths, metrics, or checklists as current architecture specifications.
 
+- [archive/upgrade-v2.3.5.md](archive/upgrade-v2.3.5.md) — `v2.3.4 -> v2.3.5` Select All checkbox alignment fix (#48), Card sort-control & inline dropdown polish
 - [archive/upgrade-v2.3.4.md](archive/upgrade-v2.3.4.md) — `v2.3.3 -> v2.3.4` UI bug fixes (#39, #40, #48) and unified file-type icons (#49)
 - [archive/upgrade-v2.3.3.md](archive/upgrade-v2.3.3.md) — `v2.3.2 -> v2.3.3` UI bug fixes (#23–#26) and friendly integrity UX polish
 - [archive/upgrade-v2.3.2.md](archive/upgrade-v2.3.2.md) — `v2.3.1 -> v2.3.2` cross-storage xattr/hard-link escape hatches and non-atomic mount fallback

@@ -18,8 +18,9 @@
 ### Explicit Non-Goals
 - Native TLS/HTTPS termination or ACME certificate management.
 - Direct exposure to untrusted public networks without a VPN or reverse proxy.
-- Multi-user accounts, RBAC, or persistent server-side databases.
+- Multi-user accounts, RBAC, persistent server-side databases, or server-side user-preference/draft synchronization (user preferences and optional editor drafts stay strictly client-side in the browser).
 - Database-style snapshot isolation or POSIX ACID transactions across external writers (see [File Operation Semantics & Explicit Non-Goals](file-semantics.md)).
+- External runtime dependencies, CDN assets, or third-party icon fonts.
 
 ---
 
@@ -38,7 +39,7 @@ Tiny-File-Browser/
 ├── docs/
 │   ├── README.md                # Documentation index & task-routing guide
 │   ├── design.md                # Stable entry point linking to architecture specs
-│   ├── upgrade-v2.3.5.md        # Active upgrade plan (archived when superseded)
+│   ├── upgrade-v2.4.0.md        # Active upgrade plan (archived when superseded)
 │   ├── waivers.json             # Canonical approved-exception registry
 │   ├── architecture/            # Living subsystem specs & budgets.json
 │   ├── audits/                  # Immutable independent audit reports (verbatim)
