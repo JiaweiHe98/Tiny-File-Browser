@@ -542,6 +542,7 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         card_css = (static_dir / "css" / "view-card.css").read_text(encoding="utf-8")
         diff_css = (static_dir / "css" / "diff-modal.css").read_text(encoding="utf-8")
         marquee_js = (static_dir / "js" / "marquee-scroll.js").read_text(encoding="utf-8")
+        events_boot_js = (static_dir / "js" / "events-boot.js").read_text(encoding="utf-8")
         manifest = json.loads((static_dir / "manifest.json").read_text(encoding="utf-8"))
 
         # Manifest stays unchanged (9 CSS / 20 JS).
@@ -561,9 +562,21 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         self.assertIn("padding: 6px 16px;", header_css)
         self.assertIn("padding-right: 14px;", card_css)
 
+        # Live resize re-clamping hooks in events-boot.js.
+        self.assertRegex(
+            events_boot_js,
+            r'new ResizeObserver\(\(\)\s*=>\s*\{\s*syncResizableColumns\(\);\s*scheduleScrollIndicatorUpdate\(\);\s*\}\)\.observe\(el\.tableWrap\)',
+        )
+        self.assertRegex(
+            events_boot_js,
+            r'window\.addEventListener\("resize",\s*\(\)\s*=>\s*\{[\s\S]*?syncResizableColumns\(\);\s*scheduleScrollIndicatorUpdate\(\);\s*\}\)',
+        )
+        self.assertIn("function syncResizableColumns()", marquee_js)
+
         # Dev shell and compiled bundle shell parity for all v2.3.5 contracts.
         dev_html = dev_assets.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
         bundle_html = BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
+        self.assertIn("syncResizableColumns", dev_html)
         css_patterns = (
             r'<col class="col-check" style="width:\s*38px">',
             r'<col class="col-name">',
@@ -603,8 +616,8 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
         js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", all_js)
         self.assertEqual(re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments), [])
 
-        # Layer 1 unit & boundary harness executing extracted initResizableColumns() in Node.
-        fn_start = marquee_js.index("function initResizableColumns() {")
+        # Layer 1 unit & boundary harness executing extracted initResizableColumns()/syncResizableColumns() in Node.
+        fn_start = marquee_js.index("let _applyResizableColumns = null;")
         fn_end = marquee_js.index("_scheduleScroll = scheduleScrollIndicatorUpdate;")
         fn_js = marquee_js[fn_start:fn_end]
 
@@ -631,6 +644,7 @@ function runScenario(opts) {
     const winListeners = {};
     const bodyClasses = new Set();
     let scrollUpdates = 0;
+    let curWrapW = opts.wrapW !== undefined ? opts.wrapW : 1200;
     const STORAGE_COLS = "tfb_col_widths_v2";
     const lsGet = (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null);
     const lsSet = (k, v) => { store[k] = v; };
@@ -640,6 +654,7 @@ function runScenario(opts) {
             classList: {
                 add: (c) => bodyClasses.add(c),
                 remove: (c) => bodyClasses.delete(c),
+                contains: (c) => bodyClasses.has(c),
             },
         },
     };
@@ -651,7 +666,7 @@ function runScenario(opts) {
         },
     };
     const el = {
-        tableWrap: { clientWidth: opts.wrapW !== undefined ? opts.wrapW : 1200 },
+        tableWrap: { get clientWidth() { return curWrapW; } },
         fileTable: {
             querySelectorAll: (sel) => {
                 if (sel === "col") return cols;
@@ -666,6 +681,14 @@ function runScenario(opts) {
             + r"""
     initResizableColumns();
     const afterInit = cols.map((c) => c.style.width);
+    const resizes = [];
+    for (const r of (opts.resizes || [])) {
+        curWrapW = r.wrapW;
+        if (r.resizing) bodyClasses.add("resizing-columns");
+        syncResizableColumns();
+        resizes.push(cols.map((c) => c.style.width));
+        if (r.resizing) bodyClasses.delete("resizing-columns");
+    }
     const drags = [];
     for (const d of (opts.drags || [])) {
         const h = handles[d.handle];
@@ -687,7 +710,7 @@ function runScenario(opts) {
             scrollUpdates,
         });
     }
-    return { afterInit, drags, scrollUpdates };
+    return { afterInit, resizes, drags, scrollUpdates };
 }
 
 const out = {
@@ -696,6 +719,17 @@ const out = {
     oversized: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([55, 800, 1500, 1500, 150]) }),
     partial2: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, 2000, null, 112]) }),
     partial3: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, null, 2000, 112]) }),
+    narrowDesktopClamp: runScenario({ wrapW: 640, savedRaw: JSON.stringify([55, 800, 1500, 1500, 150]) }),
+    mobileBootClamp: runScenario({
+        wrapW: 320,
+        savedRaw: JSON.stringify([38, null, 1500, 1500, 112]),
+        resizes: [{ wrapW: 1200 }],
+    }),
+    liveResizeRoundTrip: runScenario({
+        wrapW: 2400,
+        savedRaw: JSON.stringify([38, null, 1400, 200, 112]),
+        resizes: [{ wrapW: 665 }, { wrapW: 2400 }, { wrapW: 665, resizing: true }],
+    }),
     malformedJson: runScenario({ wrapW: 1200, savedRaw: "not-json" }),
     malformedObj: runScenario({ wrapW: 1200, savedRaw: "{}" }),
     shortArr: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, 200]) }),
@@ -737,9 +771,40 @@ process.stdout.write(JSON.stringify(out));
         self.assertGreaterEqual(s2, 96)
         self.assertGreaterEqual(s3, 150)
 
-        # Partial single-column restores clamp against the partner's minimum.
-        self.assertEqual(res["partial2"]["afterInit"], ["38px", "auto", "660px", "22%", "112px"])
-        self.assertEqual(res["partial3"]["afterInit"], ["38px", "auto", "14%", "714px", "112px"])
+        # Partial single-column restores reserve default 22% / 14% width for the partner column.
+        # Note: in IEEE-754 JS math, Math.ceil(1200 * 0.14) === 169, so 810 - 169 === 641.
+        self.assertEqual(res["partial2"]["afterInit"], ["38px", "auto", "546px", "22%", "112px"])
+        self.assertEqual(res["partial3"]["afterInit"], ["38px", "auto", "14%", "641px", "112px"])
+
+        # Unconditional clamp on narrow desktop (wrapW=640 -> tableW=680 -> maxSizeMod=290).
+        nd_cols = res["narrowDesktopClamp"]["afterInit"]
+        self.assertEqual((nd_cols[0], nd_cols[1], nd_cols[4]), ("38px", "auto", "112px"))
+        nd_s2 = int(nd_cols[2].removesuffix("px"))
+        nd_s3 = int(nd_cols[3].removesuffix("px"))
+        self.assertEqual(nd_s2 + nd_s3, 290)
+        self.assertGreaterEqual(nd_s2, 96)
+        self.assertGreaterEqual(nd_s3, 150)
+
+        # Mobile boot (wrapW=320) clamps to 290, then widening to 1200 expands proportionally to 810.
+        mb_init = res["mobileBootClamp"]["afterInit"]
+        self.assertEqual((mb_init[0], mb_init[1], mb_init[4]), ("38px", "auto", "112px"))
+        self.assertEqual(int(mb_init[2].removesuffix("px")) + int(mb_init[3].removesuffix("px")), 290)
+        mb_wide = res["mobileBootClamp"]["resizes"][0]
+        self.assertEqual((mb_wide[0], mb_wide[1], mb_wide[4]), ("38px", "auto", "112px"))
+        self.assertEqual(int(mb_wide[2].removesuffix("px")) + int(mb_wide[3].removesuffix("px")), 810)
+
+        # Live shrink -> widen preserves desiredS2/S3; active drag guard skips re-clamp.
+        lr = res["liveResizeRoundTrip"]
+        self.assertEqual(lr["afterInit"], ["38px", "auto", "1400px", "200px", "112px"])
+        lr_shrunk, lr_widened, lr_guarded = lr["resizes"]
+        self.assertEqual((lr_shrunk[0], lr_shrunk[1], lr_shrunk[4]), ("38px", "auto", "112px"))
+        lr_s2 = int(lr_shrunk[2].removesuffix("px"))
+        lr_s3 = int(lr_shrunk[3].removesuffix("px"))
+        self.assertEqual(lr_s2 + lr_s3, 290)
+        self.assertGreaterEqual(lr_s2, 96)
+        self.assertGreaterEqual(lr_s3, 150)
+        self.assertEqual(lr_widened, ["38px", "auto", "1400px", "200px", "112px"])
+        self.assertEqual(lr_guarded, ["38px", "auto", "1400px", "200px", "112px"])
 
         # Drag handle 0 (Name|Size): col-name stays auto, bounds enforced, persisted tuple is [38, null, sizeW, modW, 112].
         d0 = res["dragNameSize"]["drags"]

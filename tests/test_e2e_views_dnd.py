@@ -3018,3 +3018,8 @@ class E2EViewsDndTests(E2EBaseCase):
             wide.set_viewport_size({"width": shrink_vp[0], "height": shrink_vp[1]})
             self._wait_raf(wide, 2)
             _assert_readable_and_aligned(wide, f"ScenarioC-2560drag-to-{shrink_vp[0]}x{shrink_vp[1]}")
+        wide.set_viewport_size({"width": 2560, "height": 1440})
+        self._wait_raf(wide, 2)
+        _assert_readable_and_aligned(wide, "ScenarioC-2560drag-widen-back-2560")
+        restored_ths = _measure(wide)["ths"]
+        self.assertGreater(restored_ths[2], 800.0, f"ScenarioC: Size column did not restore after widen-back ({restored_ths})")
