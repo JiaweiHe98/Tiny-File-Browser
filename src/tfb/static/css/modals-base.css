@@ -265,7 +265,38 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
 #diff-title { line-height: 1.35; }
 #preview-meta,
 #diff-subtitle { line-height: 1.25; }
-#preview-sha-btn { min-width: 84px; }
+.preview-sha-group {
+    display: inline-flex;
+    align-items: stretch;
+}
+#preview-sha-btn {
+    min-width: 84px;
+    border-radius: 8px 0 0 8px;
+    border-right: 0;
+}
+.preview-sha-more-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 0 8px 8px 0;
+    background: var(--surface);
+    color: var(--muted);
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+.preview-sha-more-trigger:hover,
+.preview-sha-more-trigger[aria-expanded="true"] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+.preview-sha-more-trigger[aria-expanded="true"] .dropdown-chevron {
+    color: var(--accent);
+    transform: rotate(180deg);
+}
 #preview-sha-copy-btn,
 #preview-copy-btn { min-width: 76px; }
 .modal-actions {
@@ -448,10 +479,6 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     padding: 0 8px;
     font-size: 11.5px;
 }
-#preview-sha-algo-panel {
-    max-height: 220px;
-    overflow-y: auto;
-}
 
 .preview-info-body {
     flex: 1 1 auto;
@@ -531,38 +558,22 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.48); }
     font-size: 11px;
     min-width: 52px;
 }
-.info-checksum-controls,
 .info-dirstats-controls {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
 }
-#info-checksum-algo-panel {
-    max-height: 220px;
-    overflow-y: auto;
-}
-.info-checksum-result {
+.info-checksum-controls-row { align-items: center; }
+.info-checksum-controls-cell {
+    grid-column: 2 / -1;
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 10px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: var(--surface);
     flex-wrap: wrap;
-}
-.info-checksum-algo-tag {
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--accent);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-    flex: 0 0 auto;
+    font-family: inherit;
 }
 .info-checksum-digest {
-    flex: 1 1 200px;
-    min-width: 0;
     font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     overflow-wrap: anywhere;
     user-select: all;

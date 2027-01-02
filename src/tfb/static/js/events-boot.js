@@ -356,7 +356,7 @@ document.addEventListener("click", (ev) => {
     if (dismissedMenu || hasOpenModal()) return;
     if (!ev.target || !ev.target.closest || !ev.target.isConnected) return;
     if (didJustFinishMarquee()) return;
-    if (ev.target.closest("tr[data-path], .folder-card, .file-card, #bulk-bar, #row-menu, #crumb-menu, .tfb-dropdown, #floating-dock, dialog, button, a, input, label, .column-resizer, .address-bar, .view-toggle, .sort-control-group")) return;
+    if (ev.target.closest("tr[data-path], .folder-card, .file-card, #bulk-bar, #row-menu, #row-submenu, #crumb-menu, .tfb-dropdown, #floating-dock, dialog, button, a, input, label, .column-resizer, .address-bar, .view-toggle, .sort-control-group")) return;
     if (state.selected.size) {
         clearSelection();
         syncSelectionDom();
@@ -372,6 +372,7 @@ function _dismissMenusOnOutsideEvent(ev) {
     if (
         !ev.target.closest(".tfb-dropdown") &&
         !ev.target.closest("#row-menu") &&
+        !ev.target.closest("#row-submenu") &&
         !ev.target.closest('.row-btn[aria-haspopup="menu"]') &&
         !ev.target.closest(".crumb-ellipsis") &&
         !ev.target.closest("#crumb-menu")
@@ -391,6 +392,9 @@ el.tableWrap.addEventListener("scroll", () => {
     closeAllDropdowns();
     scheduleScrollIndicatorUpdate();
 }, { passive: true });
+if (el.previewInfoBody) {
+    el.previewInfoBody.addEventListener("scroll", () => closeAllDropdowns(), { passive: true });
+}
 window.addEventListener("resize", () => {
     hideNameTooltip();
     closeAllDropdowns();
@@ -419,6 +423,10 @@ document.addEventListener("keydown", (ev) => {
         return;
     }
     if (ev.key === "Escape") {
+        if (closeRowSubmenu({ restoreFocus: true })) {
+            ev.preventDefault();
+            return;
+        }
         if (closeAllDropdowns()) {
             ev.preventDefault();
             return;

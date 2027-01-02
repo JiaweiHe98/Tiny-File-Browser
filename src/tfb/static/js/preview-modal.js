@@ -274,7 +274,7 @@ function _infoFormatCopyRow(dl, label, value, { copyValue = null, copyLabel = la
 
 async function calculateInfoChecksum(algo = infoState.algo, { autoCopy = false } = {}) {
     const stat = infoState.stat;
-    if (!stat || stat.is_dir || stat.broken || stat.escaped || stat.kind === "other") return;
+    if (!stat || stat.is_dir || stat.broken || stat.escaped || stat.kind === "other" || stat.size === null || stat.size === undefined) return;
     const effAlgo = String(algo || "sha256").toLowerCase();
     const label = checksumAlgoLabel(effAlgo);
     infoState.algo = effAlgo;
@@ -329,7 +329,7 @@ async function calculateDirStats() {
     if (state.previewTab === "info") renderGetInfoBody();
     try {
         const data = await apiGet(
-            "/_tfb/api/dir-stats?path=" + encodeURIComponent(stat.path),
+            "/_tfb/api/directory-summary?path=" + encodeURIComponent(stat.path),
             controller ? { signal: controller.signal } : {}
         );
         if (reqId !== infoState.dirStatsReqId || !infoState.stat || infoState.stat.path !== stat.path) return;
@@ -442,10 +442,13 @@ function renderGetInfoBody() {
     el.previewInfoBody.appendChild(tsSec);
 
     // On-demand Checksum for accessible regular files
-    if (!stat.is_dir && !stat.broken && !stat.escaped && stat.kind !== "other") {
+    if (!stat.is_dir && !stat.broken && !stat.escaped && stat.kind !== "other" && stat.size !== null && stat.size !== undefined) {
         const chkSec = mkEl("section", "info-section");
         chkSec.appendChild(mkEl("h3", "info-section-title", "Checksum"));
-        const controls = mkEl("div", "info-checksum-controls");
+        const chkDl = mkEl("dl", "info-dl");
+        const ctrlRow = mkEl("div", "info-row info-checksum-controls-row");
+        ctrlRow.appendChild(mkEl("dt", "", "Algorithm"));
+        const controls = mkEl("dd", "info-checksum-controls-cell");
 
         const dd = mkEl("div", "tfb-dropdown");
         dd.id = "info-checksum-algo-dropdown";
@@ -484,16 +487,14 @@ function renderGetInfoBody() {
             ev.stopPropagation();
             const willOpen = panel.hidden;
             _closeAllDropdowns?.(willOpen ? panel : null);
-            panel.hidden = !willOpen;
-            trig.setAttribute("aria-expanded", willOpen ? "true" : "false");
+            _setDropdownOpen?.(trig, panel, willOpen);
         });
         panel.addEventListener("click", (ev) => {
             const opt = ev.target.closest("[role='option']");
             if (!opt) return;
             const nextAlgo = opt.dataset.value;
             infoState.algo = nextAlgo;
-            panel.hidden = true;
-            trig.setAttribute("aria-expanded", "false");
+            _setDropdownOpen?.(trig, panel, false);
             const rev = stat.rev || "";
             const hit = getCachedChecksum(stat.path, rev, nextAlgo);
             infoState.checksumError = "";
@@ -510,29 +511,35 @@ function renderGetInfoBody() {
         calcBtn.disabled = infoState.checksumLoading;
         calcBtn.addEventListener("click", () => calculateInfoChecksum(infoState.algo, { autoCopy: false }));
         controls.appendChild(calcBtn);
-        chkSec.appendChild(controls);
+        ctrlRow.appendChild(controls);
+        chkDl.appendChild(ctrlRow);
 
         const rev = stat.rev || "";
         const cached = infoState.checksumDigest ? { digest: infoState.checksumDigest } : getCachedChecksum(stat.path, rev, infoState.algo);
         const digestText = (cached && cached.digest) || "";
-        if (infoState.checksumError) {
-            chkSec.appendChild(mkEl("div", "info-partial-note", infoState.checksumError));
-        } else if (digestText) {
-            const resBox = mkEl("div", "info-checksum-result");
-            resBox.id = "info-checksum-result";
-            resBox.appendChild(mkEl("span", "info-checksum-algo-tag", checksumAlgoLabel(infoState.algo)));
+        if (!infoState.checksumError && digestText) {
+            const resRow = mkEl("div", "info-row");
+            resRow.id = "info-checksum-result";
+            resRow.appendChild(mkEl("dt", "", checksumAlgoLabel(infoState.algo)));
+            const valDd = mkEl("dd", "");
             const code = mkEl("code", "info-checksum-digest", digestText);
             code.id = "info-checksum-value";
-            resBox.appendChild(code);
+            valDd.appendChild(code);
+            resRow.appendChild(valDd);
             const cpBtn = mkEl("button", "button compact-btn info-copy-btn", "Copy");
             cpBtn.type = "button";
             cpBtn.id = "info-checksum-copy-btn";
+            cpBtn.setAttribute("aria-label", `Copy ${checksumAlgoLabel(infoState.algo)}`);
             cpBtn.addEventListener("click", async () => {
                 const ok = await copyText(digestText, `${checksumAlgoLabel(infoState.algo)} copied`);
                 if (ok) flashButtonCopied(cpBtn, { label: "\u2713 Copied", duration: 1500 });
             });
-            resBox.appendChild(cpBtn);
-            chkSec.appendChild(resBox);
+            resRow.appendChild(cpBtn);
+            chkDl.appendChild(resRow);
+        }
+        chkSec.appendChild(chkDl);
+        if (infoState.checksumError) {
+            chkSec.appendChild(mkEl("div", "info-partial-note", infoState.checksumError));
         }
         el.previewInfoBody.appendChild(chkSec);
     }
@@ -621,7 +628,7 @@ async function loadGetInfoStat(entry, { forceRefresh = false } = {}) {
     }
     if (state.previewTab === "info") renderGetInfoBody();
     try {
-        const data = await apiGet("/_tfb/api/stat?path=" + encodeURIComponent(entry.path));
+        const data = await apiGet("/_tfb/api/entry-info?path=" + encodeURIComponent(entry.path));
         if (reqId !== infoState.reqId || !state.previewEntry || state.previewEntry.path !== entry.path) return;
         infoState.loading = false;
         infoState.stat = data;
@@ -637,7 +644,7 @@ async function loadGetInfoStat(entry, { forceRefresh = false } = {}) {
         el.previewMeta.textContent = metaText;
         el.previewMeta.title = metaText;
         if (state.previewTab === "info") renderGetInfoBody();
-        if (infoState.autoChecksum && !data.is_dir && !data.broken && !data.escaped && data.kind !== "other") {
+        if (infoState.autoChecksum && !data.is_dir && !data.broken && !data.escaped && data.kind !== "other" && data.size !== null && data.size !== undefined) {
             infoState.autoChecksum = false;
             calculateInfoChecksum(infoState.algo, { autoCopy: false });
         }
@@ -708,8 +715,13 @@ function _resetPreviewChrome() {
     }
     if (el.previewHexBtn) el.previewHexBtn.hidden = true;
     hidePreviewShaBar();
+    _closeAllDropdowns?.();
     _syncPreviewTabsUi();
     resetButtonFeedback(el.previewShaBtn);
+    if (el.previewShaBtn) {
+        el.previewShaBtn.disabled = false;
+        el.previewShaBtn.textContent = "Checksum";
+    }
     resetButtonFeedback(el.previewCopyBtn);
     resetButtonFeedback(el.previewShaCopyBtn);
 }
@@ -1141,6 +1153,7 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, i
             state.previewShaRev = "";
             state.previewShaDigest = "";
             syncPreviewShaAlgoUi("sha256");
+            _closeAllDropdowns?.();
             hidePreviewShaBar();
             resetButtonFeedback(el.previewShaBtn);
             resetInfoState({ keepPreviewLoaded: true });
@@ -1349,6 +1362,7 @@ if (el.previewHexBtn) {
     });
 }
 el.previewShaBtn.addEventListener("click", () => {
+    _closeAllDropdowns?.();
     if (state.previewEntry) showChecksum(state.previewEntry, { fromPreview: true, triggerBtn: el.previewShaBtn });
 });
 el.previewShaCopyBtn.addEventListener("click", async () => {
