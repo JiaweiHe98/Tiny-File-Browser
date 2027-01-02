@@ -2803,6 +2803,503 @@ class HttpApiFeatureTests(ServerCase):
         self.assertEqual(self.request("GET", "/_tfb/api/search?path=/no_such_dir&q=a")[0], 400)
         self.assertEqual(self.request("GET", "/_tfb/api/search?path=/solo_hit.txt&q=a")[0], 400)
 
+    def test_v240_wave2_checksum_multi_algo_unit_http_continuity_and_race(self) -> None:
+        import hashlib
+        import os
+        from urllib.parse import quote as _quote
+
+        algos = ("md5", "sha1", "sha256", "sha384", "sha512", "blake2b", "blake2s")
+        self.assertEqual(tuple(BUNDLE._INT_CHECKSUM_ALGORITHMS), algos)
+
+        samples = {
+            "empty.bin": b"",
+            "small.txt": "héllo wörld\n".encode("utf-8"),
+            "large.bin": (b"0123456789abcdef" * 38400),  # 600 KiB > 512 KiB chunk size
+        }
+        for name, data in samples.items():
+            (self.root / name).write_bytes(data)
+
+        # Unit & boundary: compute_open_file_digest & verify_open_file_digest
+        for name, data in samples.items():
+            p = self.root / name
+            expected_sha256 = hashlib.sha256(data).hexdigest()
+            with p.open("rb") as fh:
+                for algo in algos:
+                    expected = hashlib.new(algo, data).hexdigest()
+                    for also_sha in (False, True):
+                        d1, s1, st1, ok1 = BUNDLE.compute_open_file_digest(fh, algorithm=algo, also_sha256=also_sha)
+                        self.assertTrue(ok1, (name, algo, also_sha))
+                        self.assertEqual(d1, expected, (name, algo, also_sha))
+                        self.assertEqual(st1.st_size, len(data))
+                        if algo == "sha256" or also_sha:
+                            self.assertEqual(s1, expected_sha256, (name, algo, also_sha))
+                        else:
+                            self.assertIsNone(s1)
+
+                        d2, s2, st2, ok2 = BUNDLE.verify_open_file_digest(fh, algorithm=algo, also_sha256=also_sha)
+                        self.assertTrue(ok2, (name, algo, also_sha))
+                        self.assertEqual(d2, expected, (name, algo, also_sha))
+                        self.assertEqual(st2.st_size, len(data))
+                        if algo == "sha256" or also_sha:
+                            self.assertEqual(s2, expected_sha256, (name, algo, also_sha))
+                        else:
+                            self.assertIsNone(s2)
+
+        # HTTP GET & HEAD happy paths (default sha256 + case-insensitive allowlist)
+        small_bytes = samples["small.txt"]
+        small_sha256 = hashlib.sha256(small_bytes).hexdigest()
+        st_def, _h, d_def = self.json_request("GET", "/_tfb/api/checksum?path=/small.txt")
+        self.assertEqual(st_def, 200)
+        self.assertEqual(d_def["algorithm"], "sha256")
+        self.assertEqual(d_def["digest"], small_sha256)
+        self.assertEqual(d_def["size"], len(small_bytes))
+        self.assertEqual(str(d_def["rev"]).count(":"), 7)
+
+        for raw_algo in ("MD5", "SHA1", "SHA256", "SHA384", "SHA512", "Blake2b", "Blake2s"):
+            low = raw_algo.lower()
+            st_g, _hg, d_g = self.json_request("GET", f"/_tfb/api/checksum?path=/small.txt&algo={raw_algo}")
+            self.assertEqual(st_g, 200, raw_algo)
+            self.assertEqual(d_g["algorithm"], low)
+            self.assertEqual(d_g["digest"], hashlib.new(low, small_bytes).hexdigest())
+            self.assertEqual(d_g["size"], len(small_bytes))
+            self.assertEqual(d_g["path"], "/small.txt")
+            expected_colons = 7 if low == "sha256" else 6
+            self.assertEqual(str(d_g["rev"]).count(":"), expected_colons, (raw_algo, d_g["rev"]))
+
+            st_hd, h_hd, b_hd = self.request("HEAD", f"/_tfb/api/checksum?path=/small.txt&algo={raw_algo}")
+            self.assertEqual(st_hd, 200, raw_algo)
+            self.assertEqual(b_hd, b"")
+            self.assertGreater(int(h_hd["content-length"]), 0)
+
+        # Disallowed algo values -> 400 unsupported_algorithm
+        for bad_algo in ("sha3_256", "crc32", "../bad", "%20%20"):
+            st_bad, _hb, d_bad = self.json_request("GET", f"/_tfb/api/checksum?path=/small.txt&algo={bad_algo}")
+            self.assertEqual(st_bad, 400, (bad_algo, d_bad))
+            self.assertFalse(d_bad["ok"])
+            self.assertEqual(d_bad["code"], "unsupported_algorithm")
+            self.assertEqual(d_bad["supported"], list(BUNDLE._INT_CHECKSUM_ALGORITHMS))
+
+        # Unavailable allowlisted algorithm -> 501 algorithm_unavailable
+        with mock.patch.object(BUNDLE.hashlib, "algorithms_available", {"sha256"}):
+            st_u1, _h, d_u1 = self.json_request("GET", "/_tfb/api/checksum?path=/small.txt&algo=md5")
+            self.assertEqual(st_u1, 501, d_u1)
+            self.assertEqual(d_u1["code"], "algorithm_unavailable")
+
+        real_hashlib_new = BUNDLE.hashlib.new
+
+        def _fail_md5(name: str, *args, **kwargs):
+            if name.lower() == "md5":
+                raise ValueError("disabled")
+            return real_hashlib_new(name, *args, **kwargs)
+
+        with mock.patch.object(BUNDLE.hashlib, "new", side_effect=_fail_md5):
+            st_u2, _h, d_u2 = self.json_request("GET", "/_tfb/api/checksum?path=/small.txt&algo=md5")
+            self.assertEqual(st_u2, 501, d_u2)
+            self.assertEqual(d_u2["code"], "algorithm_unavailable")
+
+        # Continuity & parallel SHA-256 verification
+        small_path = self.root / "small.txt"
+        small_st = small_path.stat()
+        valid_7colon = str(d_def["rev"])
+        tampered_7colon = valid_7colon.rsplit(":", 1)[0] + ":" + ("0" * 64)
+        valid_8colon = BUNDLE.make_coarse_entry_rev(small_st, small_sha256)
+        tampered_8colon = valid_8colon.rsplit(":", 1)[0] + ":" + ("f" * 64)
+
+        st_c1, _h, d_c1 = self.json_request(
+            "GET", f"/_tfb/api/checksum?path=/small.txt&algo=md5&expected_rev={_quote(valid_7colon, safe='')}"
+        )
+        self.assertEqual(st_c1, 200, d_c1)
+        self.assertEqual(d_c1["algorithm"], "md5")
+        self.assertEqual(d_c1["digest"], hashlib.md5(small_bytes).hexdigest())
+        self.assertEqual(str(d_c1["rev"]).count(":"), 6)
+
+        st_c2, _h, d_c2 = self.json_request(
+            "GET", f"/_tfb/api/checksum?path=/small.txt&algo=md5&expected_rev={_quote(tampered_7colon, safe='')}"
+        )
+        self.assertEqual(st_c2, 409, d_c2)
+        self.assertEqual(d_c2["code"], "conflict")
+
+        st_c3, _h, d_c3 = self.json_request(
+            "GET", f"/_tfb/api/checksum?path=/small.txt&algo=sha512&expected_rev={_quote(valid_8colon, safe='')}"
+        )
+        self.assertEqual(st_c3, 200, d_c3)
+        self.assertEqual(d_c3["digest"], hashlib.sha512(small_bytes).hexdigest())
+
+        st_c4, _h, d_c4 = self.json_request(
+            "GET", f"/_tfb/api/checksum?path=/small.txt&algo=sha512&expected_rev={_quote(tampered_8colon, safe='')}"
+        )
+        self.assertEqual(st_c4, 409, d_c4)
+        self.assertEqual(d_c4["code"], "conflict")
+
+        st_c5, _h, d_c5 = self.json_request(
+            "GET", "/_tfb/api/checksum?path=/small.txt&algo=md5&expected_kind=dir"
+        )
+        self.assertEqual(st_c5, 409, d_c5)
+        self.assertEqual(d_c5["code"], "conflict")
+        self.assertEqual(d_c5["current_kind"], "file")
+
+        sym_in = self.root / "in_link.txt"
+        sym_in.symlink_to(small_path)
+        sym_rev = BUNDLE.make_entry_rev(sym_in, sym_in.lstat(), allow_probe=False)
+        st_c6, _h, d_c6 = self.json_request(
+            "GET", f"/_tfb/api/checksum?path=/in_link.txt&algo=md5&expected_rev={_quote(sym_rev, safe='')}"
+        )
+        self.assertEqual(st_c6, 409, d_c6)
+        self.assertEqual(d_c6["code"], "conflict")
+
+        # Adversarial mid-read in-place mutation race between Pass 1 and Pass 2 for non-SHA-256
+        race_path = self.root / "race.bin"
+        race_path.write_bytes(b"A" * 4096)
+        real_compute = BUNDLE.compute_open_file_digest
+        race_state = {"calls": 0}
+
+        def _mutate_between_passes(file_obj, algorithm="sha256", chunk_size=512 * 1024, *, also_sha256=False):
+            res = real_compute(file_obj, algorithm=algorithm, chunk_size=chunk_size, also_sha256=also_sha256)
+            race_state["calls"] += 1
+            if algorithm == "sha512" and race_state["calls"] == 1:
+                with race_path.open("r+b") as wf:
+                    wf.write(b"B" * 4096)
+                    wf.flush()
+                    os.fsync(wf.fileno())
+            return res
+
+        with mock.patch.object(BUNDLE, "compute_open_file_digest", side_effect=_mutate_between_passes):
+            st_race, _h, d_race = self.json_request("GET", "/_tfb/api/checksum?path=/race.bin&algo=sha512")
+        self.assertEqual(st_race, 409, d_race)
+        self.assertEqual(d_race["code"], "file_changed")
+
+    def test_v240_wave2_api_stat_dir_stats_and_diff_mtime_contracts(self) -> None:
+        import os
+
+        expected_keys = {
+            "ok", "name", "path", "href", "kind", "is_dir", "extension", "mime", "preview",
+            "size", "size_human", "mtime", "mtime_str", "ctime", "atime", "birthtime",
+            "mode_octal", "mode_str", "nlink", "owner", "group", "symlink_target",
+            "broken", "escaped", "rev", "image_dimensions",
+        }
+
+        hello_p = self.root / "hello.txt"
+        hello_p.write_text("hello world\n", encoding="utf-8")
+        (self.root / "empty.txt").write_bytes(b"")
+        (self.root / "pic.gif").write_bytes(b"GIF89a\x04\x00\x03\x00" + b"\x00" * 8)
+        (self.root / "corrupt.png").write_bytes(b"\x89PNG\r\n\x1a\nNOTVALID")
+        (self.root / "sub").mkdir()
+        (self.root / "sub" / "a.txt").write_bytes(b"12345")
+        (self.root / "sub" / "inner").mkdir()
+        (self.root / "sub" / "inner" / "b.bin").write_bytes(b"0123456789")
+        (self.root / "sub" / "in_link.txt").symlink_to(hello_p)
+        (self.root / "empty_dir").mkdir()
+        os.mkfifo(self.root / "direct.fifo")
+        (self.root / "link_hello.txt").symlink_to(hello_p)
+        (self.root / "link_sub").symlink_to(self.root / "sub")
+        (self.root / "link_pic.gif").symlink_to(self.root / "pic.gif")
+        (self.root / "broken_link").symlink_to("/nonexistent/secret_host_dir/x")
+
+        with tempfile.TemporaryDirectory() as out_tmp:
+            outside = Path(out_tmp).resolve()
+            outside_f = outside / "outside_secret.txt"
+            outside_f.write_text("top-secret", encoding="utf-8")
+            (self.root / "esc_link").symlink_to(outside_f)
+            (self.root / "esc_dir").symlink_to(outside)
+
+            # Regular file
+            st_f, _h, d_f = self.json_request("GET", "/_tfb/api/entry-info?path=/hello.txt")
+            self.assertEqual(st_f, 200)
+            self.assertEqual(set(d_f.keys()), expected_keys)
+            self.assertTrue(d_f["ok"])
+            self.assertEqual(d_f["kind"], "file")
+            self.assertIs(d_f["is_dir"], False)
+            self.assertEqual(d_f["size"], len("hello world\n"))
+            self.assertEqual(d_f["extension"], ".txt")
+            self.assertIsNone(d_f["symlink_target"])
+            self.assertIsNone(d_f["image_dimensions"])
+
+            # Empty file, valid GIF, corrupt PNG
+            st_em, _h, d_em = self.json_request("GET", "/_tfb/api/entry-info?path=/empty.txt")
+            self.assertEqual((st_em, d_em["size"]), (200, 0))
+            st_gif, _h, d_gif = self.json_request("GET", "/_tfb/api/entry-info?path=/pic.gif")
+            self.assertEqual(st_gif, 200)
+            self.assertEqual(d_gif["image_dimensions"], {"width": 4, "height": 3})
+            st_bad, _h, d_bad = self.json_request("GET", "/_tfb/api/entry-info?path=/corrupt.png")
+            self.assertEqual(st_bad, 200)
+            self.assertIsNone(d_bad["image_dimensions"])
+
+            # Directory and root "/"
+            for d_url, exp_path in (("/_tfb/api/entry-info?path=/sub", "/sub"), ("/_tfb/api/entry-info?path=/", "/")):
+                st_d, _h, d_d = self.json_request("GET", d_url)
+                self.assertEqual(st_d, 200, d_url)
+                self.assertEqual(set(d_d.keys()), expected_keys)
+                self.assertIs(d_d["is_dir"], True)
+                self.assertEqual(d_d["path"], exp_path)
+                self.assertIsNone(d_d["size"])
+                self.assertEqual(d_d["extension"], "")
+                self.assertEqual(d_d["mime"], "")
+                self.assertIsNone(d_d["preview"])
+
+            # Direct POSIX FIFO must not hang
+            st_fifo, _h, d_fifo = self.json_request("GET", "/_tfb/api/entry-info?path=/direct.fifo")
+            self.assertEqual(st_fifo, 200)
+            self.assertEqual(d_fifo["kind"], "other")
+            self.assertIsNone(d_fifo["size"])
+            self.assertIsNone(d_fifo["preview"])
+            self.assertIsNone(d_fifo["image_dimensions"])
+
+            # In-root symlinks
+            st_lh, _h, d_lh = self.json_request("GET", "/_tfb/api/entry-info?path=/link_hello.txt")
+            self.assertEqual(st_lh, 200)
+            self.assertEqual(d_lh["kind"], "symlink")
+            self.assertEqual(d_lh["symlink_target"], "/hello.txt")
+            self.assertEqual(d_lh["size"], len("hello world\n"))
+            self.assertIs(d_lh["broken"], False)
+            self.assertIs(d_lh["escaped"], False)
+
+            st_ls, _h, d_ls = self.json_request("GET", "/_tfb/api/entry-info?path=/link_sub")
+            self.assertEqual(st_ls, 200)
+            self.assertIs(d_ls["is_dir"], True)
+            self.assertEqual(d_ls["symlink_target"], "/sub")
+
+            st_lp, _h, d_lp = self.json_request("GET", "/_tfb/api/entry-info?path=/link_pic.gif")
+            self.assertEqual(st_lp, 200)
+            self.assertEqual(d_lp["image_dimensions"], {"width": 4, "height": 3})
+
+            # Escaped & broken symlinks must not leak host paths
+            st_esc, _h, raw_esc = self.request("GET", "/_tfb/api/entry-info?path=/esc_link")
+            self.assertEqual(st_esc, 200)
+            txt_esc = raw_esc.decode("utf-8")
+            d_esc = json.loads(txt_esc)
+            self.assertIs(d_esc["escaped"], True)
+            self.assertIsNone(d_esc["symlink_target"])
+            self.assertIsNone(d_esc["size"])
+            self.assertIsNone(d_esc["image_dimensions"])
+            self.assertNotIn(str(outside), txt_esc)
+            self.assertNotIn("outside_secret.txt", txt_esc)
+
+            st_brk, _h, raw_brk = self.request("GET", "/_tfb/api/entry-info?path=/broken_link")
+            self.assertEqual(st_brk, 200)
+            txt_brk = raw_brk.decode("utf-8")
+            d_brk = json.loads(txt_brk)
+            self.assertIs(d_brk["broken"], True)
+            self.assertIsNone(d_brk["symlink_target"])
+            self.assertNotIn("secret_host_dir", txt_brk)
+
+            # Active staging file excluded (404), missing (404), traversal (403)
+            staged = self.root / ".tfb-tmp-stat-active"
+            staged.write_bytes(b"staging")
+            BUNDLE.register_staging_path(staged)
+            try:
+                self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/.tfb-tmp-stat-active")[0], 404)
+            finally:
+                BUNDLE.unregister_staging_path(staged)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/missing.txt")[0], 404)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/../outside")[0], 404)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/esc_dir/outside_secret.txt")[0], 403)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/%00")[0], 403)
+
+            # Legacy renamed routes return 404 for both GET and HEAD; new routes support HEAD 200
+            for legacy_url in ("/_tfb/api/stat?path=/hello.txt", "/_tfb/api/dir-stats?path=/"):
+                self.assertEqual(self.request("GET", legacy_url)[0], 404, legacy_url)
+                self.assertEqual(self.request("HEAD", legacy_url)[0], 404, legacy_url)
+            for new_url in ("/_tfb/api/entry-info?path=/hello.txt", "/_tfb/api/directory-summary?path=/sub"):
+                st_hd, _h_hd, b_hd = self.request("HEAD", new_url)
+                self.assertEqual((st_hd, b_hd), (200, b""), new_url)
+
+            # GET /_tfb/api/diff includes numeric mtime alongside mtime_str (text and binary)
+            (self.root / "diff_a.txt").write_text("alpha\n", encoding="utf-8")
+            (self.root / "diff_b.txt").write_text("beta\n", encoding="utf-8")
+            (self.root / "diff_a.bin").write_bytes(b"\x00\x01\x02")
+            (self.root / "diff_b.bin").write_bytes(b"\x00\x01\x03")
+            for url in (
+                "/_tfb/api/diff?a=/diff_a.txt&b=/diff_b.txt",
+                "/_tfb/api/diff?a=/diff_a.bin&b=/diff_b.bin",
+            ):
+                st_df, _h, d_df = self.json_request("GET", url)
+                self.assertEqual(st_df, 200, url)
+                for side in ("a", "b"):
+                    self.assertIsInstance(d_df[side]["mtime"], (int, float), (url, side))
+                    self.assertTrue(d_df[side]["mtime_str"], (url, side))
+
+            # GET /_tfb/api/directory-summary
+            st_ed, _h, d_ed = self.json_request("GET", "/_tfb/api/directory-summary?path=/empty_dir")
+            self.assertEqual(st_ed, 200)
+            self.assertEqual(
+                (d_ed["total_bytes"], d_ed["file_count"], d_ed["dir_count"], d_ed["symlink_count"], d_ed["partial"], d_ed["reason"]),
+                (0, 0, 0, 0, False, None),
+            )
+
+            sub_staged = self.root / "sub" / ".tfb-tmp-ds-active"
+            sub_staged.write_bytes(b"X" * 999)
+            BUNDLE.register_staging_path(sub_staged)
+            try:
+                st_sd, _h, d_sd = self.json_request("GET", "/_tfb/api/directory-summary?path=/sub")
+            finally:
+                BUNDLE.unregister_staging_path(sub_staged)
+            self.assertEqual(st_sd, 200)
+            self.assertEqual(
+                (d_sd["total_bytes"], d_sd["file_count"], d_sd["dir_count"], d_sd["symlink_count"], d_sd["partial"], d_sd["reason"]),
+                (15, 2, 1, 1, False, None),
+            )
+
+            # Error & unreadable-subdir handling
+            self.assertEqual(self.request("GET", "/_tfb/api/directory-summary?path=/hello.txt")[0], 400)
+            self.assertEqual(self.request("GET", "/_tfb/api/directory-summary?path=/no_such_dir")[0], 404)
+            self.assertEqual(self.request("GET", "/_tfb/api/directory-summary?path=/esc_dir")[0], 403)
+
+            locked_dir = self.root / "locked_holder" / "secret_sub"
+            locked_dir.mkdir(parents=True)
+            (locked_dir / "hidden.txt").write_bytes(b"abc")
+            os.chmod(locked_dir, 0o000)
+            self.addCleanup(lambda: os.chmod(locked_dir, 0o755) if locked_dir.exists() else None)
+            st_lk, _h, d_lk = self.json_request("GET", "/_tfb/api/directory-summary?path=/locked_holder")
+            self.assertEqual(st_lk, 200, d_lk)
+            self.assertEqual(d_lk["dir_count"], 1)
+
+        # Direct compute_dir_stats() boundary checks: max_entries, timeout, cycle guard
+        with tempfile.TemporaryDirectory() as ds_tmp:
+            ds_root = Path(ds_tmp).resolve()
+            for i in range(4):
+                (ds_root / f"f{i}.txt").write_bytes(b"ab")
+            exact = BUNDLE.compute_dir_stats(ds_root, ds_root, max_entries=4, max_seconds=5.0)
+            self.assertEqual((exact["file_count"], exact["total_bytes"], exact["partial"], exact["reason"]), (4, 8, False, None))
+            capped = BUNDLE.compute_dir_stats(ds_root, ds_root, max_entries=3, max_seconds=5.0)
+            self.assertEqual((capped["partial"], capped["reason"]), (True, "max_entries"))
+            timed_out = BUNDLE.compute_dir_stats(ds_root, ds_root, max_entries=100, max_seconds=0.0)
+            self.assertEqual((timed_out["partial"], timed_out["reason"]), (True, "timeout"))
+
+            cyc = ds_root / "cyc"
+            cyc.mkdir()
+            (cyc / "leaf.txt").write_bytes(b"z")
+            (cyc / "loop").symlink_to(cyc)
+            cyc_res = BUNDLE.compute_dir_stats(ds_root, cyc, max_entries=100, max_seconds=5.0, follow_symlinks=True)
+            self.assertEqual((cyc_res["partial"], cyc_res["reason"], cyc_res["file_count"], cyc_res["symlink_count"]), (False, None, 1, 1))
+
+    def test_v240_wave2_defect_stat_symlink_to_fifo_with_image_ext_must_not_deadlock(self) -> None:
+        import http.client
+        import os
+        import socket
+
+        pipe = self.root / "pipe.fifo"
+        os.mkfifo(pipe)
+        link = self.root / "link_fifo.png"
+        link.symlink_to(pipe)
+
+        def _unblock_fifo() -> None:
+            try:
+                wfd = os.open(str(pipe), os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                _ = exc
+                return
+            os.close(wfd)
+
+        self.addCleanup(_unblock_fifo)
+
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
+        try:
+            conn.request("GET", "/_tfb/api/entry-info?path=/link_fifo.png")
+            resp = conn.getresponse()
+            raw = resp.read()
+        except (TimeoutError, socket.timeout):
+            _unblock_fifo()
+            self.fail(
+                "DEF-v2.4.0-02: GET /_tfb/api/entry-info deadlocked opening in-root symlink to POSIX FIFO with image extension"
+            )
+        finally:
+            conn.close()
+
+        self.assertEqual(resp.status, 200, raw)
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["kind"], "symlink")
+        self.assertIsNone(payload["size"])
+        self.assertIsNone(payload["preview"])
+        self.assertIsNone(payload["image_dimensions"])
+
+    def test_v240_wave2_fix_stat_direct_fifo_and_symlink_fifo_mime_empty(self) -> None:
+        import http.client
+        import os
+        import socket
+
+        reg_file = self.root / "regular.txt"
+        reg_file.write_bytes(b"regular-data\n")
+        sym_reg = self.root / "sym_regular.txt"
+        sym_reg.symlink_to(reg_file)
+        direct_fifo = self.root / "direct_fifo.png"
+        os.mkfifo(direct_fifo)
+        raw_pipe = self.root / "raw_pipe.fifo"
+        os.mkfifo(raw_pipe)
+        sym_fifo = self.root / "sym_fifo.jpg"
+        sym_fifo.symlink_to(raw_pipe)
+
+        def _make_unblocker(target: Path):
+            def _unblock() -> None:
+                try:
+                    wfd = os.open(str(target), os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as exc:
+                    _ = exc
+                    return
+                os.close(wfd)
+
+            return _unblock
+
+        unblock_direct = _make_unblocker(direct_fifo)
+        unblock_raw = _make_unblocker(raw_pipe)
+        self.addCleanup(unblock_direct)
+        self.addCleanup(unblock_raw)
+
+        for req_path, unblocker in (
+            ("/direct_fifo.png", unblock_direct),
+            ("/sym_fifo.jpg", unblock_raw),
+        ):
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
+            try:
+                conn.request("GET", f"/_tfb/api/entry-info?path={req_path}")
+                resp = conn.getresponse()
+                raw = resp.read()
+            except (TimeoutError, socket.timeout):
+                unblocker()
+                self.fail(f"GET /_tfb/api/entry-info?path={req_path} deadlocked on POSIX FIFO")
+            finally:
+                conn.close()
+
+            self.assertEqual(resp.status, 200, (req_path, raw))
+            payload = json.loads(raw.decode("utf-8"))
+            self.assertIs(payload["ok"], True, req_path)
+            self.assertIsNone(payload["size"], req_path)
+            self.assertEqual(payload["mime"], "", req_path)
+            self.assertIsNone(payload["preview"], req_path)
+            self.assertIsNone(payload["image_dimensions"], req_path)
+            if req_path == "/direct_fifo.png":
+                self.assertEqual(payload["kind"], "other")
+            else:
+                self.assertEqual(payload["kind"], "symlink")
+                self.assertEqual(payload["symlink_target"], "/raw_pipe.fifo")
+
+        # Direct inspect_entry() and /_tfb/api/list is_regular gating
+        for name in ("direct_fifo.png", "sym_fifo.jpg"):
+            insp = BUNDLE.inspect_entry(self.root, self.root / name)
+            self.assertIsNotNone(insp, name)
+            self.assertIsNone(insp["size"], name)
+            self.assertEqual(insp["mime"], "", name)
+            self.assertIsNone(insp["preview"], name)
+        for name in ("regular.txt", "sym_regular.txt"):
+            insp_r = BUNDLE.inspect_entry(self.root, self.root / name)
+            self.assertIsNotNone(insp_r, name)
+            self.assertEqual(insp_r["size"], len(b"regular-data\n"), name)
+            self.assertTrue(insp_r["mime"], name)
+            self.assertEqual(insp_r["preview"], "text", name)
+
+        st_lst, _h_lst, d_lst = self.json_request("GET", "/_tfb/api/list?path=/")
+        self.assertEqual(st_lst, 200)
+        by_name = {item["name"]: item for item in d_lst["entries"]}
+        for name in ("direct_fifo.png", "sym_fifo.jpg"):
+            self.assertIsNone(by_name[name]["size"], name)
+            self.assertEqual(by_name[name]["mime"], "", name)
+            self.assertIsNone(by_name[name]["preview"], name)
+        for name in ("regular.txt", "sym_regular.txt"):
+            self.assertEqual(by_name[name]["size"], len(b"regular-data\n"), name)
+            self.assertTrue(by_name[name]["mime"], name)
+            self.assertEqual(by_name[name]["preview"], "text", name)
+
+
 
 def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:
     """Build a minimal JPEG containing an APP1 EXIF IFD0 -> IFD1 embedded thumbnail."""

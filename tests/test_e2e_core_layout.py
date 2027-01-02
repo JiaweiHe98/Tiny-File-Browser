@@ -776,3 +776,521 @@ class E2ECoreLayoutTests(E2EBaseCase):
         self.assertIn("tabular-nums", ro_page.evaluate("() => getComputedStyle(document.getElementById('footer-stats')).fontVariantNumeric"))
         _assert_range_valid(ro_page.locator("#footer-stats").text_content() or "", "read-only initial")
 
+    def test_v240_wave2_header_layout_icon_audit_and_360px_zero_overflow(self) -> None:
+        root = self._make_temp_dir()
+        (root / "sub").mkdir()
+        ext_expectations = {
+            "config.yaml": "config",
+            "report.pdf": "pdf",
+            "font.woff2": "font",
+            "serif.ttf": "font",
+            "app.cts": "code",
+            "types.d.cts": "code",
+            "notebook.ipynb": "code",
+            "essay.pages": "doc",
+            "book.epub": "doc",
+            "budget.numbers": "sheet",
+            "photo.jxl": "image",
+            "raw.dng": "image",
+            "sony.arw": "image",
+            "clip.m2ts": "video",
+        }
+        for name in ext_expectations:
+            (root / name).write_bytes(b"\x00\x01\x02" if name == "types.d.cts" else b"sample-data")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        boot_urls: list[str] = []
+        page.on("request", lambda req: boot_urls.append(req.url))
+
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+        self._wait_raf(page, 3)
+
+        # Strictly 2-RTT boot: zero eager calls to Wave 2 lazy endpoints
+        for forbidden in ("/_tfb/api/stat", "/_tfb/api/dir-stats", "/_tfb/api/checksum"):
+            self.assertFalse(any(forbidden in u for u in boot_urls), f"eager boot call to {forbidden}: {boot_urls}")
+
+        # Zero native <select> elements
+        self.assertEqual(page.evaluate("() => document.querySelectorAll('select').length"), 0)
+
+        # Header layout placement
+        title_ids = page.evaluate(
+            "() => Array.from(document.querySelectorAll('.title-row .header-actions > *')).map(el => el.id)"
+        )
+        self.assertEqual(title_ids, ["theme-btn", "sync-status"])
+        header_ids = page.evaluate(
+            "() => Array.from(document.querySelectorAll('.header-row > *')).map(el => el.id)"
+        )
+        for hid in ("address-bar", "refresh-btn", "view-toggle", "download-dir-dropdown", "prefs-btn", "help-btn"):
+            self.assertIn(hid, header_ids)
+        dl_group_meta = page.evaluate(
+            """() => {
+                const grp = document.getElementById('download-dir-dropdown');
+                const main = document.getElementById('download-dir-btn');
+                const more = document.getElementById('download-dir-more-btn');
+                return {
+                    hasMain: Boolean(grp && main && grp.contains(main)),
+                    hasMore: Boolean(grp && more && grp.contains(more)),
+                    mainPrimary: Boolean(main && main.classList.contains('primary')),
+                };
+            }"""
+        )
+        self.assertEqual(dl_group_meta, {"hasMain": True, "hasMore": True, "mainPrimary": False})
+
+        # Distinct SVG paths: Sun vs Preferences Gear vs Config Sliders
+        svg_sigs = page.evaluate(
+            """() => {
+                const sun = document.querySelector('#theme-btn .icon-sun')?.innerHTML || '';
+                const prefs = document.querySelector('#prefs-btn svg')?.innerHTML || '';
+                const cfg = document.querySelector('tr[data-path="/config.yaml"] .item-icon svg')?.innerHTML || '';
+                return { sun, prefs, cfg };
+            }"""
+        )
+        self.assertTrue(svg_sigs["sun"] and svg_sigs["prefs"] and svg_sigs["cfg"])
+        self.assertNotEqual(svg_sigs["sun"], svg_sigs["prefs"])
+        self.assertNotEqual(svg_sigs["sun"], svg_sigs["cfg"])
+        self.assertNotEqual(svg_sigs["prefs"], svg_sigs["cfg"])
+
+        # List View icon classes + exact Light mode font color
+        for fname, exp_type in ext_expectations.items():
+            info = page.evaluate(
+                """(path) => {
+                    const icon = document.querySelector(`tr[data-path="${path}"] .item-icon`);
+                    if (!icon) return null;
+                    return {
+                        cls: icon.className,
+                        ft: icon.dataset.fileType,
+                        color: getComputedStyle(icon).color,
+                    };
+                }""",
+                f"/{fname}",
+            )
+            self.assertIsNotNone(info, f"missing row icon for {fname}")
+            assert info is not None
+            self.assertIn(f"is-{exp_type}", info["cls"], (fname, info))
+            self.assertEqual(info["ft"], exp_type, (fname, info))
+            if exp_type == "font":
+                self.assertEqual(info["color"], "rgb(109, 40, 217)", (fname, info))
+
+        # Check #select-all vs #card-select-all alignment (dx = 0.00px, dy = 0.00px)
+        list_cb = page.evaluate("() => { const r = document.getElementById('select-all').getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }")
+
+        # Card View icon classes + D.CTS badge + alignment
+        page.click("#view-card-btn")
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(page, 3)
+        card_cb = page.evaluate("() => { const r = document.getElementById('card-select-all').getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }")
+        self.assertAlmostEqual(list_cb["x"], card_cb["x"], delta=0.5, msg=f"select-all dx mismatch: {list_cb} vs {card_cb}")
+        self.assertAlmostEqual(list_cb["y"], card_cb["y"], delta=0.5, msg=f"select-all dy mismatch: {list_cb} vs {card_cb}")
+
+        for fname, exp_type in ext_expectations.items():
+            cinfo = page.evaluate(
+                """(path) => {
+                    const card = document.querySelector(`#card-grid-view [data-path="${path}"]`);
+                    if (!card) return null;
+                    const icon = card.querySelector('.item-icon');
+                    const well = card.querySelector('.card-icon-well');
+                    const badge = card.querySelector('.card-type-badge');
+                    return {
+                        cls: icon ? icon.className : '',
+                        ft: icon ? icon.dataset.fileType : '',
+                        wellFt: well ? well.dataset.fileType : '',
+                        badge: badge ? badge.textContent : '',
+                    };
+                }""",
+                f"/{fname}",
+            )
+            self.assertIsNotNone(cinfo, f"missing card for {fname}")
+            assert cinfo is not None
+            self.assertIn(f"is-{exp_type}", cinfo["cls"], (fname, cinfo))
+            self.assertEqual(cinfo["ft"], exp_type, (fname, cinfo))
+            if cinfo["wellFt"]:
+                self.assertEqual(cinfo["wellFt"], exp_type, (fname, cinfo))
+            if fname == "types.d.cts":
+                self.assertTrue(cinfo["badge"].startswith("D.CTS"), cinfo)
+
+        # Dark theme font color + multi-viewport zero horizontal overflow
+        dark_page = self._open_page(viewport=(1280, 800), color_scheme="dark")
+        dark_page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(dark_page)
+        self._wait_raf(dark_page, 3)
+        dark_font_color = dark_page.evaluate(
+            "() => getComputedStyle(document.querySelector('tr[data-path=\"/font.woff2\"] .item-icon')).color"
+        )
+        self.assertEqual(dark_font_color, "rgb(196, 181, 253)")
+
+        for vp in ((1280, 800), (1920, 1080), (360, 740)):
+            dark_page.set_viewport_size({"width": vp[0], "height": vp[1]})
+            self._wait_raf(dark_page, 3)
+            overflow = dark_page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+            self.assertLessEqual(overflow, 0, f"horizontal overflow at {vp}: {overflow}")
+            if vp[0] == 360:
+                wrap_check = dark_page.evaluate(
+                    """() => {
+                        const ab = document.getElementById('address-bar').getBoundingClientRect();
+                        const pb = document.getElementById('prefs-btn').getBoundingClientRect();
+                        return { abBottom: ab.bottom, pbTop: pb.top, abWidth: ab.width, vw: window.innerWidth };
+                    }"""
+                )
+                self.assertGreaterEqual(wrap_check["pbTop"], wrap_check["abBottom"] - 1, wrap_check)
+
+    def test_v240_wave2_issue43_preferences_datetime_all_surfaces_sort_and_self_healing(self) -> None:
+        import datetime
+        import json
+        import os
+
+        root = self._make_temp_dir()
+        early_ts = datetime.datetime(2025, 1, 25, 14, 5, 9, tzinfo=datetime.timezone.utc).timestamp()
+        late_ts = datetime.datetime(2025, 11, 3, 8, 15, 42, tzinfo=datetime.timezone.utc).timestamp()
+
+        for fname, content, ts in (
+            ("early.txt", b"early", early_ts),
+            ("late.txt", b"late", late_ts),
+            ("bin_a.bin", b"\x00\x01\x02\x03", early_ts),
+            ("bin_b.bin", b"\x00\x01\x02\x04", late_ts),
+        ):
+            p = root / fname
+            p.write_bytes(content)
+            os.utime(p, (ts, ts))
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+        self._wait_raf(page, 3)
+
+        # Open Preferences dialog with neutral focus & zero <select>
+        page.click("#prefs-btn")
+        page.wait_for_selector("#prefs-dialog[open]")
+        self._wait_raf(page, 2)
+        self.assertEqual(page.evaluate("() => document.activeElement && document.activeElement.id"), "prefs-dialog")
+        self.assertEqual(page.evaluate("() => document.querySelectorAll('select').length"), 0)
+        initial_preview = page.locator("#prefs-datetime-preview").text_content() or ""
+        self.assertRegex(initial_preview, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+
+        # Switch to DMY, 12h, showSeconds=true, defaultChecksumAlgo=sha512
+        self.assertEqual(page.evaluate("() => document.getElementById('prefs-checksum-dropdown').dataset.value"), "sha256")
+        self.assertEqual((page.locator("#prefs-checksum-label").text_content() or "").strip(), "SHA-256")
+        page.click("#prefs-date-trigger")
+        page.wait_for_selector("#prefs-date-panel:not([hidden])")
+        page.click('#prefs-date-panel [data-value="dmy"]')
+        page.click("#prefs-time-trigger")
+        page.wait_for_selector("#prefs-time-panel:not([hidden])")
+        page.click('#prefs-time-panel [data-value="12h"]')
+        page.click("#prefs-seconds-toggle")
+        page.click("#prefs-checksum-trigger")
+        page.wait_for_selector("#prefs-checksum-panel:not([hidden])")
+        self.assertEqual(page.locator("#prefs-checksum-panel [role='option']").count(), 7)
+        page.click('#prefs-checksum-panel [data-value="sha512"]')
+        self._wait_raf(page, 2)
+
+        updated_preview = page.locator("#prefs-datetime-preview").text_content() or ""
+        dmy_12h_sec_re = r"^\d{2}/\d{2}/\d{4} (?:0[1-9]|1[0-2]):\d{2}:\d{2} (?:AM|PM)$"
+        self.assertRegex(updated_preview, dmy_12h_sec_re)
+
+        saved_prefs = json.loads(page.evaluate("() => localStorage.getItem('tfb_prefs_v1') || '{}'"))
+        self.assertEqual(
+            saved_prefs,
+            {"dateFormat": "dmy", "timeFormat": "12h", "showSeconds": True, "defaultChecksumAlgo": "sha512"},
+        )
+
+        # Outside-rect backdrop click closes #prefs-dialog
+        page.mouse.move(10, 10)
+        page.mouse.down()
+        page.mouse.up()
+        page.wait_for_function("() => !document.getElementById('prefs-dialog').open")
+
+        # Verify List View timestamps updated immediately
+        early_mod = page.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
+        late_mod = page.locator('tr[data-path="/late.txt"] td').nth(3).text_content() or ""
+        self.assertRegex(early_mod, dmy_12h_sec_re)
+        self.assertRegex(late_mod, dmy_12h_sec_re)
+        self.assertTrue(early_mod.startswith("25/01/2025 "), early_mod)
+        self.assertTrue(late_mod.startswith("03/11/2025 "), late_mod)
+
+        # Numeric mtime sorting invariance (25/01/2025 MUST come before 03/11/2025 when ascending)
+        page.click('th[data-sort="mtime"] .sort-btn')
+        self._wait_raf(page, 2)
+        order_1 = page.evaluate(
+            "() => Array.from(document.querySelectorAll('#file-tbody tr')).map(tr => tr.dataset.path).filter(p => p === '/early.txt' || p === '/late.txt')"
+        )
+        page.click('th[data-sort="mtime"] .sort-btn')
+        self._wait_raf(page, 2)
+        order_2 = page.evaluate(
+            "() => Array.from(document.querySelectorAll('#file-tbody tr')).map(tr => tr.dataset.path).filter(p => p === '/early.txt' || p === '/late.txt')"
+        )
+        self.assertIn(["/early.txt", "/late.txt"], (order_1, order_2))
+        self.assertIn(["/late.txt", "/early.txt"], (order_1, order_2))
+        self.assertNotEqual(order_1, order_2)
+
+        # Card View timestamps match DMY + 12h + seconds
+        page.click("#view-card-btn")
+        page.wait_for_selector("#card-grid-view:not([hidden])")
+        self._wait_raf(page, 2)
+        card_mod = page.locator('#card-grid-view [data-path="/early.txt"] .card-foot span').nth(1).text_content() or ""
+        self.assertRegex(card_mod, dmy_12h_sec_re)
+        self.assertTrue(card_mod.startswith("25/01/2025 "), card_mod)
+
+        # Binary Diff Modified row uses formatTimestamp()
+        page.click("#view-list-btn")
+        page.wait_for_selector("#file-table:not([hidden])")
+        page.click('tr[data-path="/bin_a.bin"] input[type="checkbox"]')
+        page.click('tr[data-path="/bin_b.bin"] input[type="checkbox"]')
+        page.wait_for_selector("#bulk-diff-btn:not([hidden])")
+        page.click("#bulk-diff-btn")
+        page.wait_for_selector("#diff-dialog[open] .diff-meta-table")
+        diff_mod_cells = page.evaluate(
+            """() => {
+                const rows = Array.from(document.querySelectorAll('.diff-meta-table tbody tr'));
+                const modRow = rows.find(r => (r.querySelector('td.diff-meta-prop')?.textContent || '').trim() === 'Modified');
+                return modRow ? Array.from(modRow.querySelectorAll('td.diff-meta-val')).map(td => td.textContent.trim()) : [];
+            }"""
+        )
+        self.assertEqual(len(diff_mod_cells), 2, diff_mod_cells)
+        self.assertRegex(diff_mod_cells[0], dmy_12h_sec_re)
+        self.assertRegex(diff_mod_cells[1], dmy_12h_sec_re)
+        page.click("#diff-close-btn")
+        page.wait_for_function("() => !document.getElementById('diff-dialog').open")
+
+        # Get Info shows seconds + timezone matching DMY + 12h
+        page.click('tr[data-path="/early.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
+        info_mod = page.evaluate(
+            """() => {
+                const rows = Array.from(document.querySelectorAll('#preview-info-body .info-row'));
+                const modRow = rows.find(r => (r.querySelector('dt')?.textContent || '').trim() === 'Modified');
+                return modRow ? (modRow.querySelector('dd')?.textContent || '').trim() : '';
+            }"""
+        )
+        self.assertTrue(info_mod.startswith("25/01/2025 "), info_mod)
+        self.assertRegex(info_mod, r"AM|PM")
+        self.assertIn("UTC", info_mod)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Persistence across reload without extra startup requests
+        reload_urls: list[str] = []
+        page.on("request", lambda req: reload_urls.append(req.url))
+        page.reload(wait_until="networkidle")
+        self._wait_ready(page)
+        self._wait_raf(page, 2)
+        for forbidden in ("/_tfb/api/stat", "/_tfb/api/entry-info", "/_tfb/api/directory-summary", "/_tfb/api/checksum"):
+            self.assertFalse(any(forbidden in u for u in reload_urls), f"unexpected reload call {forbidden}: {reload_urls}")
+        reloaded_mod = page.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
+        self.assertTrue(reloaded_mod.startswith("25/01/2025 "), reloaded_mod)
+        self.assertRegex(reloaded_mod, dmy_12h_sec_re)
+
+        # Reset defaults restores iso / 24h / showSeconds=false / defaultChecksumAlgo=sha256 immediately
+        page.click("#prefs-btn")
+        page.wait_for_selector("#prefs-dialog[open]")
+        self.assertEqual(page.evaluate("() => document.getElementById('prefs-checksum-dropdown').dataset.value"), "sha512")
+        self.assertEqual((page.locator("#prefs-checksum-label").text_content() or "").strip(), "SHA-512")
+        page.click("#prefs-reset-btn")
+        self._wait_raf(page, 2)
+        self.assertEqual(
+            json.loads(page.evaluate("() => localStorage.getItem('tfb_prefs_v1') || '{}'")),
+            {"dateFormat": "iso", "timeFormat": "24h", "showSeconds": False, "defaultChecksumAlgo": "sha256"},
+        )
+        self.assertEqual(page.evaluate("() => document.getElementById('prefs-checksum-dropdown').dataset.value"), "sha256")
+        page.click("#prefs-done-btn")
+        page.wait_for_function("() => !document.getElementById('prefs-dialog').open")
+        reset_mod = page.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
+        self.assertRegex(reset_mod, r"^2025-01-25 \d{2}:\d{2}$")
+
+        # Corrupt localStorage self-healing (including defaultChecksumAlgo)
+        for bad_val in (
+            "{bad-json",
+            '{"dateFormat":"nope","timeFormat":123,"showSeconds":"true","defaultChecksumAlgo":"bogus_algo"}',
+            '{"dateFormat":"iso","timeFormat":"24h","showSeconds":false,"defaultChecksumAlgo":123}',
+        ):
+            page.evaluate("(v) => localStorage.setItem('tfb_prefs_v1', v)", bad_val)
+            page.reload(wait_until="networkidle")
+            self._wait_ready(page)
+            self._wait_raf(page, 2)
+            healed_mod = page.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
+            self.assertRegex(healed_mod, r"^2025-01-25 \d{2}:\d{2}$", bad_val)
+            self.assertEqual(page.evaluate("() => document.getElementById('preview-sha-algo-dropdown').dataset.value"), "sha256", bad_val)
+
+        # --read-only + 360x740 Dark + prefers-reduced-motion: dropdowns visible & clickable, 0px overflow
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(ro_srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.click("#prefs-btn")
+        mob.wait_for_selector("#prefs-dialog[open]")
+        self._wait_raf(mob, 2)
+        mob.click("#prefs-date-trigger")
+        mob.wait_for_selector("#prefs-date-panel:not([hidden])")
+        mob.click('#prefs-date-panel [data-value="mdy"]')
+        mob.click("#prefs-time-trigger")
+        mob.wait_for_selector("#prefs-time-panel:not([hidden])")
+        mob.click('#prefs-time-panel [data-value="12h"]')
+        mob.click("#prefs-checksum-trigger")
+        mob.wait_for_selector("#prefs-checksum-panel:not([hidden])")
+        mob.click('#prefs-checksum-panel [data-value="blake2s"]')
+        self._wait_raf(mob, 2)
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        self.assertEqual(
+            json.loads(mob.evaluate("() => localStorage.getItem('tfb_prefs_v1') || '{}'")),
+            {"dateFormat": "mdy", "timeFormat": "12h", "showSeconds": False, "defaultChecksumAlgo": "blake2s"},
+        )
+        mob.click("#prefs-done-btn")
+        mob.wait_for_function("() => !document.getElementById('prefs-dialog').open")
+        mob_mod = mob.locator('tr[data-path="/early.txt"] td').nth(3).text_content() or ""
+        self.assertRegex(mob_mod, r"^01/25/2025 (?:0[1-9]|1[0-2]):\d{2} (?:AM|PM)$")
+
+    def test_v240_wave2_defect_escape_closes_modal_dropdown_before_dialog(self) -> None:
+        root = self._make_temp_dir()
+        (root / "hello.txt").write_bytes(b"hello modal escape\n")
+        (root / "sub").mkdir()
+        (root / "sub" / "nested.txt").write_bytes(b"nested\n")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 0. Header #download-dir-more-btn -> #download-dir-panel Escape closes panel & restores focus
+        page.click("#download-dir-more-btn")
+        page.wait_for_selector("#download-dir-panel:not([hidden])")
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('download-dir-panel').hidden"))
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "download-dir-more-btn")
+
+        # 1. #prefs-dialog dropdown triggers (#prefs-date-panel & #prefs-checksum-panel) + Escape
+        page.click("#prefs-btn")
+        page.wait_for_selector("#prefs-dialog[open]")
+        page.click("#prefs-date-trigger")
+        page.wait_for_selector("#prefs-date-panel:not([hidden])")
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-date-panel').hidden"))
+        self.assertTrue(
+            page.evaluate("() => document.getElementById('prefs-dialog').open"),
+            "DEF-v2.4.0-04: Escape closed #prefs-dialog instead of only closing open #prefs-date-panel",
+        )
+        page.click("#prefs-checksum-trigger")
+        page.wait_for_selector("#prefs-checksum-panel:not([hidden])")
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-checksum-panel').hidden"))
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-dialog').open"))
+        page.click("#prefs-done-btn")
+        page.wait_for_function("() => !document.getElementById('prefs-dialog').open")
+
+        # 2. #preview-dialog floating SHA bar dropdown trigger + Escape (Preview tab)
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-btn")
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-algo-trigger")
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-sha-algo-panel').hidden"))
+        self.assertTrue(
+            page.evaluate("() => document.getElementById('preview-dialog').open"),
+            "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #preview-sha-algo-panel",
+        )
+
+        # 3. #preview-dialog Get Info tab with shared #preview-sha-bar open -> #preview-sha-algo-panel Escape (DEF-v2.4.0-06)
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        page.wait_for_selector("#preview-sha-algo-trigger:visible")
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        self._wait_raf(page, 3)
+        panel_still_open = page.evaluate(
+            "() => { const p = document.getElementById('preview-sha-algo-panel'); return Boolean(p && !p.hidden); }"
+        )
+        self.assertTrue(
+            panel_still_open,
+            "DEF-v2.4.0-06: #preview-sha-algo-panel closed immediately after click while on Get Info tab",
+        )
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(
+            page.evaluate("() => { const p = document.getElementById('preview-sha-algo-panel'); return p ? p.hidden : null; }"),
+            "DEF-v2.4.0-04/06: #preview-sha-algo-panel missing after Escape (#preview-dialog likely closed)",
+        )
+        self.assertTrue(
+            page.evaluate("() => document.getElementById('preview-dialog').open"),
+            "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #preview-sha-algo-panel",
+        )
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 4. Folder Get Info -> #preview-download-more-btn -> #preview-download-panel Escape closes panel only
+        page.click('tr[data-path="/sub"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu > button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #preview-download-more-btn:not([hidden])")
+        page.click("#preview-download-more-btn")
+        page.wait_for_selector("#preview-download-panel:not([hidden])")
+        self._wait_raf(page, 3)
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-download-panel').hidden"))
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-download-panel').hidden"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+    def test_v240_wave2_fix_multistage_escape_unwinding_panel_fullscreen_dialog(self) -> None:
+        root = self._make_temp_dir()
+        (root / "hello.txt").write_bytes(b"hello escape stages\n")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Part A: #prefs-dialog ArrowDown focuses first option -> 2-stage Escape
+        page.click("#prefs-btn")
+        page.wait_for_selector("#prefs-dialog[open]")
+        page.focus("#prefs-date-trigger")
+        page.keyboard.press("ArrowDown")
+        page.wait_for_selector("#prefs-date-panel:not([hidden])")
+        self.assertTrue(
+            page.evaluate(
+                "() => Boolean(document.getElementById('prefs-date-panel')?.contains(document.activeElement))"
+            )
+        )
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-date-panel').hidden"))
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "prefs-date-trigger")
+        self.assertTrue(page.evaluate("() => document.getElementById('prefs-dialog').open"))
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.getElementById('prefs-dialog').open")
+
+        # Part B: #preview-dialog fullscreen + #preview-sha-algo-panel -> 3-stage Escape
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-fullscreen-btn")
+        page.click("#preview-fullscreen-btn")
+        page.wait_for_function("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')")
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-algo-trigger")
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-sha-algo-panel').hidden"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').classList.contains('is-fullscreen')"))
+
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+
+

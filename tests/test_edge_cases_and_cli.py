@@ -271,12 +271,30 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
             self.assertFalse(info_f["broken"])
             self.assertFalse(info_f["escaped"])
             self.assertEqual(info_f["size"], 5)
+            self.assertTrue(info_f["mime"])
+            self.assertEqual(info_f["preview"], "text")
 
             dir_link = root / "link_a"
             dir_link.symlink_to(root / "a")
             info_d = BUNDLE.inspect_entry(root, dir_link)
             self.assertTrue(info_d["is_dir"])
             self.assertIsNone(info_d["size"])
+
+            # Direct POSIX FIFO and symlink to FIFO must omit size, mime, and preview
+            pipe = root / "pipe.fifo"
+            os.mkfifo(pipe)
+            info_pipe = BUNDLE.inspect_entry(root, pipe)
+            self.assertEqual(info_pipe["kind"], "other")
+            self.assertIsNone(info_pipe["size"])
+            self.assertEqual(info_pipe["mime"], "")
+            self.assertIsNone(info_pipe["preview"])
+            pipe_link = root / "link_pipe.txt"
+            pipe_link.symlink_to(pipe)
+            info_pl = BUNDLE.inspect_entry(root, pipe_link)
+            self.assertEqual(info_pl["kind"], "symlink")
+            self.assertIsNone(info_pl["size"])
+            self.assertEqual(info_pl["mime"], "")
+            self.assertIsNone(info_pl["preview"])
 
             # Outside symlink with follow_symlinks=True vs False
             outside = Path(outside_tmp).resolve() / "ext.txt"
@@ -1090,6 +1108,267 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
             )
             for native_dlg in ("window.alert(", "window.confirm(", "window.prompt("):
                 self.assertNotIn(native_dlg, code_only, f"{label} shell calls {native_dlg}")
+
+    def test_v240_wave2_dev_bundle_parity_and_static_ui_contracts(self) -> None:
+        import http.client
+        import json
+        import re
+        import subprocess
+        import sys
+        import time
+        from tfb import assets as dev_assets
+        from tfb import fs as tfb_fs
+        from tfb import integrity as tfb_integrity
+
+        self.assertEqual(tuple(tfb_integrity._INT_CHECKSUM_ALGORITHMS), tuple(BUNDLE._INT_CHECKSUM_ALGORITHMS))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hello = root / "hello.txt"
+            hello.write_bytes(b"wave2-parity-content\n")
+            other = root / "other.txt"
+            other.write_bytes(b"wave2-other-content\n")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "child.bin").write_bytes(b"123456")
+            sym = root / "sym_hello.txt"
+            sym.symlink_to(hello)
+
+            # Direct helper parity: stat_entry_details, compute_dir_stats, compute/verify_open_file_digest
+            for target in (hello, sub, sym):
+                dev_st = tfb_fs.stat_entry_details(root, target)
+                bun_st = BUNDLE.stat_entry_details(root, target)
+                self.assertIsNotNone(dev_st, target.name)
+                self.assertIsNotNone(bun_st, target.name)
+                assert dev_st is not None and bun_st is not None
+                self.assertIsInstance(dev_st["atime"], (int, float))
+                self.assertIsInstance(bun_st["atime"], (int, float))
+                dev_cmp = {k: v for k, v in dev_st.items() if k != "atime"}
+                bun_cmp = {k: v for k, v in bun_st.items() if k != "atime"}
+                self.assertEqual(dev_cmp, bun_cmp, target.name)
+            self.assertEqual(
+                tfb_fs.compute_dir_stats(root, root, max_seconds=5.0, max_entries=100),
+                BUNDLE.compute_dir_stats(root, root, max_seconds=5.0, max_entries=100),
+            )
+            with hello.open("rb") as fh:
+                for algo in ("md5", "sha1", "sha256", "blake2b"):
+                    d_c = tfb_integrity.compute_open_file_digest(fh, algorithm=algo, also_sha256=True)
+                    b_c = BUNDLE.compute_open_file_digest(fh, algorithm=algo, also_sha256=True)
+                    self.assertEqual(d_c[:2] + (d_c[2].st_size, d_c[3]), b_c[:2] + (b_c[2].st_size, b_c[3]), algo)
+                    d_v = tfb_integrity.verify_open_file_digest(fh, algorithm=algo, also_sha256=True)
+                    b_v = BUNDLE.verify_open_file_digest(fh, algorithm=algo, also_sha256=True)
+                    self.assertEqual(d_v[:2] + (d_v[2].st_size, d_v[3]), b_v[:2] + (b_v[2].st_size, b_v[3]), algo)
+
+            # Live bundle subprocess HTTP parity
+            bundle_path = REPO_ROOT / "file_browser.py"
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(bundle_path), "--root", str(root), "--bind", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                assert proc.stdout is not None
+                port = 0
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if "Listening:" in line:
+                        port = int(line.strip().rsplit(":", 1)[1])
+                        break
+                self.assertGreater(port, 0, "file_browser.py subprocess failed to start")
+
+                def _get_json(path: str) -> tuple[int, dict[str, object]]:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("GET", path)
+                        r = conn.getresponse()
+                        body = r.read()
+                        return r.status, json.loads(body.decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                def _get_status(path: str) -> int:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("GET", path)
+                        r = conn.getresponse()
+                        r.read()
+                        return r.status
+                    finally:
+                        conn.close()
+
+                st_s, d_s = _get_json("/_tfb/api/entry-info?path=/hello.txt")
+                self.assertEqual(st_s, 200)
+                self.assertEqual((d_s["ok"], d_s["kind"], d_s["size"]), (True, "file", len(b"wave2-parity-content\n")))
+
+                st_ds, d_ds = _get_json("/_tfb/api/directory-summary?path=/sub")
+                self.assertEqual(st_ds, 200)
+                self.assertEqual((d_ds["total_bytes"], d_ds["file_count"], d_ds["partial"]), (6, 1, False))
+
+                for legacy_url in ("/_tfb/api/stat?path=/hello.txt", "/_tfb/api/dir-stats?path=/sub"):
+                    self.assertEqual(_get_status(legacy_url), 404, legacy_url)
+
+                st_ck, d_ck = _get_json("/_tfb/api/checksum?path=/hello.txt&algo=blake2b")
+                self.assertEqual(st_ck, 200)
+                self.assertEqual(d_ck["algorithm"], "blake2b")
+                self.assertEqual(str(d_ck["rev"]).count(":"), 6)
+
+                st_df, d_df = _get_json("/_tfb/api/diff?a=/hello.txt&b=/other.txt")
+                self.assertEqual(st_df, 200)
+                self.assertIsInstance(d_df["a"]["mtime"], (int, float))
+                self.assertIsInstance(d_df["b"]["mtime"], (int, float))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+        # Static UI invariants in src/tfb/static and bundled shell HTML
+        index_html = (REPO_ROOT / "src" / "tfb" / "static" / "index.html").read_text(encoding="utf-8")
+        tokens_css = (REPO_ROOT / "src" / "tfb" / "static" / "css" / "tokens-base.css").read_text(encoding="utf-8")
+        view_table_css = (REPO_ROOT / "src" / "tfb" / "static" / "css" / "view-table.css").read_text(encoding="utf-8")
+        diff_modal_css = (REPO_ROOT / "src" / "tfb" / "static" / "css" / "diff-modal.css").read_text(encoding="utf-8")
+        core_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "core.js").read_text(encoding="utf-8")
+        state_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "state-selection.js").read_text(encoding="utf-8")
+
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        dev_shell = dev_assets.render_shell_html(BUNDLE.APP_NAME, version)
+        bun_shell = BUNDLE.render_shell_html(BUNDLE.APP_NAME, version)
+
+        for label, src_txt in (("dev", dev_shell), ("bundle", bun_shell)):
+            self.assertIsNone(re.search(r"<select[\s>]", src_txt, re.IGNORECASE), f"{label} has <select>")
+            code_only = "\n".join(ln for ln in src_txt.splitlines() if not ln.lstrip().startswith("//"))
+            for native_dlg in ("window.alert(", "window.confirm(", "window.prompt("):
+                self.assertNotIn(native_dlg, code_only, f"{label} calls {native_dlg}")
+            for dead_tok in ("--folder-icon-tab", "--file-icon-fold"):
+                self.assertNotIn(dead_tok, src_txt, f"{label} retains dead token {dead_tok}")
+            for needed in (
+                "--icon-font:",
+                ".is-font",
+                'id="prefs-dialog"',
+                'id="prefs-checksum-dropdown"',
+                'id="prefs-checksum-trigger"',
+                'id="prefs-checksum-panel"',
+                'id="preview-tabs"',
+                'id="preview-tab-preview"',
+                'id="preview-tab-info"',
+                'id="preview-info-body"',
+                'id="preview-sha-btn"',
+                'id="preview-sha-bar"',
+                'id="preview-sha-algo-dropdown"',
+                'id="preview-sha-copy-btn"',
+                'id="preview-delete-btn"',
+                'id="download-dir-dropdown"',
+                'id="download-dir-more-btn"',
+                'id="download-dir-panel"',
+                'id="preview-download-dropdown"',
+                'id="preview-download-more-btn"',
+                'id="preview-download-panel"',
+                'id="row-submenu"',
+                "download-split-group",
+                "is-action-tip",
+                "is-submenu-hovered",
+                "tab-enter-right",
+                "tab-enter-left",
+                "@keyframes dropdownInUp",
+                ".dropdown-panel.is-dropup",
+                ".is-align-right",
+                ".is-align-left",
+                ".dropdown-panel[hidden] .menu-item",
+                "api/entry-info",
+                "api/directory-summary",
+            ):
+                self.assertIn(needed, src_txt, f"{label} missing {needed!r}")
+            for removed_id in (
+                'id="preview-sha-dropdown"',
+                'id="preview-sha-more-btn"',
+                'id="preview-sha-menu"',
+                "info-checksum-calc-btn",
+            ):
+                self.assertNotIn(removed_id, src_txt, f"{label} retains removed {removed_id!r}")
+            for old_route in ("/_tfb/api/stat", "/_tfb/api/dir-stats"):
+                self.assertNotIn(old_route, src_txt, f"{label} retains removed route {old_route!r}")
+
+        reduced_block = diff_modal_css.split("@media (prefers-reduced-motion: reduce)", 1)[1]
+        for rm_sel in (
+            ".dropdown-panel.is-dropup",
+            ".dropdown-panel",
+            ".preview-body.tab-enter-left",
+            ".preview-body.tab-enter-right",
+            ".preview-info-body.tab-enter-left",
+            ".preview-info-body.tab-enter-right",
+            ".icon-button.is-spinning .ui-icon",
+            ".icon-button.is-pulsing .ui-icon",
+        ):
+            self.assertIn(rm_sel, reduced_block, f"missing reduced-motion selector {rm_sel}")
+        self.assertIn("--icon-font: #6d28d9", tokens_css)
+        self.assertIn("--icon-font: #c4b5fd", tokens_css)
+        self.assertIn(".is-font", view_table_css)
+        self.assertIn("el.prefsDialog", core_js.split("MODAL_DIALOGS = [", 1)[1].split("];", 1)[0])
+
+        # All 7 modal close buttons carry title="Close"
+        for close_id in (
+            "preview-close-btn",
+            "diff-close-btn",
+            "prefs-close-btn",
+            "help-close-btn",
+            "prompt-cancel-x",
+            "confirm-cancel-x",
+            "picker-cancel-x",
+        ):
+            m = re.search(rf'<button[^>]*id="{re.escape(close_id)}"[^>]*>', index_html)
+            self.assertIsNotNone(m, f"missing modal close button {close_id}")
+            assert m is not None
+            self.assertIn('title="Close"', m.group(0), f"{close_id} missing title='Close': {m.group(0)}")
+
+        # #preview-download-link is neutral (non-primary)
+        dl_link_m = re.search(r'<a[^>]*id="preview-download-link"[^>]*>', index_html)
+        self.assertIsNotNone(dl_link_m, "missing #preview-download-link")
+        assert dl_link_m is not None
+        dl_cls_m = re.search(r'class="([^"]*)"', dl_link_m.group(0))
+        self.assertIsNotNone(dl_cls_m)
+        assert dl_cls_m is not None
+        self.assertNotIn("primary", dl_cls_m.group(1).split())
+
+        # Header layout placement in index.html
+        title_actions = re.search(r'<div class="header-actions">(.*?)</div>\s*</div>\s*<div class="header-row">', index_html, re.S)
+        self.assertIsNotNone(title_actions, "missing .title-row .header-actions")
+        assert title_actions is not None
+        self.assertIn('id="theme-btn"', title_actions.group(1))
+        self.assertIn('id="sync-status"', title_actions.group(1))
+        self.assertNotIn('id="refresh-btn"', title_actions.group(1))
+        self.assertNotIn('id="help-btn"', title_actions.group(1))
+
+        header_row = re.search(r'<div class="header-row">(.*?)</header>', index_html, re.S)
+        self.assertIsNotNone(header_row, "missing .header-row")
+        assert header_row is not None
+        for hid in ("address-bar", "refresh-btn", "view-toggle", "download-dir-dropdown", "download-dir-btn", "download-dir-more-btn", "prefs-btn", "help-btn"):
+            self.assertIn(f'id="{hid}"', header_row.group(1))
+
+        # Distinct SVG invariants for #prefs-btn (closed gear), config (sliders), font, pdf
+        prefs_btn = re.search(r'id="prefs-btn"[^>]*>(.*?)</button>', index_html, re.S)
+        self.assertIsNotNone(prefs_btn)
+        assert prefs_btn is not None
+        self.assertIn("<circle", prefs_btn.group(1))
+        self.assertRegex(prefs_btn.group(1), r'Z"\s*/>')
+
+        icons_block = state_js.split("const FILE_TYPE_ICONS = {", 1)[1].split("};", 1)[0]
+        config_line = next(ln for ln in icons_block.splitlines() if ln.strip().startswith("config:"))
+        self.assertIn("M2.25 4h3.5", config_line)
+        self.assertIn("font:", icons_block)
+        pdf_line = next(ln for ln in icons_block.splitlines() if ln.strip().startswith("pdf:"))
+        self.assertIn("M3.5 8.25h9.5", pdf_line)
+
 
 
 
