@@ -919,7 +919,7 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 if not isinstance(fn, ast.FunctionDef) or fn.name not in ("_route_get", "_route_post"):
                     continue
                 seg = ast.get_source_segment(handler_src, fn) or ""
-                for match in re.findall(r'\{INTERNAL_PREFIX\}/([a-z]+(?:/[a-z]+)?)(?=")', seg):
+                for match in re.findall(r'\{INTERNAL_PREFIX\}/([a-z0-9-]+(?:/[a-z0-9-]+)?)(?=")', seg):
                     if fn.name == "_route_get":
                         discovered_get.add(match)
                     else:
@@ -935,6 +935,8 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             "api/exif": "/_tfb/api/exif?path=/tiny.gif",
             "api/thumb": "/_tfb/api/thumb?path=/tiny.gif",
             "api/diff": "/_tfb/api/diff?a=/hello.txt&b=/other.txt",
+            "api/stat": "/_tfb/api/stat?path=/hello.txt",
+            "api/dir-stats": "/_tfb/api/dir-stats?path=/",
             "download": "/_tfb/download/hello.txt",
             "raw": "/_tfb/raw/hello.txt",
             "archive": "/_tfb/archive/hello.txt?format=zip",
@@ -1041,6 +1043,8 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 "/_tfb/api/thumb?path=/escape_file",
                 "/_tfb/api/diff?a=/escape_file&b=/hello.txt",
                 "/_tfb/api/diff?a=/hello.txt&b=/escape_file",
+                "/_tfb/api/stat?path=/escape_dir/outside_file.txt",
+                "/_tfb/api/dir-stats?path=/escape_dir",
                 "/_tfb/download/escape_file",
                 "/_tfb/raw/escape_file",
                 "/_tfb/archive/escape_file?format=zip",
@@ -1048,6 +1052,19 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             for url in confined_gets:
                 st_esc, _, _ = self._req(whost, wport, "GET", url, headers=auth_hdr)
                 self.assertEqual(st_esc, 403, f"confined GET {url} must return 403")
+
+            st_esc_stat, _, raw_esc_stat = self._req(
+                whost, wport, "GET", "/_tfb/api/stat?path=/escape_file", headers=auth_hdr
+            )
+            self.assertEqual(st_esc_stat, 200, raw_esc_stat)
+            esc_stat_text = raw_esc_stat.decode("utf-8")
+            esc_stat = json.loads(esc_stat_text)
+            self.assertIs(esc_stat["escaped"], True)
+            self.assertIsNone(esc_stat["symlink_target"])
+            self.assertIsNone(esc_stat["size"])
+            self.assertIsNone(esc_stat["image_dimensions"])
+            self.assertNotIn(str(outside), esc_stat_text)
+            self.assertNotIn("outside_file.txt", esc_stat_text)
 
             confined_posts = [
                 ("/_tfb/api/archive", json.dumps({"paths": ["/escape_file"]}), {"Content-Type": "application/json"}),
@@ -1616,3 +1633,51 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 body=arc_body, headers={"Content-Type": "application/json", **auth_h, **same},
             )
             self.assertEqual(st_arc, 200)
+
+    def test_v240_wave2_security_precedence_checksum_stat_and_dir_stats(self) -> None:
+        tok = "v240-w2-sec-tok"
+        auth_h = {"Authorization": f"Bearer {tok}"}
+        bad_auth_h = {"Authorization": "Bearer wrong-tok"}
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out_tmp:
+            root = Path(tmp).resolve()
+            outside = Path(out_tmp).resolve()
+            outside_file = outside / "outside_secret.txt"
+            outside_file.write_text("secret", encoding="utf-8")
+
+            (root / "hello.txt").write_text("hello wave2", encoding="utf-8")
+            (root / "escape_file").symlink_to(outside_file)
+            (root / "escape_dir").symlink_to(outside)
+
+            ro_host, ro_port = self._start_matrix_server(root, token=tok, read_only=True)
+
+            # Auth (401) -> confinement (403) BEFORE 400 unsupported_algorithm
+            esc_chk = "/_tfb/api/checksum?path=/escape_file&algo=invalid_algo"
+            self.assertEqual(self._req(ro_host, ro_port, "GET", esc_chk)[0], 401)
+            self.assertEqual(self._req(ro_host, ro_port, "GET", esc_chk, headers=bad_auth_h)[0], 401)
+            self.assertEqual(self._req(ro_host, ro_port, "GET", esc_chk, headers=auth_h)[0], 403)
+
+            # Auth (401) -> 400 unsupported_algorithm in --read-only
+            bad_chk = "/_tfb/api/checksum?path=/hello.txt&algo=invalid_algo"
+            self.assertEqual(self._req(ro_host, ro_port, "GET", bad_chk)[0], 401)
+            self.assertEqual(self._req(ro_host, ro_port, "GET", bad_chk, headers=bad_auth_h)[0], 401)
+            st_bad_chk, _, b_bad_chk = self._req(ro_host, ro_port, "GET", bad_chk, headers=auth_h)
+            self.assertEqual(st_bad_chk, 400)
+            self.assertEqual(json.loads(b_bad_chk.decode("utf-8")).get("code"), "unsupported_algorithm")
+
+            # api/stat and api/dir-stats precedence: 401 -> 403/404/400/200 in --read-only
+            precedence_cases = [
+                ("/_tfb/api/stat?path=/missing.txt", 404),
+                ("/_tfb/api/stat?path=/escape_dir/outside_secret.txt", 403),
+                ("/_tfb/api/dir-stats?path=/hello.txt", 400),
+                ("/_tfb/api/dir-stats?path=/missing", 404),
+                ("/_tfb/api/dir-stats?path=/escape_dir", 403),
+                ("/_tfb/api/stat?path=/hello.txt", 200),
+                ("/_tfb/api/dir-stats?path=/", 200),
+            ]
+            for url, expected_status in precedence_cases:
+                self.assertEqual(self._req(ro_host, ro_port, "GET", url)[0], 401, f"{url} without token")
+                self.assertEqual(self._req(ro_host, ro_port, "GET", url, headers=bad_auth_h)[0], 401, f"{url} bad token")
+                st_ok, _, raw_ok = self._req(ro_host, ro_port, "GET", url, headers=auth_h)
+                self.assertEqual(st_ok, expected_status, f"{url} expected {expected_status}: {raw_ok!r}")
+

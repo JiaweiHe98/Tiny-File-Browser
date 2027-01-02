@@ -3658,5 +3658,342 @@ class E2EPreviewDiffTests(E2EBaseCase):
                         1,
                     )
 
+    def test_v240_wave2_issue44_issue45_checksums_get_info_files_folders_and_readonly(self) -> None:
+        import hashlib
+
+        root = self._make_temp_dir()
+        hello_bytes = b"hello wave2 checksums\n"
+        hello_p = root / "hello.txt"
+        hello_p.write_bytes(hello_bytes)
+        pic_p = root / "pic.gif"
+        pic_p.write_bytes(b"GIF89a\x04\x00\x03\x00" + b"\x00" * 8)
+        nested = root / "nested"
+        nested.mkdir()
+        (nested / "one.bin").write_bytes(b"1234")
+        (nested / "sub").mkdir()
+        (nested / "sub" / "two.bin").write_bytes(b"567890")
+        (nested / "link.txt").symlink_to(hello_p)
+        (root / "in_link.txt").symlink_to(hello_p)
+
+        outside_dir = self._make_temp_dir()
+        outside_file = outside_dir / "ext_secret.txt"
+        outside_file.write_bytes(b"do-not-leak")
+        (root / "esc_link.txt").symlink_to(outside_file)
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+
+        chk_requests: list[str] = []
+        ds_requests: list[str] = []
+        page.on("request", lambda req: (
+            chk_requests.append(req.url) if "/_tfb/api/checksum" in req.url else None,
+            ds_requests.append(req.url) if "/_tfb/api/dir-stats" in req.url else None,
+        ))
+
+        page.goto(proxy.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Preview #preview-sha-bar (#44): 0px shift + multi-algo + (path, rev, algo) cache
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open]")
+        page.wait_for_selector("#preview-body pre, #preview-body code")
+        self._wait_raf(page, 2)
+        body_rect_before = page.evaluate(
+            "() => { const r = document.getElementById('preview-body').getBoundingClientRect(); return { y: r.y, h: r.height }; }"
+        )
+
+        page.click("#preview-sha-btn")
+        exp_sha256 = hashlib.sha256(hello_bytes).hexdigest()
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_sha256)
+        self._wait_raf(page, 2)
+        body_rect_after = page.evaluate(
+            "() => { const r = document.getElementById('preview-body').getBoundingClientRect(); return { y: r.y, h: r.height }; }"
+        )
+        self.assertEqual(body_rect_before, body_rect_after)
+        self.assertEqual(len(chk_requests), 1)
+
+        # Switch to MD5 (1 req) -> BLAKE2b (1 req) -> back to MD5 & SHA-256 (0 new reqs = cache hit!)
+        exp_md5 = hashlib.md5(hello_bytes).hexdigest()
+        exp_b2b = hashlib.blake2b(hello_bytes).hexdigest()
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.click('#preview-sha-algo-panel [data-value="md5"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_md5)
+        self.assertEqual(len(chk_requests), 2)
+
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.click('#preview-sha-algo-panel [data-value="blake2b"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_b2b)
+        self.assertEqual(len(chk_requests), 3)
+
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.click('#preview-sha-algo-panel [data-value="md5"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_md5)
+        self.assertEqual(len(chk_requests), 3)
+
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.click('#preview-sha-algo-panel [data-value="sha256"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_sha256)
+        self.assertEqual(len(chk_requests), 3)
+
+        # Copy button emits .in-modal toast inside #preview-dialog
+        page.click("#preview-sha-copy-btn")
+        page.wait_for_selector("#preview-dialog #toast-container.in-modal .toast")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 2. Context menu labels & Checksum action opens Get Info tab with auto SHA-256
+        page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        menu_texts = page.evaluate(
+            "() => Array.from(document.querySelectorAll('#row-menu button, #row-menu a')).map(el => el.textContent.trim())"
+        )
+        self.assertIn("Checksum", menu_texts)
+        self.assertIn("Get Info", menu_texts)
+        self.assertNotIn("SHA-256 checksum", menu_texts)
+
+        page.locator('#row-menu button:has-text("Checksum")').click()
+        page.wait_for_selector("#preview-dialog[open].is-info-tab")
+        page.wait_for_function("(exp) => document.getElementById('info-checksum-value')?.textContent === exp", arg=exp_sha256)
+        self.assertTrue(page.evaluate("() => getComputedStyle(document.getElementById('preview-sha-btn')).display === 'none'"))
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 3. Get Info on pic.gif (lazy: 0 eager /checksum, dimensions, copy toast, SHA-512, lazy Preview tab)
+        chk_before_pic = len(chk_requests)
+        page.click('tr[data-path="/pic.gif"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
+        self._wait_raf(page, 2)
+        self.assertEqual(len(chk_requests), chk_before_pic)
+        pic_info_text = page.locator("#preview-info-body").text_content() or ""
+        self.assertIn("4 \u00d7 3 px", pic_info_text)
+        self.assertIn("UTC", pic_info_text)
+        self.assertIn("Permissions", pic_info_text)
+
+        page.locator('#preview-info-body button[aria-label="Copy Name"]').click()
+        page.wait_for_selector("#preview-dialog #toast-container.in-modal .toast")
+
+        exp_sha512 = hashlib.sha512(pic_p.read_bytes()).hexdigest()
+        page.click("#info-checksum-algo-trigger")
+        page.wait_for_selector("#info-checksum-algo-panel:not([hidden])")
+        page.click('#info-checksum-algo-panel [data-value="sha512"]')
+        page.click("#info-checksum-calc-btn")
+        page.wait_for_function("(exp) => document.getElementById('info-checksum-value')?.textContent === exp", arg=exp_sha512)
+        page.click("#info-checksum-copy-btn")
+        page.wait_for_selector("#preview-dialog #toast-container.in-modal .toast")
+
+        # Switch to Preview tab lazily mounts image
+        page.click("#preview-tab-preview")
+        page.wait_for_selector("#preview-body img")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 4. External edit + #info-refresh-btn refreshes metadata and checksum
+        page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
+        updated_bytes = b"hello wave2 checksums UPDATED!\n"
+        hello_p.write_bytes(updated_bytes)
+        page.click("#info-refresh-btn")
+        page.wait_for_function(
+            "(expSize) => (document.getElementById('preview-info-body')?.textContent || '').includes(expSize)",
+            arg=f"{len(updated_bytes)} bytes",
+        )
+        page.click("#info-checksum-calc-btn")
+        page.wait_for_function(
+            "(exp) => document.getElementById('info-checksum-value')?.textContent === exp",
+            arg=hashlib.sha256(updated_bytes).hexdigest(),
+        )
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 5. In-root symlink shows relative target; escaped symlink hides host path and omits Get Info in menu
+        page.click('tr[data-path="/in_link.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
+        self.assertIn("/hello.txt", page.locator("#preview-info-body").text_content() or "")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        import json as _json
+        esc_stat_raw = page.evaluate("() => fetch('/_tfb/api/stat?path=/esc_link.txt').then(r => r.text())")
+        self.assertNotIn(str(outside_dir), esc_stat_raw)
+        self.assertNotIn("ext_secret.txt", esc_stat_raw)
+        esc_stat_obj = _json.loads(esc_stat_raw)
+        self.assertIs(esc_stat_obj["escaped"], True)
+        self.assertIsNone(esc_stat_obj["symlink_target"])
+        page.click('tr[data-path="/esc_link.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        esc_menu = page.evaluate(
+            "() => Array.from(document.querySelectorAll('#row-menu button, #row-menu a')).map(el => el.textContent.trim())"
+        )
+        for hidden_action in ("Get Info", "Preview", "Checksum"):
+            self.assertNotIn(hidden_action, esc_menu, esc_menu)
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => document.getElementById('row-menu').hidden")
+
+        # 6. Folder Get Info & cancellable dir-stats via _DelayingHttpProxy
+        page.click('tr[data-path="/nested"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-dirstats-calc-btn")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-tab-preview').hidden"))
+        self.assertEqual((page.locator("#preview-download-link").text_content() or "").strip(), "Download ZIP")
+        self.assertEqual(len(ds_requests), 0)
+
+        proxy.add_rule("GET", "/_tfb/api/dir-stats", delay=2.5)
+        page.click("#info-dirstats-calc-btn")
+        page.wait_for_selector("#info-dirstats-cancel-btn:not([hidden])")
+        page.click("#info-dirstats-cancel-btn")
+        page.wait_for_function(
+            "() => (document.getElementById('preview-info-body')?.textContent || '').includes('Calculation canceled.')"
+        )
+        proxy.clear_rules()
+
+        page.click("#info-dirstats-calc-btn")
+        page.wait_for_selector("#info-dirstats-result")
+        ds_text = page.locator("#info-dirstats-result").text_content() or ""
+        self.assertIn("10 B", ds_text)
+        self.assertIn("2", ds_text)
+        self.assertIn("1", ds_text)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 7. --read-only + 360x740 mobile + Dark + prefers-reduced-motion
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(ro_srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.click('tr[data-path="/nested"] .row-btn[aria-haspopup="menu"]')
+        mob.wait_for_selector("#row-menu:not([hidden])")
+        mob.locator('#row-menu button:has-text("Get Info")').click()
+        mob.wait_for_selector("#preview-dialog[open] #info-dirstats-calc-btn")
+        mob.click("#info-dirstats-calc-btn")
+        mob.wait_for_selector("#info-dirstats-result")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        self.assertLessEqual(
+            mob.evaluate("() => { const d = document.getElementById('preview-dialog'); return d.scrollWidth - d.clientWidth; }"),
+            1,
+        )
+        mob.mouse.move(10, 10)
+        mob.mouse.down()
+        mob.mouse.up()
+        mob.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+    def test_v240_wave2_defect_get_info_stale_after_gallery_switch_and_editor_save(self) -> None:
+        import hashlib
+
+        root = self._make_temp_dir()
+        (root / "a_first.gif").write_bytes(b"GIF89a\x02\x00\x02\x00" + b"\x00" * 8)
+        (root / "b_second.gif").write_bytes(b"GIF89a\x06\x00\x04\x00" + b"\x00" * 8)
+        before_bytes = b"before-save\n"
+        after_bytes = b"after-save-longer-content\n"
+        (root / "editable.txt").write_bytes(before_bytes)
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # Part A: Gallery switch must reset Get Info state for the new image
+        page.dblclick('tr[data-path="/a_first.gif"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-img-next")
+        page.click("#preview-tab-info")
+        page.wait_for_function(
+            "() => (document.getElementById('preview-info-body')?.textContent || '').includes('2 \u00d7 2 px')"
+        )
+        page.click("#preview-tab-preview")
+        page.wait_for_selector("#preview-img-next")
+        page.click("#preview-img-next")
+        page.wait_for_function(
+            "() => (document.getElementById('preview-title')?.textContent || '') === 'b_second.gif'"
+        )
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        self._wait_raf(page, 4)
+        info_after_gallery = page.locator("#preview-info-body").text_content() or ""
+        info_name = page.locator("#preview-info-body .info-header-name").text_content() or ""
+        self.assertEqual(
+            info_name,
+            "b_second.gif",
+            f"DEF-v2.4.0-01 Part A: Get Info stayed stale after Gallery switch (got {info_name!r}): {info_after_gallery!r}",
+        )
+        self.assertIn("6 \u00d7 4 px", info_after_gallery)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Part B: In-modal editor Save must invalidate cached Get Info stat & checksum
+        page.dblclick('tr[data-path="/editable.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-edit-btn:not([hidden])")
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#info-checksum-calc-btn")
+        page.click("#info-checksum-calc-btn")
+        before_sha = hashlib.sha256(before_bytes).hexdigest()
+        after_sha = hashlib.sha256(after_bytes).hexdigest()
+        page.wait_for_function(
+            "(exp) => document.getElementById('info-checksum-value')?.textContent === exp",
+            arg=before_sha,
+        )
+        page.click("#preview-tab-preview")
+        page.click("#preview-edit-btn")
+        page.wait_for_selector("#preview-editor-textarea")
+        page.fill("#preview-editor-textarea", after_bytes.decode("utf-8"))
+        page.click("#preview-save-btn")
+        page.wait_for_function(
+            "() => (document.getElementById('toast-container')?.textContent || '').includes('Saved editable.txt')"
+        )
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        self._wait_raf(page, 4)
+        info_after_save = page.locator("#preview-info-body").text_content() or ""
+        self.assertIn(
+            f"{len(after_bytes)} bytes",
+            info_after_save,
+            f"DEF-v2.4.0-01 Part B: Get Info stayed stale after editor Save: {info_after_save!r}",
+        )
+        stale_sha = page.locator("#info-checksum-value").text_content() if page.locator("#info-checksum-value").count() else ""
+        self.assertNotEqual(stale_sha, before_sha)
+        page.click("#info-checksum-calc-btn")
+        page.wait_for_function(
+            "(exp) => document.getElementById('info-checksum-value')?.textContent === exp",
+            arg=after_sha,
+        )
+
+    def test_v240_wave2_defect_preview_notice_preserved_across_get_info_tab_switch(self) -> None:
+        root = self._make_temp_dir()
+        (root / "mixed.txt").write_bytes(b"line1\r\nline2\n")
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.dblclick('tr[data-path="/mixed.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-notice:not([hidden])")
+        self.assertIn("Mixed line endings", page.locator("#preview-notice").text_content() or "")
+
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-notice').hidden"))
+
+        page.click("#preview-tab-preview")
+        self._wait_raf(page, 3)
+        notice_hidden = page.evaluate("() => document.getElementById('preview-notice').hidden")
+        notice_text = page.locator("#preview-notice").text_content() or ""
+        self.assertFalse(
+            notice_hidden,
+            f"DEF-v2.4.0-03: #preview-notice stayed hidden after switching Get Info -> Preview (text={notice_text!r})",
+        )
+        self.assertIn("Mixed line endings", notice_text)
+
+
 
 
