@@ -25,16 +25,36 @@ function checksumAlgoLabel(algo) {
     const key = String(algo || "sha256").toLowerCase();
     return CHECKSUM_ALGO_LABELS[key] || key.toUpperCase();
 }
-const DEFAULT_PREFS = { dateFormat: "iso", timeFormat: "24h", showSeconds: false };
+const VALID_CHECKSUM_ALGOS = new Set(CHECKSUM_ALGOS.map(([k]) => k));
+const ARCHIVE_FORMATS = [
+    ["zip", "ZIP", "format=zip", false, ".zip", "application/zip"],
+    ["tar.gz", "TAR.GZ", "format=tar&compress=1", true, ".tar.gz", "application/gzip"],
+    ["tar", "TAR", "format=tar&compress=0", false, ".tar", "application/x-tar"],
+];
+function archiveFormatInfo(fmt) {
+    const key = String(fmt || "zip").toLowerCase();
+    const row = ARCHIVE_FORMATS.find((item) => item[0] === key) || ARCHIVE_FORMATS[0];
+    return { key: row[0], label: row[1], query: row[2], format: row[0] === "zip" ? "zip" : "tar", compress: row[3], ext: row[4], mime: row[5] };
+}
+function archiveUrlForPath(encodedHref, fmt = "zip") {
+    const clean = encodedHref && encodedHref.startsWith("/") ? encodedHref : "/" + String(encodedHref || "").replace(/^\/+/, "");
+    return "/_tfb/archive" + clean + "?" + archiveFormatInfo(fmt).query;
+}
+const DEFAULT_PREFS = { dateFormat: "iso", timeFormat: "24h", showSeconds: false, defaultChecksumAlgo: "sha256" };
 const VALID_DATE_FORMATS = new Set(["iso", "dmy", "mdy", "locale"]);
 const VALID_TIME_FORMATS = new Set(["24h", "12h"]);
 function normalizePrefs(raw) {
     const src = raw && typeof raw === "object" ? raw : {};
+    const algo = typeof src.defaultChecksumAlgo === "string" ? src.defaultChecksumAlgo.toLowerCase() : "";
     return {
         dateFormat: VALID_DATE_FORMATS.has(src.dateFormat) ? src.dateFormat : DEFAULT_PREFS.dateFormat,
         timeFormat: VALID_TIME_FORMATS.has(src.timeFormat) ? src.timeFormat : DEFAULT_PREFS.timeFormat,
         showSeconds: typeof src.showSeconds === "boolean" ? src.showSeconds : DEFAULT_PREFS.showSeconds,
+        defaultChecksumAlgo: VALID_CHECKSUM_ALGOS.has(algo) ? algo : DEFAULT_PREFS.defaultChecksumAlgo,
     };
+}
+function getDefaultChecksumAlgo() {
+    return (state.prefs && state.prefs.defaultChecksumAlgo) || "sha256";
 }
 function loadPrefs() {
     try {
@@ -51,6 +71,19 @@ function savePrefs(prefs = state.prefs) {
 }
 let _hideTooltip, _onWsChanged, _onWsStatus, _onWsReconnect, _renderView, _renderHeader, _scheduleScroll, _updateScroll, _invalidatePreviewCaches, _closeAllDropdowns, _teardownCardPreviews, _openPreview, _onPrefsChanged, _openGetInfo, _refreshGetInfoTimestamps, _refreshDiffTimestamps, _bindDropdownKeyboard, _resetGetInfoState, _setDropdownOpen;
 const CHECK_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
+const COPY_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>';
+const REFRESH_ICON_SVG = '<svg class="ui-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 2.5v2.75h-2.75"/></svg>';
+function isChecksumEligibleEntry(entry) {
+    return Boolean(
+        entry
+        && !entry.is_dir
+        && !entry.broken
+        && !entry.escaped
+        && entry.kind !== "other"
+        && entry.size !== null
+        && entry.size !== undefined
+    );
+}
 
 const state = {
     info: { read_only: false, hostname: "", version: "" },
@@ -119,6 +152,8 @@ const state = {
     previewWrap: true,
     previewFullscreen: false,
     previewShaAlgo: "sha256",
+    previewDownloadFormat: "zip",
+    dirDownloadFormat: "zip",
     previewShaPath: "",
     previewShaRev: "",
     previewShaDigest: "",
@@ -147,6 +182,7 @@ try {
     }
     state.previewExifPinned = lsGet(STORAGE_EXIF_PIN) === "1";
     state.prefs = loadPrefs();
+    state.previewShaAlgo = getDefaultChecksumAlgo();
 } catch (_) {}
 
 // DOM elements (auto-mapped from static HTML [id] attributes to camelCase)
@@ -672,6 +708,24 @@ function flashButtonCopied(btn, { label = "\u2713 Copied", iconHtml = "", durati
         btnFeedbackMap.delete(btn);
     }, duration);
     btnFeedbackMap.set(btn, { html: baseHtml, disabled: baseDisabled, minWidth: baseMinW, measuredW, timer });
+}
+
+const btnPulseMap = new WeakMap();
+
+function pulseIconButton(btn, cls = "is-pulsing", duration = 420) {
+    if (!btn) return;
+    const prev = btnPulseMap.get(btn);
+    if (prev) {
+        clearTimeout(prev.timer);
+        btn.classList.remove(prev.cls);
+    }
+    void btn.offsetWidth;
+    btn.classList.add(cls);
+    const timer = setTimeout(() => {
+        btn.classList.remove(cls);
+        btnPulseMap.delete(btn);
+    }, duration);
+    btnPulseMap.set(btn, { cls, timer });
 }
 
 async function copyText(text, successMsg) {

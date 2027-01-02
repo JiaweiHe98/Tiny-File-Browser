@@ -96,7 +96,13 @@ if (el.pathEditForm && el.pathEditInput) {
     });
     el.pathEditInput.addEventListener("blur", () => exitPathEditMode());
 }
-el.refreshBtn.addEventListener("click", () => loadDirectory(state.currentPath, { preserveScroll: true }));
+el.refreshBtn.addEventListener("click", () => {
+    pulseIconButton(el.refreshBtn, "is-spinning", 460);
+    loadDirectory(state.currentPath, { preserveScroll: true });
+});
+if (el.downloadDirBtn) {
+    el.downloadDirBtn.addEventListener("click", () => pulseIconButton(el.downloadDirBtn, "is-pulsing", 320));
+}
 if (el.syncStatus) {
     el.syncStatus.addEventListener("click", () => {
         if (state.watchFreshness === "uncertain" || !el.syncStatus.classList.contains("live")) {
@@ -144,11 +150,24 @@ function syncPrefsModalControls() {
     if (el.prefsDatetimePreview) {
         el.prefsDatetimePreview.textContent = formatTimestamp(PREFS_SAMPLE_EPOCH, { fallback: "" });
     }
+    const defAlgo = getDefaultChecksumAlgo();
+    if (el.prefsChecksumDropdown) el.prefsChecksumDropdown.dataset.value = defAlgo;
+    if (el.prefsChecksumLabel) el.prefsChecksumLabel.textContent = checksumAlgoLabel(defAlgo);
+    if (el.prefsChecksumPanel) {
+        for (const opt of el.prefsChecksumPanel.querySelectorAll("[role='option']")) {
+            const active = opt.dataset.value === defAlgo;
+            opt.classList.toggle("is-selected", active);
+            opt.setAttribute("aria-selected", active ? "true" : "false");
+        }
+    }
 }
 
 function applyPrefsChange() {
     savePrefs(state.prefs);
     syncPrefsModalControls();
+    if (!el.previewDialog || !el.previewDialog.open || !el.previewShaBar || el.previewShaBar.hidden) {
+        syncPreviewShaAlgoUi(getDefaultChecksumAlgo());
+    }
     _renderView?.();
     _refreshDiffTimestamps?.();
     _refreshGetInfoTimestamps?.();
@@ -393,7 +412,7 @@ el.tableWrap.addEventListener("scroll", () => {
     scheduleScrollIndicatorUpdate();
 }, { passive: true });
 if (el.previewInfoBody) {
-    el.previewInfoBody.addEventListener("scroll", () => closeAllDropdowns(), { passive: true });
+    el.previewInfoBody.addEventListener("scroll", handlePreviewInfoBodyScroll, { passive: true });
 }
 window.addEventListener("resize", () => {
     hideNameTooltip();
@@ -401,6 +420,7 @@ window.addEventListener("resize", () => {
     if (!state.pathEditing && state.breadcrumbs.length) {
         fitBreadcrumbs();
     }
+    _syncPreviewShaBarOffset();
     syncResizableColumns();
     scheduleScrollIndicatorUpdate();
 });

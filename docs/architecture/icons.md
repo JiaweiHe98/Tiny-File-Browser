@@ -133,9 +133,12 @@ Every non-file UI icon across `src/tfb/static/index.html`, `src/tfb/static/js/co
 | Address / Action Row (`.header-row`) | `#copy-path-btn` | `0 0 16 16` / `1.5` | Overlapping dual rectangles (Copy) | `.header-row` (inside `#address-bar`) |
 | Address / Action Row (`.header-row`) | `#refresh-btn` | `0 0 16 16` / `1.65` | Circular single-arrow refresh | **Moved to `.header-row`** from `.title-row` |
 | Address / Action Row (`.header-row`) | `#view-list-btn` / `#view-card-btn` | `0 0 16 16` / `1.65` & `1.5` | 3 horizontal bars (List) / 2×2 rounded squares (Card) | `.header-row` (`#view-toggle`) |
+| Address / Action Row (`.header-row`) | `#download-dir-btn` + `#download-dir-more-btn` | `0 0 16 16` / `1.6` | Down arrow (`↓`) + archive format chevron (`ZIP`/`TAR.GZ`/`TAR`) | `.header-row` (neutral `.download-split-group`) |
 | Address / Action Row (`.header-row`) | `#prefs-btn` *(new in `v2.4.0`)* | `0 0 16 16` / `1.5` | **Closed toothed gear/cog with center hole** (distinct from Sun) | **Added to `.header-row`** |
 | Address / Action Row (`.header-row`) | `#help-btn` | `0 0 16 16` / `1.6` | Circle-question mark SVG (or crisp `?` glyph) | **Moved to `.header-row`** from `.title-row` |
-| Toolbar & Dropdowns | `.dropdown-chevron` | `0 0 12 12` / `1.6` | Down chevron (`⌄`) | Upload split, Conflict, Sort, Preferences, Checksum dropdowns |
+| Toolbar & Dropdowns | `.dropdown-chevron` | `0 0 12 12` / `1.6` | Down chevron (`⌄`) | Upload split, Download format splits, Conflict, Sort, Preferences, `#preview-sha-algo-dropdown` |
+| Modals (Preview / Get Info) | `#preview-wrap-btn`, `#preview-copy-btn`, `#preview-edit-btn`, `#preview-hex-btn`, `#preview-sha-btn`, `#preview-download-link` (+ `#preview-download-more-btn`), `#preview-delete-btn` | `0 0 16 16` / `1.5`–`1.6` | Wrap arrow / Copy rectangles / Pencil / Hex grid / Hash (`#`) / Neutral down arrow / Trash | `#preview-dialog .modal-actions` (`.icon-button.preview-action-icon`; `#preview-sha-btn` & `#preview-delete-btn` shared across both tabs) |
+| Modals (Preview / Get Info) | `#preview-sha-copy-btn`, `#info-refresh-btn`, `.info-copy-btn` | `0 0 16 16` / `1.5`–`1.65` | Copy rectangles / Circular refresh arrow | Floating `#preview-sha-bar` & Get Info metadata rows |
 | Modals (Preview / Diff) | `.icon-expand` / `.icon-collapse` | `0 0 16 16` / `1.6` | 4 outward corners / 4 inward corners | `#preview-fullscreen-btn`, `#diff-fullscreen-btn` |
 | Folder Picker Modal | `#picker-up-btn` / `#picker-edit-path-btn` | `0 0 16 16` / `1.65` & `1.5` | Up arrow (`↑`) / Pencil edit icon | Folder Picker path bar |
 | Upload Dock | `.upload-chevron` | `0 0 16 16` / `1.65` | Down chevron (`⌄`, rotates on collapse) | `#upload-collapse-btn` |

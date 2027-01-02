@@ -102,22 +102,9 @@ const infoState = {
     dirStatsCanceled: false,
     dirStatsReqId: 0,
     dirStatsController: null,
-    algo: "sha256",
-    checksumLoading: false,
-    checksumError: "",
-    checksumReqId: 0,
-    checksumDigest: "",
     previewLoaded: false,
     previewNoticeWasVisible: false,
-    autoChecksum: false,
 };
-
-function _clearInfoChecksumState() {
-    infoState.checksumReqId += 1;
-    infoState.checksumLoading = false;
-    infoState.checksumError = "";
-    infoState.checksumDigest = "";
-}
 
 function cancelDirStats({ silent = false } = {}) {
     const hadController = Boolean(infoState.dirStatsController);
@@ -138,7 +125,6 @@ function cancelDirStats({ silent = false } = {}) {
 function resetInfoState({ keepPreviewLoaded = false } = {}) {
     cancelDirStats({ silent: true });
     infoState.reqId += 1;
-    _clearInfoChecksumState();
     infoState.path = "";
     infoState.entry = null;
     infoState.stat = null;
@@ -147,13 +133,22 @@ function resetInfoState({ keepPreviewLoaded = false } = {}) {
     infoState.dirStats = null;
     infoState.dirStatsError = "";
     infoState.dirStatsCanceled = false;
-    infoState.algo = "sha256";
     if (!keepPreviewLoaded) {
         infoState.previewLoaded = false;
         infoState.previewNoticeWasVisible = false;
     }
-    infoState.autoChecksum = false;
     if (el.previewInfoBody) el.previewInfoBody.innerHTML = "";
+}
+
+function _playPreviewTabTransition(panel, dir) {
+    if (!panel) return;
+    for (const p of [el.previewBody, el.previewInfoBody]) {
+        if (p) p.classList.remove("tab-enter-left", "tab-enter-right");
+    }
+    const cls = dir === "right" ? "tab-enter-right" : "tab-enter-left";
+    void panel.offsetWidth;
+    panel.classList.add(cls);
+    panel.addEventListener("animationend", () => panel.classList.remove(cls), { once: true });
 }
 
 function _syncPreviewTabsUi() {
@@ -175,8 +170,9 @@ function _mountFilePreviewContent(entry, { startInHex = false, openExif = false 
     infoState.previewLoaded = true;
     const isKnownBin = KNOWN_BINARY_EXTS.has(entryExt(entry.name));
     state.previewIsBinary = entry.preview === null && (startInHex || isKnownBin);
-    el.previewDownloadLink.href = "/_tfb/download" + entry.href;
-    el.previewDownloadLink.textContent = "Download";
+    _syncPreviewDownloadLink(entry);
+    _syncPreviewShaAvailability(entry);
+    _syncPreviewDeleteBtn(entry);
     el.previewNotice.hidden = true;
     el.previewHeadBtn.hidden = true;
     el.previewTailBtn.hidden = true;
@@ -222,26 +218,26 @@ function switchPreviewTab(tab) {
     const entry = state.previewEntry;
     if (!entry) return;
     if (entry.is_dir && tab === "preview") return;
+    const prev = state.previewTab;
     const next = tab === "info" ? "info" : "preview";
     _closeAllDropdowns?.();
     if (next === "info") {
-        if (state.previewTab !== "info") {
+        if (prev !== "info") {
             infoState.previewNoticeWasVisible = Boolean(el.previewNotice && !el.previewNotice.hidden);
         }
-        hidePreviewShaBar();
         if (el.previewNotice) el.previewNotice.hidden = true;
-        if (el.previewDialog) el.previewDialog.classList.remove("has-exif-open");
     } else {
-        if (state.previewTab === "info" && infoState.previewNoticeWasVisible && el.previewNotice) {
+        if (prev === "info" && infoState.previewNoticeWasVisible && el.previewNotice) {
             el.previewNotice.hidden = false;
         }
         infoState.previewNoticeWasVisible = false;
-        if (infoState.previewLoaded && entry.preview === "image" && !hexState.active && state.previewExifOpen) {
-            if (el.previewDialog) el.previewDialog.classList.add("has-exif-open");
-        }
     }
     state.previewTab = next;
     _syncPreviewTabsUi();
+    _syncPreviewShaBarOffset();
+    if (prev !== next) {
+        _playPreviewTabTransition(next === "info" ? el.previewInfoBody : el.previewBody, next === "info" ? "right" : "left");
+    }
     if (next === "info") {
         if (infoState.path !== entry.path || (!infoState.stat && !infoState.loading)) {
             loadGetInfoStat(entry);
@@ -253,6 +249,19 @@ function switchPreviewTab(tab) {
     }
 }
 
+function _mkInfoCopyBtn(valToCopy, copyLabel) {
+    const btn = mkEl("button", "icon-button info-copy-btn");
+    btn.type = "button";
+    btn.innerHTML = COPY_ICON_SVG;
+    btn.title = `Copy ${copyLabel}`;
+    btn.setAttribute("aria-label", `Copy ${copyLabel}`);
+    btn.addEventListener("click", async () => {
+        const ok = await copyText(valToCopy, `${copyLabel} copied`);
+        if (ok) flashButtonCopied(btn, { iconHtml: CHECK_ICON_SVG, duration: 1500 });
+    });
+    return btn;
+}
+
 function _infoFormatCopyRow(dl, label, value, { copyValue = null, copyLabel = label } = {}) {
     if (value === null || value === undefined || value === "") return;
     const row = mkEl("div", "info-row");
@@ -260,60 +269,9 @@ function _infoFormatCopyRow(dl, label, value, { copyValue = null, copyLabel = la
     row.appendChild(mkEl("dd", "", String(value)));
     if (copyValue !== false) {
         const valToCopy = copyValue === null ? String(value) : String(copyValue);
-        const btn = mkEl("button", "button compact-btn info-copy-btn", "Copy");
-        btn.type = "button";
-        btn.setAttribute("aria-label", `Copy ${copyLabel}`);
-        btn.addEventListener("click", async () => {
-            const ok = await copyText(valToCopy, `${copyLabel} copied`);
-            if (ok) flashButtonCopied(btn, { label: "\u2713 Copied", duration: 1500 });
-        });
-        row.appendChild(btn);
+        row.appendChild(_mkInfoCopyBtn(valToCopy, copyLabel));
     }
     dl.appendChild(row);
-}
-
-async function calculateInfoChecksum(algo = infoState.algo, { autoCopy = false } = {}) {
-    const stat = infoState.stat;
-    if (!stat || stat.is_dir || stat.broken || stat.escaped || stat.kind === "other" || stat.size === null || stat.size === undefined) return;
-    const effAlgo = String(algo || "sha256").toLowerCase();
-    const label = checksumAlgoLabel(effAlgo);
-    infoState.algo = effAlgo;
-    const rev = stat.rev || (state.previewEntry && state.previewEntry.rev) || "";
-    const cached = getCachedChecksum(stat.path, rev, effAlgo);
-    if (cached && cached.digest) {
-        infoState.checksumLoading = false;
-        infoState.checksumError = "";
-        infoState.checksumDigest = cached.digest;
-        if (state.previewTab === "info") renderGetInfoBody();
-        if (autoCopy) {
-            await copyText(cached.digest, `${label} copied: ${cached.digest.slice(0, 16)}...`);
-        }
-        return;
-    }
-
-    const reqId = (infoState.checksumReqId += 1);
-    infoState.checksumLoading = true;
-    infoState.checksumError = "";
-    infoState.checksumDigest = "";
-    if (state.previewTab === "info") renderGetInfoBody();
-    try {
-        const qs = "/_tfb/api/checksum?path=" + encodeURIComponent(stat.path)
-            + (effAlgo === "sha256" ? "" : ("&algo=" + encodeURIComponent(effAlgo)));
-        const data = await apiGet(qs);
-        setCachedChecksum(stat.path, rev, effAlgo, data);
-        if (reqId !== infoState.checksumReqId || !infoState.stat || infoState.stat.path !== stat.path) return;
-        infoState.checksumLoading = false;
-        infoState.checksumDigest = data.digest || "";
-        if (state.previewTab === "info") renderGetInfoBody();
-        if (autoCopy && data.digest) {
-            await copyText(data.digest, `${label} copied: ${data.digest.slice(0, 16)}...`);
-        }
-    } catch (err) {
-        if (reqId !== infoState.checksumReqId || !infoState.stat || infoState.stat.path !== stat.path) return;
-        infoState.checksumLoading = false;
-        infoState.checksumError = formatApiError(err, `Failed to compute ${label}`);
-        if (state.previewTab === "info") renderGetInfoBody();
-    }
 }
 
 async function calculateDirStats() {
@@ -381,10 +339,16 @@ function renderGetInfoBody() {
     headMain.appendChild(mkEl("span", "tag-pill" + (stat.broken ? " danger" : (stat.escaped ? " warn" : "")), kindLabel));
     head.appendChild(headMain);
 
-    const refreshBtn = mkEl("button", "button compact-btn", "Refresh");
+    const refreshBtn = mkEl("button", "icon-button info-refresh-btn");
     refreshBtn.type = "button";
     refreshBtn.id = "info-refresh-btn";
-    refreshBtn.addEventListener("click", () => loadGetInfoStat(state.previewEntry || stat, { forceRefresh: true }));
+    refreshBtn.innerHTML = REFRESH_ICON_SVG;
+    refreshBtn.title = "Refresh info";
+    refreshBtn.setAttribute("aria-label", "Refresh info");
+    refreshBtn.addEventListener("click", () => {
+        pulseIconButton(refreshBtn, "is-spinning", 460);
+        loadGetInfoStat(state.previewEntry || stat, { forceRefresh: true });
+    });
     head.appendChild(refreshBtn);
     el.previewInfoBody.appendChild(head);
 
@@ -418,7 +382,7 @@ function renderGetInfoBody() {
         _infoFormatCopyRow(dl, "Permissions", modeText, { copyValue: stat.mode_octal || modeText });
     }
     if (stat.owner || stat.group) {
-        const og = [stat.owner || "—", stat.group || "—"].join(" : ");
+        const og = [stat.owner || "\u2014", stat.group || "\u2014"].join(" : ");
         _infoFormatCopyRow(dl, "Owner / Group", og);
     }
     if (stat.nlink !== null && stat.nlink !== undefined) {
@@ -440,109 +404,6 @@ function renderGetInfoBody() {
     _infoFormatCopyRow(tsDl, "Accessed", fmtTs(stat.atime));
     tsSec.appendChild(tsDl);
     el.previewInfoBody.appendChild(tsSec);
-
-    // On-demand Checksum for accessible regular files
-    if (!stat.is_dir && !stat.broken && !stat.escaped && stat.kind !== "other" && stat.size !== null && stat.size !== undefined) {
-        const chkSec = mkEl("section", "info-section");
-        chkSec.appendChild(mkEl("h3", "info-section-title", "Checksum"));
-        const chkDl = mkEl("dl", "info-dl");
-        const ctrlRow = mkEl("div", "info-row info-checksum-controls-row");
-        ctrlRow.appendChild(mkEl("dt", "", "Algorithm"));
-        const controls = mkEl("dd", "info-checksum-controls-cell");
-
-        const dd = mkEl("div", "tfb-dropdown");
-        dd.id = "info-checksum-algo-dropdown";
-        dd.dataset.value = infoState.algo;
-        const trig = mkEl("button", "dropdown-trigger compact-btn");
-        trig.id = "info-checksum-algo-trigger";
-        trig.type = "button";
-        trig.setAttribute("aria-haspopup", "listbox");
-        trig.setAttribute("aria-expanded", "false");
-        trig.title = "Select checksum algorithm";
-        const valSpan = mkEl("span", "dropdown-value", checksumAlgoLabel(infoState.algo));
-        valSpan.id = "info-checksum-algo-label";
-        trig.appendChild(valSpan);
-        trig.insertAdjacentHTML(
-            "beforeend",
-            '<svg class="dropdown-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-        );
-        const panel = mkEl("div", "dropdown-panel");
-        panel.id = "info-checksum-algo-panel";
-        panel.setAttribute("role", "listbox");
-        panel.setAttribute("aria-label", "Checksum algorithm");
-        panel.hidden = true;
-        for (const [algoKey, algoLbl] of CHECKSUM_ALGOS) {
-            const opt = mkEl("button", "menu-item" + (algoKey === infoState.algo ? " is-selected" : ""));
-            opt.type = "button";
-            opt.setAttribute("role", "option");
-            opt.dataset.value = algoKey;
-            opt.setAttribute("aria-selected", algoKey === infoState.algo ? "true" : "false");
-            opt.appendChild(mkEl("span", "", algoLbl));
-            const chk = mkEl("span", "menu-check", "\u2713");
-            chk.setAttribute("aria-hidden", "true");
-            opt.appendChild(chk);
-            panel.appendChild(opt);
-        }
-        trig.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            const willOpen = panel.hidden;
-            _closeAllDropdowns?.(willOpen ? panel : null);
-            _setDropdownOpen?.(trig, panel, willOpen);
-        });
-        panel.addEventListener("click", (ev) => {
-            const opt = ev.target.closest("[role='option']");
-            if (!opt) return;
-            const nextAlgo = opt.dataset.value;
-            infoState.algo = nextAlgo;
-            _setDropdownOpen?.(trig, panel, false);
-            const rev = stat.rev || "";
-            const hit = getCachedChecksum(stat.path, rev, nextAlgo);
-            infoState.checksumError = "";
-            infoState.checksumDigest = hit ? hit.digest : "";
-            renderGetInfoBody();
-        });
-        _bindDropdownKeyboard?.(trig, panel);
-        dd.append(trig, panel);
-        controls.appendChild(dd);
-
-        const calcBtn = mkEl("button", "button compact-btn primary", infoState.checksumLoading ? "Hashing..." : (infoState.checksumDigest ? "Recalculate" : "Calculate"));
-        calcBtn.type = "button";
-        calcBtn.id = "info-checksum-calc-btn";
-        calcBtn.disabled = infoState.checksumLoading;
-        calcBtn.addEventListener("click", () => calculateInfoChecksum(infoState.algo, { autoCopy: false }));
-        controls.appendChild(calcBtn);
-        ctrlRow.appendChild(controls);
-        chkDl.appendChild(ctrlRow);
-
-        const rev = stat.rev || "";
-        const cached = infoState.checksumDigest ? { digest: infoState.checksumDigest } : getCachedChecksum(stat.path, rev, infoState.algo);
-        const digestText = (cached && cached.digest) || "";
-        if (!infoState.checksumError && digestText) {
-            const resRow = mkEl("div", "info-row");
-            resRow.id = "info-checksum-result";
-            resRow.appendChild(mkEl("dt", "", checksumAlgoLabel(infoState.algo)));
-            const valDd = mkEl("dd", "");
-            const code = mkEl("code", "info-checksum-digest", digestText);
-            code.id = "info-checksum-value";
-            valDd.appendChild(code);
-            resRow.appendChild(valDd);
-            const cpBtn = mkEl("button", "button compact-btn info-copy-btn", "Copy");
-            cpBtn.type = "button";
-            cpBtn.id = "info-checksum-copy-btn";
-            cpBtn.setAttribute("aria-label", `Copy ${checksumAlgoLabel(infoState.algo)}`);
-            cpBtn.addEventListener("click", async () => {
-                const ok = await copyText(digestText, `${checksumAlgoLabel(infoState.algo)} copied`);
-                if (ok) flashButtonCopied(cpBtn, { label: "\u2713 Copied", duration: 1500 });
-            });
-            resRow.appendChild(cpBtn);
-            chkDl.appendChild(resRow);
-        }
-        chkSec.appendChild(chkDl);
-        if (infoState.checksumError) {
-            chkSec.appendChild(mkEl("div", "info-partial-note", infoState.checksumError));
-        }
-        el.previewInfoBody.appendChild(chkSec);
-    }
 
     // On-demand cancellable Folder Statistics for directories
     if (stat.is_dir && !stat.broken && !stat.escaped) {
@@ -584,13 +445,7 @@ function renderGetInfoBody() {
                 const vRow = mkEl("div", "info-stat-val-row");
                 vRow.appendChild(mkEl("span", "info-stat-val", value));
                 if (copyVal !== null) {
-                    const cBtn = mkEl("button", "button compact-btn info-copy-btn", "Copy");
-                    cBtn.type = "button";
-                    cBtn.addEventListener("click", async () => {
-                        const ok = await copyText(String(copyVal), `${label} copied`);
-                        if (ok) flashButtonCopied(cBtn, { label: "\u2713 Copied", duration: 1500 });
-                    });
-                    vRow.appendChild(cBtn);
+                    vRow.appendChild(_mkInfoCopyBtn(String(copyVal), label));
                 }
                 card.appendChild(vRow);
                 return card;
@@ -615,26 +470,51 @@ async function loadGetInfoStat(entry, { forceRefresh = false } = {}) {
     if (!entry) return;
     const reqId = (infoState.reqId += 1);
     const prevRev = infoState.stat ? infoState.stat.rev : "";
+    const shaBarWasOpen = Boolean(el.previewShaBar && !el.previewShaBar.hidden);
     infoState.path = entry.path;
     infoState.entry = entry;
-    infoState.loading = true;
     infoState.error = "";
+    const showLoader = !forceRefresh || !infoState.stat;
+    if (showLoader) {
+        infoState.loading = true;
+    }
     if (forceRefresh) {
         clearCachedChecksums(entry.path);
-        _clearInfoChecksumState();
         infoState.dirStats = null;
         infoState.dirStatsError = "";
         infoState.dirStatsCanceled = false;
     }
-    if (state.previewTab === "info") renderGetInfoBody();
+    if (showLoader && state.previewTab === "info") renderGetInfoBody();
     try {
         const data = await apiGet("/_tfb/api/entry-info?path=" + encodeURIComponent(entry.path));
         if (reqId !== infoState.reqId || !state.previewEntry || state.previewEntry.path !== entry.path) return;
         infoState.loading = false;
         infoState.stat = data;
-        if (prevRev && data.rev && prevRev !== data.rev) {
+        const revChanged = Boolean(prevRev && data.rev && prevRev !== data.rev);
+        if (revChanged) {
             clearCachedChecksums(entry.path);
-            _clearInfoChecksumState();
+        }
+        if (state.previewRev && data.rev && _parseFileRev(state.previewRev).base !== _parseFileRev(data.rev).base) {
+            clearCachedChecksums(entry.path);
+            state.previewRev = "";
+        }
+        if (state.previewEntry && state.previewEntry.path === entry.path) {
+            state.previewEntry = {
+                ...state.previewEntry,
+                rev: data.rev || state.previewEntry.rev,
+                size: data.size,
+                size_human: data.size_human,
+                kind: data.kind,
+                broken: Boolean(data.broken),
+                escaped: Boolean(data.escaped),
+            };
+        }
+        _syncPreviewShaAvailability(data);
+        _syncPreviewDeleteBtn(data);
+        if (isChecksumEligibleEntry(data) && shaBarWasOpen && (forceRefresh || revChanged) && el.previewShaBar && !el.previewShaBar.hidden) {
+            openPreviewShaBar(state.previewEntry);
+        } else if (!shaBarWasOpen && (forceRefresh || revChanged)) {
+            state.previewShaDigest = "";
         }
         el.previewTitle.textContent = data.name || entry.name || "/";
         el.previewTitle.title = data.name || entry.name || "/";
@@ -643,10 +523,9 @@ async function loadGetInfoStat(entry, { forceRefresh = false } = {}) {
             : [data.size_human || "", data.mime || ""].filter(Boolean).join(" \u00b7 ");
         el.previewMeta.textContent = metaText;
         el.previewMeta.title = metaText;
-        if (state.previewTab === "info") renderGetInfoBody();
-        if (infoState.autoChecksum && !data.is_dir && !data.broken && !data.escaped && data.kind !== "other" && data.size !== null && data.size !== undefined) {
-            infoState.autoChecksum = false;
-            calculateInfoChecksum(infoState.algo, { autoCopy: false });
+        if (state.previewTab === "info") {
+            renderGetInfoBody();
+            if (forceRefresh) pulseIconButton(document.getElementById("info-refresh-btn"), "is-spinning", 460);
         }
     } catch (err) {
         if (reqId !== infoState.reqId || !state.previewEntry || state.previewEntry.path !== entry.path) return;
@@ -693,18 +572,23 @@ function _resetPreviewChrome() {
     state.previewQueuedSave = null;
     _setEditorPhase("viewing");
     state.previewMode = "text";
-    state.previewShaAlgo = "sha256";
+    const defAlgo = getDefaultChecksumAlgo();
+    state.previewShaAlgo = defAlgo;
+    state.previewDownloadFormat = "zip";
     state.previewShaPath = "";
     state.previewShaRev = "";
     state.previewShaDigest = "";
-    syncPreviewShaAlgoUi("sha256");
+    syncPreviewShaAlgoUi(defAlgo);
     state.previewExifPath = "";
     state.previewExifData = null;
     state.previewExifOpen = false;
     el.previewDialog.classList.remove("has-exif-open");
     el.previewDialog.classList.remove("is-info-tab");
     el.previewEditBtn.disabled = false;
-    el.previewEditBtn.textContent = "Edit";
+    el.previewEditBtn.classList.remove("is-busy");
+    el.previewEditBtn.setAttribute("aria-busy", "false");
+    el.previewEditBtn.title = "Edit file";
+    el.previewEditBtn.setAttribute("aria-label", "Edit file");
     el.previewSaveBtn.disabled = false;
     if (el.previewTabs) el.previewTabs.hidden = true;
     if (el.previewTabPreview) el.previewTabPreview.hidden = false;
@@ -714,14 +598,11 @@ function _resetPreviewChrome() {
         el.previewCancelEditBtn.disabled = false;
     }
     if (el.previewHexBtn) el.previewHexBtn.hidden = true;
+    if (el.previewDeleteBtn) el.previewDeleteBtn.hidden = true;
     hidePreviewShaBar();
+    if (el.previewShaBtn) el.previewShaBtn.hidden = true;
     _closeAllDropdowns?.();
     _syncPreviewTabsUi();
-    resetButtonFeedback(el.previewShaBtn);
-    if (el.previewShaBtn) {
-        el.previewShaBtn.disabled = false;
-        el.previewShaBtn.textContent = "Checksum";
-    }
     resetButtonFeedback(el.previewCopyBtn);
     resetButtonFeedback(el.previewShaCopyBtn);
 }
@@ -808,12 +689,11 @@ async function openPreview(entry, { startInHex = false, openExif = false } = {})
     await _mountFilePreviewContent(entry, { startInHex, openExif });
 }
 
-function openGetInfo(entry, { autoChecksum = false } = {}) {
+function openGetInfo(entry) {
     if (!entry) return;
     state.previewEntry = entry;
     _resetPreviewChrome();
     infoState.previewLoaded = false;
-    infoState.autoChecksum = Boolean(autoChecksum && !entry.is_dir);
 
     el.previewTitle.textContent = entry.name || "/";
     el.previewTitle.title = entry.name || "/";
@@ -822,10 +702,9 @@ function openGetInfo(entry, { autoChecksum = false } = {}) {
         : [entry.size_human, entry.mime].filter(Boolean).join(" \u00b7 ");
     el.previewMeta.textContent = metaText;
     el.previewMeta.title = metaText;
-    el.previewDownloadLink.href = entry.is_dir
-        ? ("/_tfb/archive" + entry.href + "?format=zip")
-        : ("/_tfb/download" + entry.href);
-    el.previewDownloadLink.textContent = entry.is_dir ? "Download ZIP" : "Download";
+    _syncPreviewDownloadLink(entry);
+    _syncPreviewShaAvailability(entry);
+    _syncPreviewDeleteBtn(entry);
     if (el.previewTabs) el.previewTabs.hidden = false;
     if (el.previewTabPreview) el.previewTabPreview.hidden = Boolean(entry.is_dir);
     state.previewTab = "info";
@@ -896,7 +775,14 @@ async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = 
             return true;
         }
         state.previewIsBinary = false;
-        state.previewRev = data.rev || entry.rev || "";
+        const nextPreviewRev = data.rev || entry.rev || "";
+        if (entry.rev && nextPreviewRev && (
+            _parseFileRev(entry.rev).base !== _parseFileRev(nextPreviewRev).base
+            || !_revContentCompatible(entry.rev, nextPreviewRev)
+        )) {
+            clearCachedChecksums(entry.path);
+        }
+        state.previewRev = nextPreviewRev;
         state.previewEol = data.eol || "None";
         state.previewBom = Boolean(data.bom);
         state.previewTruncated = Boolean(data.truncated);
@@ -908,7 +794,10 @@ async function loadTextPreview(entry, tail, { preserveEditorOnError = false } = 
         el.previewWrapBtn.hidden = false;
         el.previewCopyBtn.hidden = false;
         el.previewEditBtn.disabled = false;
-        el.previewEditBtn.textContent = "Edit";
+        el.previewEditBtn.classList.remove("is-busy");
+        el.previewEditBtn.setAttribute("aria-busy", "false");
+        el.previewEditBtn.title = "Edit file";
+        el.previewEditBtn.setAttribute("aria-label", "Edit file");
         el.previewEditBtn.hidden = !(state.previewEditable || state.previewCanLoadFullEdit);
         if (el.previewCancelEditBtn) el.previewCancelEditBtn.hidden = true;
         el.previewSaveBtn.hidden = true;
@@ -942,7 +831,10 @@ async function enterEditMode() {
         const sessionId = state.previewSessionId;
         const viewReqId = (state.previewViewReqId += 1);
         el.previewEditBtn.disabled = true;
-        el.previewEditBtn.textContent = "Loading...";
+        el.previewEditBtn.classList.add("is-busy");
+        el.previewEditBtn.setAttribute("aria-busy", "true");
+        el.previewEditBtn.title = "Loading full file...";
+        el.previewEditBtn.setAttribute("aria-label", "Loading full file");
         try {
             const data = await apiGet("/_tfb/api/text?path=" + encodeURIComponent(entry.path) + "&mode=edit");
             if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
@@ -957,14 +849,20 @@ async function enterEditMode() {
             state.previewRawText = normalizeEditorText(data.content);
             el.previewNotice.hidden = true;
             el.previewEditBtn.disabled = false;
-            el.previewEditBtn.textContent = "Edit";
+            el.previewEditBtn.classList.remove("is-busy");
+            el.previewEditBtn.setAttribute("aria-busy", "false");
+            el.previewEditBtn.title = "Edit file";
+            el.previewEditBtn.setAttribute("aria-label", "Edit file");
             state.editorDraftEpoch += 1;
             _setEditorPhase("editing");
             renderTextPreviewContent();
         } catch (err) {
             if (sessionId !== state.previewSessionId || viewReqId !== state.previewViewReqId) return;
             el.previewEditBtn.disabled = false;
-            el.previewEditBtn.textContent = "Edit";
+            el.previewEditBtn.classList.remove("is-busy");
+            el.previewEditBtn.setAttribute("aria-busy", "false");
+            el.previewEditBtn.title = "Edit file";
+            el.previewEditBtn.setAttribute("aria-label", "Edit file");
             el.previewNotice.hidden = false;
             el.previewNotice.textContent = formatApiError(err, "Failed to load full file for edit");
             toast(formatApiError(err, "Failed to load full file for edit"), "error");
@@ -979,8 +877,14 @@ async function enterEditMode() {
 }
 
 function renderTextPreviewContent() {
-    el.previewWrapBtn.textContent = state.previewWrap ? "Wrap: On" : "Wrap: Off";
+    const wrapText = state.previewWrap ? "Wrap: On" : "Wrap: Off";
+    const wrapSr = el.previewWrapBtn.querySelector(".sr-only");
+    if (wrapSr) wrapSr.textContent = wrapText;
     el.previewWrapBtn.classList.toggle("active", state.previewWrap);
+    el.previewWrapBtn.setAttribute("aria-pressed", state.previewWrap ? "true" : "false");
+    el.previewWrapBtn.setAttribute("aria-label", wrapText);
+    el.previewWrapBtn.title = state.previewWrap ? "Line wrap: On (click to disable)" : "Line wrap: Off (click to enable)";
+    _syncPreviewDeleteBtn(state.previewEntry);
     el.previewBody.innerHTML = "";
     if (isEditorActive()) {
         state.previewEditBaseline = state.previewRawText;
@@ -1148,14 +1052,14 @@ async function saveTextPreview({ exitAfterSave = true, breakHardLinks = false, i
             }
             previewShaReqId += 1;
             clearCachedChecksums(entry.path);
-            state.previewShaAlgo = "sha256";
+            const defAlgo = getDefaultChecksumAlgo();
+            state.previewShaAlgo = defAlgo;
             state.previewShaPath = "";
             state.previewShaRev = "";
             state.previewShaDigest = "";
-            syncPreviewShaAlgoUi("sha256");
+            syncPreviewShaAlgoUi(defAlgo);
             _closeAllDropdowns?.();
             hidePreviewShaBar();
-            resetButtonFeedback(el.previewShaBtn);
             resetInfoState({ keepPreviewLoaded: true });
 
             const liveTa = document.getElementById("preview-editor-textarea");
@@ -1338,7 +1242,7 @@ el.previewWrapBtn.addEventListener("click", () => {
 });
 el.previewCopyBtn.addEventListener("click", async () => {
     const ok = await copyText(state.previewRawText, "Copied preview content");
-    if (ok) flashButtonCopied(el.previewCopyBtn);
+    if (ok) flashButtonCopied(el.previewCopyBtn, { iconHtml: CHECK_ICON_SVG, duration: 1600 });
 });
 el.previewEditBtn.addEventListener("click", () => { enterEditMode(); });
 if (el.previewCancelEditBtn) {
@@ -1363,13 +1267,36 @@ if (el.previewHexBtn) {
 }
 el.previewShaBtn.addEventListener("click", () => {
     _closeAllDropdowns?.();
-    if (state.previewEntry) showChecksum(state.previewEntry, { fromPreview: true, triggerBtn: el.previewShaBtn });
+    if (!state.previewEntry || !isChecksumEligibleEntry(state.previewEntry)) return;
+    if (el.previewShaBar && !el.previewShaBar.hidden) {
+        hidePreviewShaBar();
+    } else {
+        openPreviewShaBar(state.previewEntry);
+    }
 });
-el.previewShaCopyBtn.addEventListener("click", async () => {
-    if (!state.previewShaDigest) return;
-    const ok = await copyText(state.previewShaDigest, `${checksumAlgoLabel(state.previewShaAlgo)} copied`);
-    if (ok) flashButtonCopied(el.previewShaCopyBtn);
+el.previewShaCopyBtn.addEventListener("click", () => {
+    if (!state.previewEntry || !isChecksumEligibleEntry(state.previewEntry)) return;
+    showChecksum(state.previewEntry, {
+        fromPreview: true,
+        algo: state.previewShaAlgo || getDefaultChecksumAlgo(),
+        autoCopy: true,
+        flashBtn: el.previewShaCopyBtn,
+    });
 });
+if (el.previewDeleteBtn) {
+    el.previewDeleteBtn.addEventListener("click", async () => {
+        const entry = state.previewEntry;
+        if (!entry || state.info.read_only || !entry.path || entry.path === "/" || isEditorActive()) return;
+        const targetPath = entry.path;
+        const deleted = await deleteEntries([targetPath], entry);
+        if (deleted && state.previewEntry && state.previewEntry.path === targetPath) {
+            closePreview();
+        }
+    });
+}
+if (el.previewDownloadLink) {
+    el.previewDownloadLink.addEventListener("click", () => pulseIconButton(el.previewDownloadLink, "is-pulsing", 320));
+}
 el.previewShaCloseBtn.addEventListener("click", hidePreviewShaBar);
 if (el.previewTabPreview) {
     el.previewTabPreview.addEventListener("click", () => switchPreviewTab("preview"));

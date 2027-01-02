@@ -27,7 +27,13 @@ function _syncHexBtn() {
     el.previewHexBtn.classList.toggle("active", hexState.active);
     el.previewHexBtn.setAttribute("aria-pressed", hexState.active ? "true" : "false");
     const isImg = state.previewEntry && state.previewEntry.preview === "image";
-    el.previewHexBtn.textContent = hexState.active ? (isImg ? "Image" : (state.previewIsBinary ? "Summary" : "Text")) : "Hex";
+    const backLabel = isImg ? "Image" : (state.previewIsBinary ? "Summary" : "Text");
+    const srText = hexState.active ? backLabel : "Hex";
+    const tip = hexState.active ? `Return to ${backLabel} view` : "Inspect in Hex viewer";
+    const sr = el.previewHexBtn.querySelector(".sr-only");
+    if (sr) sr.textContent = srText;
+    el.previewHexBtn.title = tip;
+    el.previewHexBtn.setAttribute("aria-label", tip);
 }
 
 
