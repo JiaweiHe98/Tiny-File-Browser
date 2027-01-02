@@ -380,6 +380,7 @@ h1 {
     align-items: stretch;
 }
 .button.upload-main-button {
+    padding: 6px 16px;
     border-radius: 8px 0 0 8px;
     border-right: 0;
 }
@@ -404,6 +405,10 @@ h1 {
     border-color: var(--accent-hover);
 }
 :root[data-theme="dark"] .upload-more-trigger { color: #0c1926; }
+#upload-more-panel .menu-item {
+    padding: 6px 8px;
+    justify-content: center;
+}
 
 #conflict-dropdown.is-overwrite .dropdown-trigger {
     border-color: var(--warn);
@@ -412,8 +417,9 @@ h1 {
 #conflict-dropdown.is-overwrite .dropdown-value {
     color: var(--warn);
 }
-#conflict-panel {
-    max-width: calc(100vw - 24px);
+#conflict-panel .menu-item {
+    padding: 6px 8px;
+    gap: 6px;
 }
 
 @keyframes bulkBarIn {

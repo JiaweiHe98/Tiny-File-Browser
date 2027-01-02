@@ -59,6 +59,10 @@ table {
     border-collapse: collapse;
     table-layout: fixed;
 }
+.file-table {
+    border-collapse: separate;
+    border-spacing: 0;
+}
 th, td {
     padding: 9px 10px;
     border-bottom: 1px solid var(--line);
@@ -145,11 +149,11 @@ tbody tr:hover,
 tbody tr.menu-open { background: var(--surface-soft); }
 tbody tr.focused {
     background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
-    box-shadow: inset 3px 0 0 var(--accent);
 }
 tbody tr.selected,
 tbody tr.selected.menu-open { background: var(--accent-soft); }
-tbody tr.selected.focused { box-shadow: inset 3px 0 0 var(--accent); }
+tbody tr.focused > td:first-child,
+tbody tr.selected.focused > td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 #table-shell.has-selection tbody tr[data-path],
 #table-shell.has-selection .folder-card,
 #table-shell.has-selection .file-card { cursor: pointer; }
