@@ -271,12 +271,30 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
             self.assertFalse(info_f["broken"])
             self.assertFalse(info_f["escaped"])
             self.assertEqual(info_f["size"], 5)
+            self.assertTrue(info_f["mime"])
+            self.assertEqual(info_f["preview"], "text")
 
             dir_link = root / "link_a"
             dir_link.symlink_to(root / "a")
             info_d = BUNDLE.inspect_entry(root, dir_link)
             self.assertTrue(info_d["is_dir"])
             self.assertIsNone(info_d["size"])
+
+            # Direct POSIX FIFO and symlink to FIFO must omit size, mime, and preview
+            pipe = root / "pipe.fifo"
+            os.mkfifo(pipe)
+            info_pipe = BUNDLE.inspect_entry(root, pipe)
+            self.assertEqual(info_pipe["kind"], "other")
+            self.assertIsNone(info_pipe["size"])
+            self.assertEqual(info_pipe["mime"], "")
+            self.assertIsNone(info_pipe["preview"])
+            pipe_link = root / "link_pipe.txt"
+            pipe_link.symlink_to(pipe)
+            info_pl = BUNDLE.inspect_entry(root, pipe_link)
+            self.assertEqual(info_pl["kind"], "symlink")
+            self.assertIsNone(info_pl["size"])
+            self.assertEqual(info_pl["mime"], "")
+            self.assertIsNone(info_pl["preview"])
 
             # Outside symlink with follow_symlinks=True vs False
             outside = Path(outside_tmp).resolve() / "ext.txt"
@@ -1173,13 +1191,26 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                     finally:
                         conn.close()
 
-                st_s, d_s = _get_json("/_tfb/api/stat?path=/hello.txt")
+                def _get_status(path: str) -> int:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("GET", path)
+                        r = conn.getresponse()
+                        r.read()
+                        return r.status
+                    finally:
+                        conn.close()
+
+                st_s, d_s = _get_json("/_tfb/api/entry-info?path=/hello.txt")
                 self.assertEqual(st_s, 200)
                 self.assertEqual((d_s["ok"], d_s["kind"], d_s["size"]), (True, "file", len(b"wave2-parity-content\n")))
 
-                st_ds, d_ds = _get_json("/_tfb/api/dir-stats?path=/sub")
+                st_ds, d_ds = _get_json("/_tfb/api/directory-summary?path=/sub")
                 self.assertEqual(st_ds, 200)
                 self.assertEqual((d_ds["total_bytes"], d_ds["file_count"], d_ds["partial"]), (6, 1, False))
+
+                for legacy_url in ("/_tfb/api/stat?path=/hello.txt", "/_tfb/api/dir-stats?path=/sub"):
+                    self.assertEqual(_get_status(legacy_url), 404, legacy_url)
 
                 st_ck, d_ck = _get_json("/_tfb/api/checksum?path=/hello.txt&algo=blake2b")
                 self.assertEqual(st_ck, 200)
@@ -1206,6 +1237,7 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
         index_html = (REPO_ROOT / "src" / "tfb" / "static" / "index.html").read_text(encoding="utf-8")
         tokens_css = (REPO_ROOT / "src" / "tfb" / "static" / "css" / "tokens-base.css").read_text(encoding="utf-8")
         view_table_css = (REPO_ROOT / "src" / "tfb" / "static" / "css" / "view-table.css").read_text(encoding="utf-8")
+        diff_modal_css = (REPO_ROOT / "src" / "tfb" / "static" / "css" / "diff-modal.css").read_text(encoding="utf-8")
         core_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "core.js").read_text(encoding="utf-8")
         state_js = (REPO_ROOT / "src" / "tfb" / "static" / "js" / "state-selection.js").read_text(encoding="utf-8")
 
@@ -1229,9 +1261,25 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
                 'id="preview-tab-info"',
                 'id="preview-info-body"',
                 'id="preview-sha-algo-dropdown"',
+                'id="row-submenu"',
+                'id="preview-sha-dropdown"',
+                'id="preview-sha-more-btn"',
+                'id="preview-sha-menu"',
+                "@keyframes dropdownInUp",
+                ".dropdown-panel.is-dropup",
+                ".is-align-right",
+                ".is-align-left",
+                ".dropdown-panel[hidden] .menu-item",
+                "api/entry-info",
+                "api/directory-summary",
             ):
                 self.assertIn(needed, src_txt, f"{label} missing {needed!r}")
+            for old_route in ("/_tfb/api/stat", "/_tfb/api/dir-stats"):
+                self.assertNotIn(old_route, src_txt, f"{label} retains removed route {old_route!r}")
 
+        reduced_block = diff_modal_css.split("@media (prefers-reduced-motion: reduce)", 1)[1]
+        self.assertIn(".dropdown-panel.is-dropup", reduced_block)
+        self.assertIn(".dropdown-panel", reduced_block)
         self.assertIn("--icon-font: #6d28d9", tokens_css)
         self.assertIn("--icon-font: #c4b5fd", tokens_css)
         self.assertIn(".is-font", view_table_css)

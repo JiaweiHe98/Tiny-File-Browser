@@ -1147,14 +1147,37 @@ class E2ECoreLayoutTests(E2EBaseCase):
             "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #preview-sha-algo-panel",
         )
 
-        # 3. #preview-dialog Get Info checksum dropdown trigger + Escape
+        # 3. #preview-dialog header checksum split-button menu + Escape
+        page.wait_for_selector("#preview-sha-more-btn")
+        page.click("#preview-sha-more-btn")
+        page.wait_for_selector("#preview-sha-menu:not([hidden])")
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('preview-sha-menu').hidden"))
+        self.assertTrue(
+            page.evaluate("() => document.getElementById('preview-dialog').open"),
+            "Escape closed #preview-dialog instead of only closing open #preview-sha-menu",
+        )
+
+        # 4. #preview-dialog Get Info checksum dropdown trigger + Escape (repro for DEF-v2.4.0-06)
         page.click("#preview-tab-info")
         page.wait_for_selector("#info-checksum-algo-trigger")
         page.click("#info-checksum-algo-trigger")
         page.wait_for_selector("#info-checksum-algo-panel:not([hidden])")
+        self._wait_raf(page, 3)
+        panel_still_open = page.evaluate(
+            "() => { const p = document.getElementById('info-checksum-algo-panel'); return Boolean(p && !p.hidden); }"
+        )
+        self.assertTrue(
+            panel_still_open,
+            "DEF-v2.4.0-06: #info-checksum-algo-panel closed immediately after click due to #preview-info-body scroll listener",
+        )
         page.keyboard.press("Escape")
         self._wait_raf(page, 2)
-        self.assertTrue(page.evaluate("() => document.getElementById('info-checksum-algo-panel').hidden"))
+        self.assertTrue(
+            page.evaluate("() => { const p = document.getElementById('info-checksum-algo-panel'); return p ? p.hidden : null; }"),
+            "DEF-v2.4.0-04/06: #info-checksum-algo-panel missing after Escape (#preview-dialog likely closed)",
+        )
         self.assertTrue(
             page.evaluate("() => document.getElementById('preview-dialog').open"),
             "DEF-v2.4.0-04: Escape closed #preview-dialog instead of only closing open #info-checksum-algo-panel",

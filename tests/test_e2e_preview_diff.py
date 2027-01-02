@@ -3686,19 +3686,22 @@ class E2EPreviewDiffTests(E2EBaseCase):
 
         chk_requests: list[str] = []
         ds_requests: list[str] = []
+        legacy_requests: list[str] = []
         page.on("request", lambda req: (
             chk_requests.append(req.url) if "/_tfb/api/checksum" in req.url else None,
-            ds_requests.append(req.url) if "/_tfb/api/dir-stats" in req.url else None,
+            ds_requests.append(req.url) if "/_tfb/api/directory-summary" in req.url else None,
+            legacy_requests.append(req.url) if ("/_tfb/api/stat" in req.url or "/_tfb/api/dir-stats" in req.url) else None,
         ))
 
         page.goto(proxy.base_url + "/", wait_until="networkidle")
         self._wait_ready(page)
 
-        # 1. Preview #preview-sha-bar (#44): 0px shift + multi-algo + (path, rev, algo) cache
+        # 1. Preview #preview-sha-bar (#44): Checksum split-button + 0px shift + multi-algo + (path, rev, algo) cache
         page.dblclick('tr[data-path="/hello.txt"]')
         page.wait_for_selector("#preview-dialog[open]")
         page.wait_for_selector("#preview-body pre, #preview-body code")
         self._wait_raf(page, 2)
+        self.assertEqual((page.locator("#preview-sha-btn").text_content() or "").strip(), "Checksum")
         body_rect_before = page.evaluate(
             "() => { const r = document.getElementById('preview-body').getBoundingClientRect(); return { y: r.y, h: r.height }; }"
         )
@@ -3746,30 +3749,49 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.click("#preview-close-btn")
         page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
-        # 2. Context menu labels & Checksum action opens Get Info tab with auto SHA-256
+        # 2. Context menu labels & Checksum flyout submenu copies directly without opening Get Info (2nd submenu click hits cache)
+        chk_before_sub = len(chk_requests)
         page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
         page.wait_for_selector("#row-menu:not([hidden])")
         menu_texts = page.evaluate(
-            "() => Array.from(document.querySelectorAll('#row-menu button, #row-menu a')).map(el => el.textContent.trim())"
+            "() => Array.from(document.querySelectorAll('#row-menu > button, #row-menu > a')).map(el => el.textContent.trim())"
         )
         self.assertIn("Checksum", menu_texts)
         self.assertIn("Get Info", menu_texts)
         self.assertNotIn("SHA-256 checksum", menu_texts)
+        self.assertEqual(menu_texts.index("Checksum"), menu_texts.index("Get Info") + 1)
 
-        page.locator('#row-menu button:has-text("Checksum")').click()
-        page.wait_for_selector("#preview-dialog[open].is-info-tab")
-        page.wait_for_function("(exp) => document.getElementById('info-checksum-value')?.textContent === exp", arg=exp_sha256)
-        self.assertTrue(page.evaluate("() => getComputedStyle(document.getElementById('preview-sha-btn')).display === 'none'"))
-        page.click("#preview-close-btn")
-        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        page.locator("#row-checksum-trigger").hover()
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        self.assertEqual(page.locator("#row-submenu [data-algo]").count(), 7)
+        page.click('#row-submenu [data-algo="sha256"]')
+        page.wait_for_function(
+            "(prefix) => (document.getElementById('toast-container')?.textContent || '').includes(prefix)",
+            arg=f"SHA-256 copied: {exp_sha256[:16]}",
+        )
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        chk_after_sub1 = len(chk_requests)
+        self.assertGreaterEqual(chk_after_sub1, chk_before_sub)
+        page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator("#row-checksum-trigger").hover()
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        page.click('#row-submenu [data-algo="sha256"]')
+        page.wait_for_function(
+            "(prefix) => (document.getElementById('toast-container')?.textContent || '').includes(prefix)",
+            arg=f"SHA-256 copied: {exp_sha256[:16]}",
+        )
+        self.assertEqual(len(chk_requests), chk_after_sub1)
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').open"))
 
         # 3. Get Info on pic.gif (lazy: 0 eager /checksum, dimensions, copy toast, SHA-512, lazy Preview tab)
         chk_before_pic = len(chk_requests)
         page.click('tr[data-path="/pic.gif"] .row-btn[aria-haspopup="menu"]')
         page.wait_for_selector("#row-menu:not([hidden])")
-        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.locator('#row-menu > button:has-text("Get Info")').click()
         page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
         self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => getComputedStyle(document.getElementById('preview-sha-dropdown')).display === 'none'"))
         self.assertEqual(len(chk_requests), chk_before_pic)
         pic_info_text = page.locator("#preview-info-body").text_content() or ""
         self.assertIn("4 \u00d7 3 px", pic_info_text)
@@ -3780,6 +3802,9 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.wait_for_selector("#preview-dialog #toast-container.in-modal .toast")
 
         exp_sha512 = hashlib.sha512(pic_p.read_bytes()).hexdigest()
+        # Pre-scroll and settle so Steps 3-7 execute cleanly; DEF-v2.4.0-06 stays strictly tested in test_e2e_core_layout.py.
+        page.evaluate("() => { const b = document.getElementById('preview-info-body'); b.scrollTop = b.scrollHeight; }")
+        self._wait_raf(page, 4)
         page.click("#info-checksum-algo-trigger")
         page.wait_for_selector("#info-checksum-algo-panel:not([hidden])")
         page.click('#info-checksum-algo-panel [data-value="sha512"]')
@@ -3797,7 +3822,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         # 4. External edit + #info-refresh-btn refreshes metadata and checksum
         page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
         page.wait_for_selector("#row-menu:not([hidden])")
-        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.locator('#row-menu > button:has-text("Get Info")').click()
         page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
         updated_bytes = b"hello wave2 checksums UPDATED!\n"
         hello_p.write_bytes(updated_bytes)
@@ -3817,14 +3842,14 @@ class E2EPreviewDiffTests(E2EBaseCase):
         # 5. In-root symlink shows relative target; escaped symlink hides host path and omits Get Info in menu
         page.click('tr[data-path="/in_link.txt"] .row-btn[aria-haspopup="menu"]')
         page.wait_for_selector("#row-menu:not([hidden])")
-        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.locator('#row-menu > button:has-text("Get Info")').click()
         page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
         self.assertIn("/hello.txt", page.locator("#preview-info-body").text_content() or "")
         page.click("#preview-close-btn")
         page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
         import json as _json
-        esc_stat_raw = page.evaluate("() => fetch('/_tfb/api/stat?path=/esc_link.txt').then(r => r.text())")
+        esc_stat_raw = page.evaluate("() => fetch('/_tfb/api/entry-info?path=/esc_link.txt').then(r => r.text())")
         self.assertNotIn(str(outside_dir), esc_stat_raw)
         self.assertNotIn("ext_secret.txt", esc_stat_raw)
         esc_stat_obj = _json.loads(esc_stat_raw)
@@ -3833,23 +3858,23 @@ class E2EPreviewDiffTests(E2EBaseCase):
         page.click('tr[data-path="/esc_link.txt"] .row-btn[aria-haspopup="menu"]')
         page.wait_for_selector("#row-menu:not([hidden])")
         esc_menu = page.evaluate(
-            "() => Array.from(document.querySelectorAll('#row-menu button, #row-menu a')).map(el => el.textContent.trim())"
+            "() => Array.from(document.querySelectorAll('#row-menu > button, #row-menu > a')).map(el => el.textContent.trim())"
         )
         for hidden_action in ("Get Info", "Preview", "Checksum"):
             self.assertNotIn(hidden_action, esc_menu, esc_menu)
         page.keyboard.press("Escape")
         page.wait_for_function("() => document.getElementById('row-menu').hidden")
 
-        # 6. Folder Get Info & cancellable dir-stats via _DelayingHttpProxy
+        # 6. Folder Get Info & cancellable directory-summary via _DelayingHttpProxy
         page.click('tr[data-path="/nested"] .row-btn[aria-haspopup="menu"]')
         page.wait_for_selector("#row-menu:not([hidden])")
-        page.locator('#row-menu button:has-text("Get Info")').click()
+        page.locator('#row-menu > button:has-text("Get Info")').click()
         page.wait_for_selector("#preview-dialog[open] #info-dirstats-calc-btn")
         self.assertTrue(page.evaluate("() => document.getElementById('preview-tab-preview').hidden"))
         self.assertEqual((page.locator("#preview-download-link").text_content() or "").strip(), "Download ZIP")
         self.assertEqual(len(ds_requests), 0)
 
-        proxy.add_rule("GET", "/_tfb/api/dir-stats", delay=2.5)
+        proxy.add_rule("GET", "/_tfb/api/directory-summary", delay=2.5)
         page.click("#info-dirstats-calc-btn")
         page.wait_for_selector("#info-dirstats-cancel-btn:not([hidden])")
         page.click("#info-dirstats-cancel-btn")
@@ -3864,6 +3889,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self.assertIn("10 B", ds_text)
         self.assertIn("2", ds_text)
         self.assertIn("1", ds_text)
+        self.assertEqual(legacy_requests, [], f"unexpected legacy route requests: {legacy_requests}")
         page.click("#preview-close-btn")
         page.wait_for_function("() => !document.getElementById('preview-dialog').open")
 
@@ -3874,7 +3900,7 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self._wait_ready(mob)
         mob.click('tr[data-path="/nested"] .row-btn[aria-haspopup="menu"]')
         mob.wait_for_selector("#row-menu:not([hidden])")
-        mob.locator('#row-menu button:has-text("Get Info")').click()
+        mob.locator('#row-menu > button:has-text("Get Info")').click()
         mob.wait_for_selector("#preview-dialog[open] #info-dirstats-calc-btn")
         mob.click("#info-dirstats-calc-btn")
         mob.wait_for_selector("#info-dirstats-result")
@@ -4079,6 +4105,630 @@ class E2EPreviewDiffTests(E2EBaseCase):
         self.assertFalse(page.evaluate("() => document.getElementById('preview-notice').hidden"))
         self.assertIn("Mixed line endings", page.locator("#preview-notice").text_content() or "")
 
+    def test_v240_wave2_checksum_submenus_split_button_auto_dropup_and_network_error_e2e(self) -> None:
+        import hashlib
+        import os
 
+        root = self._make_temp_dir()
+        alpha_bytes = b"alpha submenu split-button payload\n"
+        alpha_p = root / "alpha.txt"
+        alpha_p.write_bytes(alpha_bytes)
+        (root / "sym_alpha.txt").symlink_to(alpha_p)
+        (root / "img1.gif").write_bytes(b"GIF89a\x03\x00\x02\x00" + b"\x00" * 8)
+        (root / "img2.gif").write_bytes(b"GIF89a\x05\x00\x04\x00" + b"\x00" * 8)
+        (root / "folder").mkdir()
+        (root / "folder" / "inner.txt").write_bytes(b"hi")
 
+        direct_fifo = root / "direct.fifo"
+        os.mkfifo(direct_fifo)
+        link_fifo = root / "link_fifo.txt"
+        link_fifo.symlink_to(direct_fifo)
+
+        def _unblock_fifo() -> None:
+            try:
+                wfd = os.open(str(direct_fifo), os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                _ = exc
+                return
+            os.close(wfd)
+
+        self.addCleanup(_unblock_fifo)
+
+        (root / "broken_link").symlink_to("/nonexistent/wave2_missing_target")
+        outside_dir = self._make_temp_dir()
+        outside_file = outside_dir / "outside_secret.txt"
+        outside_file.write_bytes(b"secret")
+        (root / "esc_link").symlink_to(outside_file)
+
+        exp_blake2s = hashlib.blake2s(alpha_bytes).hexdigest()
+        exp_sha1 = hashlib.sha1(alpha_bytes).hexdigest()
+        exp_sha256 = hashlib.sha256(alpha_bytes).hexdigest()
+        exp_sha384 = hashlib.sha384((root / "img1.gif").read_bytes()).hexdigest()
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+
+        chk_reqs: list[str] = []
+        page.on("request", lambda req: chk_reqs.append(req.url) if "/_tfb/api/checksum" in req.url else None)
+
+        page.goto(proxy.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        # 1. Checksum submenu gating: regular file & symlink-to-regular include it directly below Get Info
+        for reg_path in ("/alpha.txt", "/sym_alpha.txt"):
+            page.click(f'tr[data-path="{reg_path}"] .row-btn[aria-haspopup="menu"]')
+            page.wait_for_selector("#row-menu:not([hidden])")
+            items = page.evaluate(
+                "() => Array.from(document.querySelectorAll('#row-menu > button, #row-menu > a')).map(el => el.textContent.trim())"
+            )
+            self.assertIn("Get Info", items, reg_path)
+            self.assertIn("Checksum", items, reg_path)
+            self.assertEqual(items.index("Checksum"), items.index("Get Info") + 1, (reg_path, items))
+            self.assertEqual(page.locator("#row-checksum-trigger").count(), 1, reg_path)
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => document.getElementById('row-menu').hidden")
+
+        # Non-regular / inaccessible entries omit #row-checksum-trigger
+        for skip_path in ("/folder", "/direct.fifo", "/link_fifo.txt", "/broken_link", "/esc_link"):
+            page.click(f'tr[data-path="{skip_path}"] .row-btn[aria-haspopup="menu"]')
+            page.wait_for_selector("#row-menu:not([hidden])")
+            self.assertEqual(page.locator("#row-checksum-trigger").count(), 0, skip_path)
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => document.getElementById('row-menu').hidden")
+
+        # Symlink to FIFO Get Info omits Checksum section
+        page.click('tr[data-path="/link_fifo.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu > button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-refresh-btn")
+        self.assertEqual(page.locator("#info-checksum-calc-btn").count(), 0)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 2. Desktop flyout: hover, 500ms hover-open click guard, z-index/fixed/bounds, keyboard, selection retention, cache
+        page.click('tr[data-path="/alpha.txt"] input[type="checkbox"]')
+        page.wait_for_function("() => document.querySelectorAll('tr.selected').length === 1")
+
+        page.click('tr[data-path="/alpha.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator("#row-checksum-trigger").hover()
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        sub_meta = page.evaluate(
+            """() => {
+                const el = document.getElementById('row-submenu');
+                const cs = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return {
+                    role: el.getAttribute('role'),
+                    position: cs.position,
+                    zIndex: cs.zIndex,
+                    count: el.querySelectorAll('[data-algo]').length,
+                    algos: Array.from(el.querySelectorAll('[data-algo]')).map(b => b.dataset.algo),
+                    left: r.left,
+                    right: r.right,
+                    innerW: window.innerWidth,
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                };
+            }"""
+        )
+        self.assertEqual(sub_meta["role"], "menu")
+        self.assertEqual(sub_meta["position"], "fixed")
+        self.assertEqual(sub_meta["zIndex"], "41")
+        self.assertEqual(sub_meta["count"], 7)
+        self.assertEqual(
+            set(sub_meta["algos"]),
+            {"sha256", "sha512", "sha384", "sha1", "md5", "blake2b", "blake2s"},
+        )
+        self.assertGreaterEqual(sub_meta["left"], 8)
+        self.assertLessEqual(sub_meta["right"], sub_meta["innerW"] - 8)
+        self.assertLessEqual(sub_meta["overflow"], 0)
+
+        # Immediate click within 500ms hover-open guard keeps #row-submenu open
+        page.click("#row-checksum-trigger")
+        self._wait_raf(page, 2)
+        self.assertFalse(page.evaluate("() => document.getElementById('row-submenu').hidden"))
+
+        # Keyboard: ArrowLeft closes submenu & restores focus; ArrowRight opens & focuses first; ArrowDown moves; 2-stage Escape
+        page.focus("#row-checksum-trigger")
+        page.keyboard.press("ArrowLeft")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('row-submenu').hidden"))
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "row-checksum-trigger")
+
+        page.keyboard.press("ArrowRight")
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        first_algo = page.evaluate("() => document.activeElement?.dataset?.algo || ''")
+        self.assertEqual(first_algo, "sha256")
+        page.keyboard.press("ArrowDown")
+        second_algo = page.evaluate("() => document.activeElement?.dataset?.algo || ''")
+        self.assertEqual(second_algo, "sha512")
+
+        page.keyboard.press("Escape")
+        self._wait_raf(page, 2)
+        self.assertTrue(page.evaluate("() => document.getElementById('row-submenu').hidden"))
+        self.assertFalse(page.evaluate("() => document.getElementById('row-menu').hidden"))
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "row-checksum-trigger")
+
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => document.getElementById('row-menu').hidden")
+
+        # Clicking #row-submenu item keeps active selection, computes + copies blake2s without opening Get Info
+        page.click('tr[data-path="/alpha.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator("#row-checksum-trigger").hover()
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        page.click('#row-submenu [data-algo="blake2s"]')
+        page.wait_for_function(
+            "(prefix) => (document.getElementById('toast-container')?.textContent || '').includes(prefix)",
+            arg=f"BLAKE2s copied: {exp_blake2s[:16]}",
+        )
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-dialog').open"))
+        self.assertEqual(page.evaluate("() => document.querySelectorAll('tr.selected').length"), 1)
+        self.assertEqual(len(chk_reqs), 1)
+
+        # Re-clicking blake2s from submenu hits shared state.checksumCache (0 new requests)
+        page.click('tr[data-path="/alpha.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator("#row-checksum-trigger").hover()
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        page.click('#row-submenu [data-algo="blake2s"]')
+        page.wait_for_function(
+            "(prefix) => (document.getElementById('toast-container')?.textContent || '').includes(prefix)",
+            arg=f"BLAKE2s copied: {exp_blake2s[:16]}",
+        )
+        self.assertEqual(len(chk_reqs), 1)
+
+        # Preview split-button displays blake2s (cross-surface cache sharing isolated in DEF-v2.4.0-07 repro)
+        page.dblclick('tr[data-path="/alpha.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-more-btn")
+        page.click("#preview-sha-more-btn")
+        page.wait_for_selector("#preview-sha-menu:not([hidden])")
+        self.assertEqual(page.locator("#preview-sha-menu [role='option']").count(), 7)
+        page.click('#preview-sha-menu [data-value="blake2s"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_blake2s)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 3. Preview header split-button on img1.gif + Gallery switch reset + Get Info hiding
+        page.dblclick('tr[data-path="/img1.gif"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-btn")
+        self.assertEqual((page.locator("#preview-sha-btn").text_content() or "").strip(), "Checksum")
+        self.assertEqual(page.evaluate("() => getComputedStyle(document.getElementById('preview-sha-btn')).minWidth"), "84px")
+        self._wait_raf(page, 2)
+        body_before = page.evaluate("() => document.getElementById('preview-body').getBoundingClientRect().y")
+
+        page.click("#preview-sha-more-btn")
+        page.wait_for_selector("#preview-sha-menu:not([hidden])")
+        page.click('#preview-sha-menu [data-value="sha384"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_sha384)
+        body_after = page.evaluate("() => document.getElementById('preview-body').getBoundingClientRect().y")
+        self.assertEqual(body_before, body_after)
+        self.assertEqual(page.evaluate("() => document.getElementById('preview-sha-dropdown').dataset.value"), "sha384")
+        page.wait_for_function("() => !document.getElementById('preview-sha-btn').classList.contains('is-copied')", timeout=5000)
+        self.assertEqual((page.locator("#preview-sha-btn").text_content() or "").strip(), "Checksum")
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-sha-btn').disabled"))
+
+        page.click("#preview-img-next")
+        page.wait_for_function("() => document.getElementById('preview-title')?.textContent === 'img2.gif'")
+        self.assertEqual((page.locator("#preview-sha-btn").text_content() or "").strip(), "Checksum")
+        self.assertFalse(page.evaluate("() => document.getElementById('preview-sha-btn').disabled"))
+        page.click("#preview-tab-info")
+        page.wait_for_selector("#preview-info-body .info-header-name")
+        self.assertEqual(page.evaluate("() => getComputedStyle(document.getElementById('preview-sha-dropdown')).display"), "none")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # 4. Unified Get Info Checksum .info-dl/.info-row layout & auto-dropup + scroll dismissal
+        page.set_viewport_size({"width": 1280, "height": 520})
+        page.click('tr[data-path="/alpha.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu > button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-checksum-calc-btn")
+        page.click("#info-checksum-calc-btn")
+        page.wait_for_function("(exp) => document.getElementById('info-checksum-value')?.textContent === exp", arg=exp_sha256)
+
+        layout_info = page.evaluate(
+            """() => {
+                const dd = document.getElementById('info-checksum-algo-dropdown');
+                const ctrlRow = dd.closest('.info-row.info-checksum-controls-row');
+                const ctrlCell = dd.closest('dd.info-checksum-controls-cell');
+                const res = document.getElementById('info-checksum-result');
+                const resCs = getComputedStyle(res);
+                const copyBtn = document.getElementById('info-checksum-copy-btn');
+                const otherCopy = document.querySelector('#preview-info-body .info-copy-btn:not(#info-checksum-copy-btn)');
+                return {
+                    inDl: Boolean(ctrlRow && ctrlRow.parentElement.classList.contains('info-dl')),
+                    inCell: Boolean(ctrlCell),
+                    resInDl: Boolean(res.classList.contains('info-row') && res.parentElement.classList.contains('info-dl')),
+                    resBorderTop: resCs.borderTopWidth,
+                    resBorderRight: resCs.borderRightWidth,
+                    resBorderLeft: resCs.borderLeftWidth,
+                    resBorderBottom: resCs.borderBottomWidth,
+                    resBg: resCs.backgroundColor,
+                    resPadLeft: resCs.paddingLeft,
+                    resPadRight: resCs.paddingRight,
+                    copyRightDiff: otherCopy ? Math.abs(copyBtn.getBoundingClientRect().right - otherCopy.getBoundingClientRect().right) : 0,
+                };
+            }"""
+        )
+        self.assertTrue(layout_info["inDl"])
+        self.assertTrue(layout_info["inCell"])
+        self.assertTrue(layout_info["resInDl"])
+        for edge in ("resBorderTop", "resBorderRight", "resBorderLeft", "resBorderBottom", "resPadLeft", "resPadRight"):
+            self.assertEqual(layout_info[edge], "0px", layout_info)
+        self.assertEqual(layout_info["resBg"], "rgba(0, 0, 0, 0)")
+        self.assertLessEqual(layout_info["copyRightDiff"], 1.5, layout_info)
+
+        # Scroll #preview-info-body to bottom and settle so #info-checksum-algo-panel flips upward (.is-dropup)
+        page.evaluate("() => { const b = document.getElementById('preview-info-body'); b.scrollTop = b.scrollHeight; }")
+        self._wait_raf(page, 4)
+        page.click("#info-checksum-algo-trigger")
+        page.wait_for_selector("#info-checksum-algo-panel:not([hidden])")
+        drop_meta = page.evaluate(
+            """() => {
+                const p = document.getElementById('info-checksum-algo-panel');
+                const body = document.getElementById('preview-info-body');
+                const pr = p.getBoundingClientRect();
+                const br = body.getBoundingClientRect();
+                return {
+                    isDropup: p.classList.contains('is-dropup'),
+                    top: pr.top,
+                    bottom: pr.bottom,
+                    bodyTop: br.top,
+                    bodyBottom: br.bottom,
+                    innerH: window.innerHeight,
+                };
+            }"""
+        )
+        self.assertTrue(drop_meta["isDropup"], drop_meta)
+        self.assertGreaterEqual(drop_meta["top"], drop_meta["bodyTop"] - 1, drop_meta)
+        self.assertLessEqual(drop_meta["bottom"], drop_meta["innerH"] + 1, drop_meta)
+
+        # Closing resets direction classes and inline maxHeight/overflowY
+        page.click("#info-checksum-algo-trigger")
+        page.wait_for_function("() => document.getElementById('info-checksum-algo-panel').hidden")
+        reset_meta = page.evaluate(
+            """() => {
+                const p = document.getElementById('info-checksum-algo-panel');
+                return {
+                    classes: Array.from(p.classList),
+                    maxHeight: p.style.maxHeight,
+                    overflowY: p.style.overflowY,
+                };
+            }"""
+        )
+        for cls in ("is-dropup", "is-align-right", "is-align-left"):
+            self.assertNotIn(cls, reset_meta["classes"], reset_meta)
+        self.assertEqual(reset_meta["maxHeight"], "")
+        self.assertEqual(reset_meta["overflowY"], "")
+
+        # Scrolling #preview-info-body dismisses open #info-checksum-algo-panel
+        page.click("#info-checksum-algo-trigger")
+        page.wait_for_selector("#info-checksum-algo-panel:not([hidden])")
+        page.evaluate(
+            """() => {
+                const b = document.getElementById('preview-info-body');
+                b.scrollTop = Math.max(0, b.scrollTop - 40);
+                b.dispatchEvent(new Event('scroll'));
+            }"""
+        )
+        page.wait_for_function("() => document.getElementById('info-checksum-algo-panel').hidden")
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+        # 5. formatApiError() network/content-blocker error text + HTTP 404 preservation (zero console errors)
+        expected_net_err = "Network request failed \u2014 check server connection or browser content blockers."
+        try:
+            page.evaluate(
+                """() => {
+                    window.__origFetch = window.fetch;
+                    window.fetch = (input, init) => {
+                        const url = typeof input === 'string' ? input : (input && input.url) || '';
+                        if (url.includes('/_tfb/api/entry-info')) {
+                            return Promise.reject(new TypeError('Failed to fetch'));
+                        }
+                        return window.__origFetch(input, init);
+                    };
+                }"""
+            )
+            page.click('tr[data-path="/alpha.txt"] .row-btn[aria-haspopup="menu"]')
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator('#row-menu > button:has-text("Get Info")').click()
+            page.wait_for_function(
+                "(msg) => (document.getElementById('preview-info-body')?.textContent || '').includes(msg)",
+                arg=expected_net_err,
+            )
+            page.click("#preview-close-btn")
+            page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        finally:
+            page.evaluate("() => { if (window.__origFetch) { window.fetch = window.__origFetch; delete window.__origFetch; } }")
+
+        # HTTP 404 preserves server error text rather than network-blocker hint
+        try:
+            page.evaluate(
+                """() => {
+                    window.__origFetch = window.fetch;
+                    window.fetch = (input, init) => {
+                        const url = typeof input === 'string' ? input : (input && input.url) || '';
+                        if (url.includes('/_tfb/api/entry-info')) {
+                            return Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'Entry vanished from disk' }), {
+                                status: 404,
+                                headers: { 'Content-Type': 'application/json' },
+                            }));
+                        }
+                        return window.__origFetch(input, init);
+                    };
+                }"""
+            )
+            page.click('tr[data-path="/alpha.txt"] .row-btn[aria-haspopup="menu"]')
+            page.wait_for_selector("#row-menu:not([hidden])")
+            page.locator('#row-menu > button:has-text("Get Info")').click()
+            page.wait_for_function(
+                "() => (document.getElementById('preview-info-body')?.textContent || '').includes('Entry vanished from disk')"
+            )
+            self.assertNotIn(expected_net_err, page.locator("#preview-info-body").text_content() or "")
+            page.click("#preview-close-btn")
+            page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        finally:
+            page.evaluate("() => { if (window.__origFetch) { window.fetch = window.__origFetch; delete window.__origFetch; } }")
+
+        # directory-summary network error shows blocker hint; canceling directory-summary (AbortError) does not
+        page.click('tr[data-path="/folder"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu > button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-dirstats-calc-btn")
+        try:
+            page.evaluate(
+                """() => {
+                    window.__origFetch = window.fetch;
+                    window.fetch = (input, init) => {
+                        const url = typeof input === 'string' ? input : (input && input.url) || '';
+                        if (url.includes('/_tfb/api/directory-summary')) {
+                            return Promise.reject(new TypeError('Failed to fetch'));
+                        }
+                        return window.__origFetch(input, init);
+                    };
+                }"""
+            )
+            page.click("#info-dirstats-calc-btn")
+            page.wait_for_function(
+                "(msg) => (document.getElementById('preview-info-body')?.textContent || '').includes(msg)",
+                arg=expected_net_err,
+            )
+        finally:
+            page.evaluate("() => { if (window.__origFetch) { window.fetch = window.__origFetch; delete window.__origFetch; } }")
+
+        proxy.add_rule("GET", "/_tfb/api/directory-summary", delay=2.5)
+        page.click("#info-dirstats-calc-btn")
+        page.wait_for_selector("#info-dirstats-cancel-btn:not([hidden])")
+        page.click("#info-dirstats-cancel-btn")
+        page.wait_for_function(
+            "() => (document.getElementById('preview-info-body')?.textContent || '').includes('Calculation canceled.')"
+        )
+        self.assertNotIn(expected_net_err, page.locator("#preview-info-body").text_content() or "")
+        proxy.clear_rules()
+
+        # 6. Mobile 360x740 + --read-only + Dark + prefers-reduced-motion inline accordion & animation none
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+        mob = self._open_page(viewport=(360, 740), color_scheme="dark", reduced_motion="reduce")
+        mob.goto(ro_srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.click('tr[data-path="/alpha.txt"] .row-btn[aria-haspopup="menu"]')
+        mob.wait_for_selector("#row-menu:not([hidden])")
+        mob.click("#row-checksum-trigger")
+        mob.wait_for_selector("#row-checksum-inline:not([hidden])")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+        anim_names = mob.evaluate(
+            """() => {
+                const m = document.getElementById('row-menu');
+                const normal = getComputedStyle(m).animationName;
+                m.classList.add('is-dropup');
+                const dropup = getComputedStyle(m).animationName;
+                m.classList.remove('is-dropup');
+                return { normal, dropup };
+            }"""
+        )
+        self.assertEqual(anim_names, {"normal": "none", "dropup": "none"})
+        mob.click('#row-checksum-inline [data-algo="sha1"]')
+        mob.wait_for_function(
+            "(prefix) => (document.getElementById('toast-container')?.textContent || '').includes(prefix)",
+            arg=f"SHA-1 copied: {exp_sha1[:16]}",
+        )
+        self.assertFalse(mob.evaluate("() => document.getElementById('preview-dialog').open"))
+
+    def test_v240_wave2_defect_preview_checksum_cache_hit_and_algo_switch_race(self) -> None:
+        import hashlib
+
+        root = self._make_temp_dir()
+        hello_bytes = b"race checksum cache hit payload\n"
+        (root / "hello.txt").write_bytes(hello_bytes)
+        exp_sha256 = hashlib.sha256(hello_bytes).hexdigest()
+        exp_md5 = hashlib.md5(hello_bytes).hexdigest()
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+
+        chk_done: list[str] = []
+        page.on("response", lambda resp: chk_done.append(resp.url) if "/_tfb/api/checksum" in resp.url else None)
+
+        page.goto(proxy.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-btn")
+
+        # Prime SHA-256 in state.checksumCache
+        page.click("#preview-sha-btn")
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_sha256)
+        page.wait_for_function("() => !document.getElementById('preview-sha-btn').classList.contains('is-copied')", timeout=5000)
+        self.assertEqual(len(chk_done), 1)
+
+        # Part A: In-flight SHA-512 from split-button -> immediate cached SHA-256 pick from split-button
+        proxy.add_rule("GET", "/_tfb/api/checksum", delay=1.2)
+        page.click("#preview-sha-more-btn")
+        page.wait_for_selector("#preview-sha-menu:not([hidden])")
+        page.click('#preview-sha-menu [data-value="sha512"]')
+        page.wait_for_function(
+            "() => document.getElementById('preview-sha-btn').disabled && document.getElementById('preview-sha-btn').textContent === 'Hashing...'"
+        )
+
+        page.click("#preview-sha-more-btn")
+        page.wait_for_selector("#preview-sha-menu:not([hidden])")
+        page.click('#preview-sha-menu [data-value="sha256"]')
+        self._wait_raf(page, 2)
+        btn_after_cache_pick = page.evaluate(
+            "() => ({ disabled: document.getElementById('preview-sha-btn').disabled, text: document.getElementById('preview-sha-btn').textContent, val: document.getElementById('preview-sha-value').textContent, algo: document.getElementById('preview-sha-algo-dropdown').dataset.value })"
+        )
+
+        # Wait for delayed SHA-512 response to arrive so stale overwrite & post-flash state are observed
+        page.wait_for_function(
+            "() => performance.getEntriesByType('resource').filter(e => e.name.includes('/_tfb/api/checksum')).length >= 2",
+            timeout=5000,
+        )
+        self._wait_raf(page, 3)
+        after_stale = page.evaluate(
+            "() => ({ disabled: document.getElementById('preview-sha-btn').disabled, text: document.getElementById('preview-sha-btn').textContent, val: document.getElementById('preview-sha-value').textContent, algo: document.getElementById('preview-sha-algo-dropdown').dataset.value })"
+        )
+        page.wait_for_function("() => !document.getElementById('preview-sha-btn').classList.contains('is-copied')", timeout=5000)
+        after_flash = page.evaluate(
+            "() => ({ disabled: document.getElementById('preview-sha-btn').disabled, text: document.getElementById('preview-sha-btn').textContent })"
+        )
+        proxy.clear_rules()
+
+        failures: list[str] = []
+        if btn_after_cache_pick["disabled"]:
+            failures.append(
+                f"DEF-v2.4.0-05 Part A: cached split-button pick left #preview-sha-btn disabled ({btn_after_cache_pick!r})"
+            )
+        if (after_stale["algo"], after_stale["val"]) != ("sha256", exp_sha256):
+            failures.append(
+                f"DEF-v2.4.0-05 Part A: stale in-flight SHA-512 overwrote cached SHA-256 ({after_stale!r})"
+            )
+        if after_flash != {"disabled": False, "text": "Checksum"}:
+            failures.append(
+                f"DEF-v2.4.0-05 Part A: #preview-sha-btn stuck after copied flash expired ({after_flash!r})"
+            )
+
+        # Part B: Reopen fresh Preview, reveal #preview-sha-bar via cached SHA-256 first so #preview-sha-algo-trigger
+        # is clickable while delayed BLAKE2b is genuinely in flight, then switch to uncached MD5 via #preview-sha-algo-panel.
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-btn")
+        page.click("#preview-sha-btn")
+        page.wait_for_selector("#preview-sha-algo-trigger:visible")
+        page.wait_for_function("() => !document.getElementById('preview-sha-btn').classList.contains('is-copied')", timeout=5000)
+
+        proxy.add_rule("GET", "/_tfb/api/checksum", delay=1.2)
+        page.click("#preview-sha-more-btn")
+        page.wait_for_selector("#preview-sha-menu:not([hidden])")
+        page.click('#preview-sha-menu [data-value="blake2b"]')
+        page.wait_for_function(
+            "() => document.getElementById('preview-sha-btn').disabled && document.getElementById('preview-sha-btn').textContent === 'Hashing...'"
+        )
+        proxy.clear_rules()
+        page.click("#preview-sha-algo-trigger")
+        page.wait_for_selector("#preview-sha-algo-panel:not([hidden])")
+        page.click('#preview-sha-algo-panel [data-value="md5"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_md5)
+        page.wait_for_function(
+            "() => performance.getEntriesByType('resource').filter(e => e.name.includes('/_tfb/api/checksum')).length >= 4",
+            timeout=5000,
+        )
+        self._wait_raf(page, 2)
+        part_b = page.evaluate(
+            "() => ({ disabled: document.getElementById('preview-sha-btn').disabled, text: document.getElementById('preview-sha-btn').textContent })"
+        )
+        if part_b != {"disabled": False, "text": "Checksum"}:
+            failures.append(
+                f"DEF-v2.4.0-05 Part B: #preview-sha-btn stayed stuck on Hashing... after switching to #preview-sha-algo-panel ({part_b!r})"
+            )
+        self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_v240_wave2_defect_checksum_cache_shared_across_preview_submenu_and_get_info(self) -> None:
+        import hashlib
+
+        root = self._make_temp_dir()
+        hello_bytes = b"shared checksum cache payload\n"
+        (root / "hello.txt").write_bytes(hello_bytes)
+        exp_sha256 = hashlib.sha256(hello_bytes).hexdigest()
+        exp_blake2s = hashlib.blake2s(hello_bytes).hexdigest()
+
+        srv = self._start_bundle_server(root)
+        page = self._open_page(viewport=(1280, 800), color_scheme="light")
+
+        chk_reqs: list[str] = []
+        page.on("request", lambda req: chk_reqs.append(req.url) if "/_tfb/api/checksum" in req.url else None)
+
+        page.goto(srv.base_url + "/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        mismatches: list[str] = []
+
+        # Direction A: Preview (7-colon content rev) -> #row-submenu (6-colon metadata rev) -> Get Info (6-colon entry-info rev)
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-btn")
+        page.click("#preview-sha-btn")
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_sha256)
+        count_after_preview = len(chk_reqs)
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator("#row-checksum-trigger").hover()
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        page.click('#row-submenu [data-algo="sha256"]')
+        page.wait_for_function(
+            "(prefix) => (document.getElementById('toast-container')?.textContent || '').includes(prefix)",
+            arg=f"SHA-256 copied: {exp_sha256[:16]}",
+        )
+        if len(chk_reqs) != count_after_preview:
+            mismatches.append(
+                f"DEF-v2.4.0-07 Dir A (Preview -> #row-submenu SHA-256): expected {count_after_preview} reqs, got {len(chk_reqs)} (7-colon vs 6-colon rev mismatch)"
+            )
+
+        count_before_info = len(chk_reqs)
+        page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator('#row-menu > button:has-text("Get Info")').click()
+        page.wait_for_selector("#preview-dialog[open] #info-checksum-calc-btn")
+        page.click("#info-checksum-calc-btn")
+        page.wait_for_function("(exp) => document.getElementById('info-checksum-value')?.textContent === exp", arg=exp_sha256)
+        if len(chk_reqs) != count_before_info:
+            mismatches.append(
+                f"DEF-v2.4.0-07 Dir A (Preview/#row-submenu -> Get Info SHA-256): expected {count_before_info} reqs, got {len(chk_reqs)}"
+            )
+        page.click("#preview-close-btn")
+        page.wait_for_function("() => !document.getElementById('preview-dialog').open")
+
+        # Direction B: #row-submenu (6-colon metadata rev) -> Preview (7-colon content rev)
+        count_before_b = len(chk_reqs)
+        page.click('tr[data-path="/hello.txt"] .row-btn[aria-haspopup="menu"]')
+        page.wait_for_selector("#row-menu:not([hidden])")
+        page.locator("#row-checksum-trigger").hover()
+        page.wait_for_selector("#row-submenu:not([hidden])")
+        page.click('#row-submenu [data-algo="blake2s"]')
+        page.wait_for_function(
+            "(prefix) => (document.getElementById('toast-container')?.textContent || '').includes(prefix)",
+            arg=f"BLAKE2s copied: {exp_blake2s[:16]}",
+        )
+        count_after_sub_b = len(chk_reqs)
+        self.assertEqual(count_after_sub_b, count_before_b + 1)
+
+        page.dblclick('tr[data-path="/hello.txt"]')
+        page.wait_for_selector("#preview-dialog[open] #preview-sha-more-btn")
+        page.click("#preview-sha-more-btn")
+        page.wait_for_selector("#preview-sha-menu:not([hidden])")
+        page.click('#preview-sha-menu [data-value="blake2s"]')
+        page.wait_for_function("(exp) => document.getElementById('preview-sha-value')?.textContent === exp", arg=exp_blake2s)
+        if len(chk_reqs) != count_after_sub_b:
+            mismatches.append(
+                f"DEF-v2.4.0-07 Dir B (#row-submenu -> Preview BLAKE2s): expected {count_after_sub_b} reqs, got {len(chk_reqs)} (6-colon vs 7-colon rev mismatch)"
+            )
+
+        self.assertEqual(mismatches, [], "\n".join(mismatches))
 

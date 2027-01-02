@@ -3003,7 +3003,7 @@ class HttpApiFeatureTests(ServerCase):
             (self.root / "esc_dir").symlink_to(outside)
 
             # Regular file
-            st_f, _h, d_f = self.json_request("GET", "/_tfb/api/stat?path=/hello.txt")
+            st_f, _h, d_f = self.json_request("GET", "/_tfb/api/entry-info?path=/hello.txt")
             self.assertEqual(st_f, 200)
             self.assertEqual(set(d_f.keys()), expected_keys)
             self.assertTrue(d_f["ok"])
@@ -3015,17 +3015,17 @@ class HttpApiFeatureTests(ServerCase):
             self.assertIsNone(d_f["image_dimensions"])
 
             # Empty file, valid GIF, corrupt PNG
-            st_em, _h, d_em = self.json_request("GET", "/_tfb/api/stat?path=/empty.txt")
+            st_em, _h, d_em = self.json_request("GET", "/_tfb/api/entry-info?path=/empty.txt")
             self.assertEqual((st_em, d_em["size"]), (200, 0))
-            st_gif, _h, d_gif = self.json_request("GET", "/_tfb/api/stat?path=/pic.gif")
+            st_gif, _h, d_gif = self.json_request("GET", "/_tfb/api/entry-info?path=/pic.gif")
             self.assertEqual(st_gif, 200)
             self.assertEqual(d_gif["image_dimensions"], {"width": 4, "height": 3})
-            st_bad, _h, d_bad = self.json_request("GET", "/_tfb/api/stat?path=/corrupt.png")
+            st_bad, _h, d_bad = self.json_request("GET", "/_tfb/api/entry-info?path=/corrupt.png")
             self.assertEqual(st_bad, 200)
             self.assertIsNone(d_bad["image_dimensions"])
 
             # Directory and root "/"
-            for d_url, exp_path in (("/_tfb/api/stat?path=/sub", "/sub"), ("/_tfb/api/stat?path=/", "/")):
+            for d_url, exp_path in (("/_tfb/api/entry-info?path=/sub", "/sub"), ("/_tfb/api/entry-info?path=/", "/")):
                 st_d, _h, d_d = self.json_request("GET", d_url)
                 self.assertEqual(st_d, 200, d_url)
                 self.assertEqual(set(d_d.keys()), expected_keys)
@@ -3037,7 +3037,7 @@ class HttpApiFeatureTests(ServerCase):
                 self.assertIsNone(d_d["preview"])
 
             # Direct POSIX FIFO must not hang
-            st_fifo, _h, d_fifo = self.json_request("GET", "/_tfb/api/stat?path=/direct.fifo")
+            st_fifo, _h, d_fifo = self.json_request("GET", "/_tfb/api/entry-info?path=/direct.fifo")
             self.assertEqual(st_fifo, 200)
             self.assertEqual(d_fifo["kind"], "other")
             self.assertIsNone(d_fifo["size"])
@@ -3045,7 +3045,7 @@ class HttpApiFeatureTests(ServerCase):
             self.assertIsNone(d_fifo["image_dimensions"])
 
             # In-root symlinks
-            st_lh, _h, d_lh = self.json_request("GET", "/_tfb/api/stat?path=/link_hello.txt")
+            st_lh, _h, d_lh = self.json_request("GET", "/_tfb/api/entry-info?path=/link_hello.txt")
             self.assertEqual(st_lh, 200)
             self.assertEqual(d_lh["kind"], "symlink")
             self.assertEqual(d_lh["symlink_target"], "/hello.txt")
@@ -3053,17 +3053,17 @@ class HttpApiFeatureTests(ServerCase):
             self.assertIs(d_lh["broken"], False)
             self.assertIs(d_lh["escaped"], False)
 
-            st_ls, _h, d_ls = self.json_request("GET", "/_tfb/api/stat?path=/link_sub")
+            st_ls, _h, d_ls = self.json_request("GET", "/_tfb/api/entry-info?path=/link_sub")
             self.assertEqual(st_ls, 200)
             self.assertIs(d_ls["is_dir"], True)
             self.assertEqual(d_ls["symlink_target"], "/sub")
 
-            st_lp, _h, d_lp = self.json_request("GET", "/_tfb/api/stat?path=/link_pic.gif")
+            st_lp, _h, d_lp = self.json_request("GET", "/_tfb/api/entry-info?path=/link_pic.gif")
             self.assertEqual(st_lp, 200)
             self.assertEqual(d_lp["image_dimensions"], {"width": 4, "height": 3})
 
             # Escaped & broken symlinks must not leak host paths
-            st_esc, _h, raw_esc = self.request("GET", "/_tfb/api/stat?path=/esc_link")
+            st_esc, _h, raw_esc = self.request("GET", "/_tfb/api/entry-info?path=/esc_link")
             self.assertEqual(st_esc, 200)
             txt_esc = raw_esc.decode("utf-8")
             d_esc = json.loads(txt_esc)
@@ -3074,7 +3074,7 @@ class HttpApiFeatureTests(ServerCase):
             self.assertNotIn(str(outside), txt_esc)
             self.assertNotIn("outside_secret.txt", txt_esc)
 
-            st_brk, _h, raw_brk = self.request("GET", "/_tfb/api/stat?path=/broken_link")
+            st_brk, _h, raw_brk = self.request("GET", "/_tfb/api/entry-info?path=/broken_link")
             self.assertEqual(st_brk, 200)
             txt_brk = raw_brk.decode("utf-8")
             d_brk = json.loads(txt_brk)
@@ -3087,13 +3087,21 @@ class HttpApiFeatureTests(ServerCase):
             staged.write_bytes(b"staging")
             BUNDLE.register_staging_path(staged)
             try:
-                self.assertEqual(self.request("GET", "/_tfb/api/stat?path=/.tfb-tmp-stat-active")[0], 404)
+                self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/.tfb-tmp-stat-active")[0], 404)
             finally:
                 BUNDLE.unregister_staging_path(staged)
-            self.assertEqual(self.request("GET", "/_tfb/api/stat?path=/missing.txt")[0], 404)
-            self.assertEqual(self.request("GET", "/_tfb/api/stat?path=/../outside")[0], 404)
-            self.assertEqual(self.request("GET", "/_tfb/api/stat?path=/esc_dir/outside_secret.txt")[0], 403)
-            self.assertEqual(self.request("GET", "/_tfb/api/stat?path=/%00")[0], 403)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/missing.txt")[0], 404)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/../outside")[0], 404)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/esc_dir/outside_secret.txt")[0], 403)
+            self.assertEqual(self.request("GET", "/_tfb/api/entry-info?path=/%00")[0], 403)
+
+            # Legacy renamed routes return 404 for both GET and HEAD; new routes support HEAD 200
+            for legacy_url in ("/_tfb/api/stat?path=/hello.txt", "/_tfb/api/dir-stats?path=/"):
+                self.assertEqual(self.request("GET", legacy_url)[0], 404, legacy_url)
+                self.assertEqual(self.request("HEAD", legacy_url)[0], 404, legacy_url)
+            for new_url in ("/_tfb/api/entry-info?path=/hello.txt", "/_tfb/api/directory-summary?path=/sub"):
+                st_hd, _h_hd, b_hd = self.request("HEAD", new_url)
+                self.assertEqual((st_hd, b_hd), (200, b""), new_url)
 
             # GET /_tfb/api/diff includes numeric mtime alongside mtime_str (text and binary)
             (self.root / "diff_a.txt").write_text("alpha\n", encoding="utf-8")
@@ -3110,8 +3118,8 @@ class HttpApiFeatureTests(ServerCase):
                     self.assertIsInstance(d_df[side]["mtime"], (int, float), (url, side))
                     self.assertTrue(d_df[side]["mtime_str"], (url, side))
 
-            # GET /_tfb/api/dir-stats
-            st_ed, _h, d_ed = self.json_request("GET", "/_tfb/api/dir-stats?path=/empty_dir")
+            # GET /_tfb/api/directory-summary
+            st_ed, _h, d_ed = self.json_request("GET", "/_tfb/api/directory-summary?path=/empty_dir")
             self.assertEqual(st_ed, 200)
             self.assertEqual(
                 (d_ed["total_bytes"], d_ed["file_count"], d_ed["dir_count"], d_ed["symlink_count"], d_ed["partial"], d_ed["reason"]),
@@ -3122,7 +3130,7 @@ class HttpApiFeatureTests(ServerCase):
             sub_staged.write_bytes(b"X" * 999)
             BUNDLE.register_staging_path(sub_staged)
             try:
-                st_sd, _h, d_sd = self.json_request("GET", "/_tfb/api/dir-stats?path=/sub")
+                st_sd, _h, d_sd = self.json_request("GET", "/_tfb/api/directory-summary?path=/sub")
             finally:
                 BUNDLE.unregister_staging_path(sub_staged)
             self.assertEqual(st_sd, 200)
@@ -3132,16 +3140,16 @@ class HttpApiFeatureTests(ServerCase):
             )
 
             # Error & unreadable-subdir handling
-            self.assertEqual(self.request("GET", "/_tfb/api/dir-stats?path=/hello.txt")[0], 400)
-            self.assertEqual(self.request("GET", "/_tfb/api/dir-stats?path=/no_such_dir")[0], 404)
-            self.assertEqual(self.request("GET", "/_tfb/api/dir-stats?path=/esc_dir")[0], 403)
+            self.assertEqual(self.request("GET", "/_tfb/api/directory-summary?path=/hello.txt")[0], 400)
+            self.assertEqual(self.request("GET", "/_tfb/api/directory-summary?path=/no_such_dir")[0], 404)
+            self.assertEqual(self.request("GET", "/_tfb/api/directory-summary?path=/esc_dir")[0], 403)
 
             locked_dir = self.root / "locked_holder" / "secret_sub"
             locked_dir.mkdir(parents=True)
             (locked_dir / "hidden.txt").write_bytes(b"abc")
             os.chmod(locked_dir, 0o000)
             self.addCleanup(lambda: os.chmod(locked_dir, 0o755) if locked_dir.exists() else None)
-            st_lk, _h, d_lk = self.json_request("GET", "/_tfb/api/dir-stats?path=/locked_holder")
+            st_lk, _h, d_lk = self.json_request("GET", "/_tfb/api/directory-summary?path=/locked_holder")
             self.assertEqual(st_lk, 200, d_lk)
             self.assertEqual(d_lk["dir_count"], 1)
 
@@ -3186,13 +3194,13 @@ class HttpApiFeatureTests(ServerCase):
 
         conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
         try:
-            conn.request("GET", "/_tfb/api/stat?path=/link_fifo.png")
+            conn.request("GET", "/_tfb/api/entry-info?path=/link_fifo.png")
             resp = conn.getresponse()
             raw = resp.read()
         except (TimeoutError, socket.timeout):
             _unblock_fifo()
             self.fail(
-                "DEF-v2.4.0-02: GET /_tfb/api/stat deadlocked opening in-root symlink to POSIX FIFO with image extension"
+                "DEF-v2.4.0-02: GET /_tfb/api/entry-info deadlocked opening in-root symlink to POSIX FIFO with image extension"
             )
         finally:
             conn.close()
@@ -3210,6 +3218,10 @@ class HttpApiFeatureTests(ServerCase):
         import os
         import socket
 
+        reg_file = self.root / "regular.txt"
+        reg_file.write_bytes(b"regular-data\n")
+        sym_reg = self.root / "sym_regular.txt"
+        sym_reg.symlink_to(reg_file)
         direct_fifo = self.root / "direct_fifo.png"
         os.mkfifo(direct_fifo)
         raw_pipe = self.root / "raw_pipe.fifo"
@@ -3239,12 +3251,12 @@ class HttpApiFeatureTests(ServerCase):
         ):
             conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
             try:
-                conn.request("GET", f"/_tfb/api/stat?path={req_path}")
+                conn.request("GET", f"/_tfb/api/entry-info?path={req_path}")
                 resp = conn.getresponse()
                 raw = resp.read()
             except (TimeoutError, socket.timeout):
                 unblocker()
-                self.fail(f"GET /_tfb/api/stat?path={req_path} deadlocked on POSIX FIFO")
+                self.fail(f"GET /_tfb/api/entry-info?path={req_path} deadlocked on POSIX FIFO")
             finally:
                 conn.close()
 
@@ -3260,6 +3272,32 @@ class HttpApiFeatureTests(ServerCase):
             else:
                 self.assertEqual(payload["kind"], "symlink")
                 self.assertEqual(payload["symlink_target"], "/raw_pipe.fifo")
+
+        # Direct inspect_entry() and /_tfb/api/list is_regular gating
+        for name in ("direct_fifo.png", "sym_fifo.jpg"):
+            insp = BUNDLE.inspect_entry(self.root, self.root / name)
+            self.assertIsNotNone(insp, name)
+            self.assertIsNone(insp["size"], name)
+            self.assertEqual(insp["mime"], "", name)
+            self.assertIsNone(insp["preview"], name)
+        for name in ("regular.txt", "sym_regular.txt"):
+            insp_r = BUNDLE.inspect_entry(self.root, self.root / name)
+            self.assertIsNotNone(insp_r, name)
+            self.assertEqual(insp_r["size"], len(b"regular-data\n"), name)
+            self.assertTrue(insp_r["mime"], name)
+            self.assertEqual(insp_r["preview"], "text", name)
+
+        st_lst, _h_lst, d_lst = self.json_request("GET", "/_tfb/api/list?path=/")
+        self.assertEqual(st_lst, 200)
+        by_name = {item["name"]: item for item in d_lst["entries"]}
+        for name in ("direct_fifo.png", "sym_fifo.jpg"):
+            self.assertIsNone(by_name[name]["size"], name)
+            self.assertEqual(by_name[name]["mime"], "", name)
+            self.assertIsNone(by_name[name]["preview"], name)
+        for name in ("regular.txt", "sym_regular.txt"):
+            self.assertEqual(by_name[name]["size"], len(b"regular-data\n"), name)
+            self.assertTrue(by_name[name]["mime"], name)
+            self.assertEqual(by_name[name]["preview"], "text", name)
 
 
 

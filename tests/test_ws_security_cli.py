@@ -935,8 +935,8 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             "api/exif": "/_tfb/api/exif?path=/tiny.gif",
             "api/thumb": "/_tfb/api/thumb?path=/tiny.gif",
             "api/diff": "/_tfb/api/diff?a=/hello.txt&b=/other.txt",
-            "api/stat": "/_tfb/api/stat?path=/hello.txt",
-            "api/dir-stats": "/_tfb/api/dir-stats?path=/",
+            "api/entry-info": "/_tfb/api/entry-info?path=/hello.txt",
+            "api/directory-summary": "/_tfb/api/directory-summary?path=/",
             "download": "/_tfb/download/hello.txt",
             "raw": "/_tfb/raw/hello.txt",
             "archive": "/_tfb/archive/hello.txt?format=zip",
@@ -984,6 +984,14 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 self.assertEqual(st_no, 401, f"GET {name} without token must be 401")
                 st_bad, _, _ = self._req(host, port, "GET", url, headers=wrong_auth_hdr)
                 self.assertEqual(st_bad, 401, f"GET {name} with wrong token must be 401")
+
+            for legacy_url in ("/_tfb/api/stat?path=/hello.txt", "/_tfb/api/dir-stats?path=/"):
+                st_l_no, _, _ = self._req(host, port, "GET", legacy_url)
+                self.assertEqual(st_l_no, 401, f"legacy GET {legacy_url} without token must be 401")
+                st_l_bad, _, _ = self._req(host, port, "GET", legacy_url, headers=wrong_auth_hdr)
+                self.assertEqual(st_l_bad, 401, f"legacy GET {legacy_url} with wrong token must be 401")
+                st_l_auth, _, _ = self._req(host, port, "GET", legacy_url, headers=auth_hdr)
+                self.assertEqual(st_l_auth, 404, f"legacy GET {legacy_url} with valid token must be 404")
 
             for name, (url, body, base_hdrs) in post_matrix.items():
                 st_no, _, _ = self._req(host, port, "POST", url, body=body, headers=base_hdrs)
@@ -1043,8 +1051,8 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 "/_tfb/api/thumb?path=/escape_file",
                 "/_tfb/api/diff?a=/escape_file&b=/hello.txt",
                 "/_tfb/api/diff?a=/hello.txt&b=/escape_file",
-                "/_tfb/api/stat?path=/escape_dir/outside_file.txt",
-                "/_tfb/api/dir-stats?path=/escape_dir",
+                "/_tfb/api/entry-info?path=/escape_dir/outside_file.txt",
+                "/_tfb/api/directory-summary?path=/escape_dir",
                 "/_tfb/download/escape_file",
                 "/_tfb/raw/escape_file",
                 "/_tfb/archive/escape_file?format=zip",
@@ -1054,7 +1062,7 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
                 self.assertEqual(st_esc, 403, f"confined GET {url} must return 403")
 
             st_esc_stat, _, raw_esc_stat = self._req(
-                whost, wport, "GET", "/_tfb/api/stat?path=/escape_file", headers=auth_hdr
+                whost, wport, "GET", "/_tfb/api/entry-info?path=/escape_file", headers=auth_hdr
             )
             self.assertEqual(st_esc_stat, 200, raw_esc_stat)
             esc_stat_text = raw_esc_stat.decode("utf-8")
@@ -1665,15 +1673,17 @@ class EndpointSecurityMatrixTests(unittest.TestCase):
             self.assertEqual(st_bad_chk, 400)
             self.assertEqual(json.loads(b_bad_chk.decode("utf-8")).get("code"), "unsupported_algorithm")
 
-            # api/stat and api/dir-stats precedence: 401 -> 403/404/400/200 in --read-only
+            # api/entry-info and api/directory-summary precedence: 401 -> 403/404/400/200 in --read-only
             precedence_cases = [
-                ("/_tfb/api/stat?path=/missing.txt", 404),
-                ("/_tfb/api/stat?path=/escape_dir/outside_secret.txt", 403),
-                ("/_tfb/api/dir-stats?path=/hello.txt", 400),
-                ("/_tfb/api/dir-stats?path=/missing", 404),
-                ("/_tfb/api/dir-stats?path=/escape_dir", 403),
-                ("/_tfb/api/stat?path=/hello.txt", 200),
-                ("/_tfb/api/dir-stats?path=/", 200),
+                ("/_tfb/api/entry-info?path=/missing.txt", 404),
+                ("/_tfb/api/entry-info?path=/escape_dir/outside_secret.txt", 403),
+                ("/_tfb/api/directory-summary?path=/hello.txt", 400),
+                ("/_tfb/api/directory-summary?path=/missing", 404),
+                ("/_tfb/api/directory-summary?path=/escape_dir", 403),
+                ("/_tfb/api/entry-info?path=/hello.txt", 200),
+                ("/_tfb/api/directory-summary?path=/", 200),
+                ("/_tfb/api/stat?path=/hello.txt", 404),
+                ("/_tfb/api/dir-stats?path=/", 404),
             ]
             for url, expected_status in precedence_cases:
                 self.assertEqual(self._req(ro_host, ro_port, "GET", url)[0], 401, f"{url} without token")
