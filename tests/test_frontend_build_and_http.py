@@ -521,6 +521,254 @@ class FrontendCompilerAndBuildTests(unittest.TestCase):
                 self.assertEqual(row["bType"], "string", f"{row['name']} resolved badge to {row['bType']}: {row['bStr']}")
                 self.assertEqual(row["bStr"], "FILE", f"{row['name']} resolved badge to {row['bStr']!r}")
 
+    def test_v235_static_contracts_column_clamp_unit_and_bundle_parity(self) -> None:
+        import re
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            if os.environ.get("TFB_REQUIRE_NODE") == "1":
+                self.fail("node is required when TFB_REQUIRE_NODE=1")
+            self.fail("node is required to execute v2.3.5 JS column-resizer unit assertions")
+
+        if str(REPO_ROOT / "src") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "src"))
+        from tfb import assets as dev_assets
+
+        static_dir = REPO_ROOT / "src" / "tfb" / "static"
+        index_raw = (static_dir / "index.html").read_text(encoding="utf-8")
+        tokens_css = (static_dir / "css" / "tokens-base.css").read_text(encoding="utf-8")
+        header_css = (static_dir / "css" / "layout-header.css").read_text(encoding="utf-8")
+        table_css = (static_dir / "css" / "view-table.css").read_text(encoding="utf-8")
+        card_css = (static_dir / "css" / "view-card.css").read_text(encoding="utf-8")
+        diff_css = (static_dir / "css" / "diff-modal.css").read_text(encoding="utf-8")
+        marquee_js = (static_dir / "js" / "marquee-scroll.js").read_text(encoding="utf-8")
+        manifest = json.loads((static_dir / "manifest.json").read_text(encoding="utf-8"))
+
+        # Manifest stays unchanged (9 CSS / 20 JS).
+        self.assertEqual(len(manifest["css"]), 9)
+        self.assertEqual(len(manifest["js"]), 20)
+
+        # Raw source HTML/CSS invariants.
+        self.assertIn('<col class="col-check" style="width: 38px">', index_raw)
+        self.assertIn('<col class="col-name">', index_raw)
+        self.assertIn('<col class="col-actions" style="width: 112px">', index_raw)
+        self.assertNotIn("max(100%, 160px)", tokens_css)
+        self.assertIn("min-width: 164px;", tokens_css)
+        self.assertIn("border-collapse: separate;", table_css)
+        self.assertIn("border-spacing: 0;", table_css)
+        self.assertIn("border-collapse: collapse;", table_css)
+        self.assertIn("border-collapse: collapse;", diff_css)
+        self.assertIn("padding: 6px 16px;", header_css)
+        self.assertIn("padding-right: 14px;", card_css)
+
+        # Dev shell and compiled bundle shell parity for all v2.3.5 contracts.
+        dev_html = dev_assets.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
+        bundle_html = BUNDLE.render_shell_html(BUNDLE.APP_NAME, BUNDLE.__version__)
+        css_patterns = (
+            r'<col class="col-check" style="width:\s*38px">',
+            r'<col class="col-name">',
+            r'<col class="col-actions" style="width:\s*112px">',
+            r"\.file-table\s*\{\s*border-collapse:\s*separate;\s*border-spacing:\s*0;?\s*\}",
+            r"tbody tr\.focused\s*>\s*td:first-child,\s*tbody tr\.selected\.focused\s*>\s*td:first-child\s*\{\s*box-shadow:\s*inset 3px 0 0 var\(--accent\);?\s*\}",
+            r"table\s*\{[^}]*border-collapse:\s*collapse",
+            r"\.diff-meta-table\s*\{[^}]*border-collapse:\s*collapse",
+            r"\.tfb-dropdown\s*>\s*\.dropdown-panel\s*\{\s*min-width:\s*100%;\s*width:\s*max-content;\s*max-width:\s*calc\(100vw - 24px\);?\s*\}",
+            r"\.tfb-dropdown\s*>\s*\.dropdown-panel \.menu-item\s*\{\s*white-space:\s*nowrap;?\s*\}",
+            r"\.menu-popover\s*\{[^}]*min-width:\s*164px",
+            r"\.button\.upload-main-button\s*\{\s*padding:\s*6px 16px;",
+            r"#upload-more-panel \.menu-item\s*\{\s*padding:\s*6px 8px;\s*justify-content:\s*center;?\s*\}",
+            r"#conflict-panel \.menu-item\s*\{\s*padding:\s*6px 8px;\s*gap:\s*6px;?\s*\}",
+            r"\.card-header-bar\s*\{[^}]*padding-right:\s*14px",
+            r"\.sort-control-group\s*\{\s*margin-left:\s*auto;",
+            r"\.sort-control-group \.dropdown-trigger\s*\{\s*height:\s*100%;\s*padding:\s*0 9px;\s*font-size:\s*12px;",
+            r"#sort-panel\s*\{\s*left:\s*auto;\s*right:\s*0;?\s*\}",
+            r"#sort-panel \.menu-item\s*\{\s*padding:\s*6px 8px;\s*font-size:\s*12px;\s*gap:\s*6px;?\s*\}",
+            r"@media\s*\(max-width:\s*680px\)\s*\{[^@]*#file-table \.col-size\s*\{\s*width:\s*14%\s*!important;?\s*\}",
+            r"@media\s*\(max-width:\s*480px\)\s*\{\s*\.toolbar-left\s*\{\s*gap:\s*6px;?\s*\}",
+            r"@media\s*\(max-width:\s*480px\)\s*\{[^@]*\.card-header-bar\s*\{\s*padding-right:\s*10px;?\s*\}",
+        )
+        for label, html_src in (("dev", dev_html), ("bundle", bundle_html)):
+            with self.subTest(shell=label):
+                self.assertNotIn("<select", html_src.lower())
+                self.assertNotRegex(html_src, r"min-width:\s*max\(100%,\s*160px\)")
+                base_panel = re.search(r"(?<!\.tfb-dropdown>)(?<!\.tfb-dropdown >)\.dropdown-panel\s*\{([^}]*)\}", html_src)
+                self.assertIsNotNone(base_panel, f"{label}: missing base .dropdown-panel rule")
+                assert base_panel is not None
+                self.assertNotIn("min-width", base_panel.group(1), f"{label}: base .dropdown-panel kept min-width")
+                for pat in css_patterns:
+                    self.assertRegex(html_src, pat, f"{label}: missing contract {pat}")
+
+        # Zero native browser dialog calls across all JS sources.
+        all_js = "\n".join((static_dir / rel).read_text(encoding="utf-8") for rel in manifest["js"])
+        js_no_comments = re.sub(r"//.*|/\*[\s\S]*?\*/", "", all_js)
+        self.assertEqual(re.findall(r"\b(?:window\.)?(?:confirm|prompt|alert)\s*\(", js_no_comments), [])
+
+        # Layer 1 unit & boundary harness executing extracted initResizableColumns() in Node.
+        fn_start = marquee_js.index("function initResizableColumns() {")
+        fn_end = marquee_js.index("_scheduleScroll = scheduleScrollIndicatorUpdate;")
+        fn_js = marquee_js[fn_start:fn_end]
+
+        node_script = (
+            r"""
+function runScenario(opts) {
+    const store = {};
+    if (opts.savedRaw !== undefined) store["tfb_col_widths_v2"] = opts.savedRaw;
+    const cols = (opts.initCols || ["38px", "", "14%", "22%", "112px"]).map((w) => ({ style: { width: w } }));
+    const mins = [38, 240, 96, 150, 112];
+    const rects = opts.rects || [38, 616, 167, 263, 112];
+    const headers = mins.map((m, i) => ({
+        dataset: { minWidth: String(m) },
+        getBoundingClientRect: () => ({ width: rects[i] }),
+    }));
+    const handles = [1, 2].map((thIdx) => {
+        const listeners = {};
+        return {
+            closest: (sel) => (sel === "th" ? headers[thIdx] : null),
+            addEventListener: (ev, fn) => { listeners[ev] = fn; },
+            fire: (ev, e) => { if (listeners[ev]) listeners[ev](e); },
+        };
+    });
+    const winListeners = {};
+    const bodyClasses = new Set();
+    let scrollUpdates = 0;
+    const STORAGE_COLS = "tfb_col_widths_v2";
+    const lsGet = (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null);
+    const lsSet = (k, v) => { store[k] = v; };
+    const scheduleScrollIndicatorUpdate = () => { scrollUpdates += 1; };
+    const document = {
+        body: {
+            classList: {
+                add: (c) => bodyClasses.add(c),
+                remove: (c) => bodyClasses.delete(c),
+            },
+        },
+    };
+    const window = {
+        addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+        removeEventListener: (ev, fn) => {
+            if (!winListeners[ev]) return;
+            winListeners[ev] = winListeners[ev].filter((f) => f !== fn);
+        },
+    };
+    const el = {
+        tableWrap: { clientWidth: opts.wrapW !== undefined ? opts.wrapW : 1200 },
+        fileTable: {
+            querySelectorAll: (sel) => {
+                if (sel === "col") return cols;
+                if (sel === "th") return headers;
+                if (sel === ".column-resizer") return handles;
+                return [];
+            },
+        },
+    };
+"""
+            + fn_js
+            + r"""
+    initResizableColumns();
+    const afterInit = cols.map((c) => c.style.width);
+    const drags = [];
+    for (const d of (opts.drags || [])) {
+        const h = handles[d.handle];
+        h.fire("mousedown", { clientX: 500, preventDefault() {}, stopPropagation() {} });
+        for (const fn of (winListeners["mousemove"] || []).slice()) {
+            fn({ clientX: 500 + d.delta });
+        }
+        const duringCols = cols.map((c) => c.style.width);
+        const hadClass = bodyClasses.has("resizing-columns");
+        for (const fn of (winListeners["mouseup"] || []).slice()) {
+            fn({});
+        }
+        drags.push({
+            duringCols,
+            hadClass,
+            removedClass: !bodyClasses.has("resizing-columns"),
+            afterCols: cols.map((c) => c.style.width),
+            saved: store["tfb_col_widths_v2"] ? JSON.parse(store["tfb_col_widths_v2"]) : null,
+            scrollUpdates,
+        });
+    }
+    return { afterInit, drags, scrollUpdates };
+}
+
+const out = {
+    defaults: runScenario({ wrapW: 1200 }),
+    poisonedFit: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([65, 900, 220, 340, 180]) }),
+    oversized: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([55, 800, 1500, 1500, 150]) }),
+    partial2: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, 2000, null, 112]) }),
+    partial3: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, null, 2000, 112]) }),
+    malformedJson: runScenario({ wrapW: 1200, savedRaw: "not-json" }),
+    malformedObj: runScenario({ wrapW: 1200, savedRaw: "{}" }),
+    shortArr: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, 200]) }),
+    badTypes: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, -10, "300", 112]) }),
+    belowMins: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, 50, 80, 112]) }),
+    allNull: runScenario({ wrapW: 1200, savedRaw: JSON.stringify([38, null, null, null, 112]) }),
+    dragNameSize: runScenario({
+        wrapW: 1200,
+        rects: [38, 616, 167, 263, 112],
+        drags: [{ handle: 0, delta: -120 }, { handle: 0, delta: -2000 }, { handle: 0, delta: 2000 }],
+    }),
+    dragSizeMod: runScenario({
+        wrapW: 1200,
+        rects: [38, 616, 167, 263, 112],
+        drags: [{ handle: 1, delta: 80 }, { handle: 1, delta: -2000 }, { handle: 1, delta: 2000 }],
+    }),
+};
+process.stdout.write(JSON.stringify(out));
+"""
+        )
+        proc = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+
+        # Default lock & clean malformed restores.
+        self.assertEqual(res["defaults"]["afterInit"], ["38px", "auto", "14%", "22%", "112px"])
+        for key in ("malformedJson", "malformedObj", "shortArr", "badTypes", "belowMins", "allNull"):
+            self.assertEqual(res[key]["afterInit"], ["38px", "auto", "14%", "22%", "112px"], key)
+
+        # Legacy poisoned slots 0, 1, 4 ignored while valid Size/Modified fit.
+        self.assertEqual(res["poisonedFit"]["afterInit"], ["38px", "auto", "220px", "340px", "112px"])
+
+        # Oversized values clamp proportionally to wrapW - 38 - 112 - 240 = 810.
+        ov_cols = res["oversized"]["afterInit"]
+        self.assertEqual((ov_cols[0], ov_cols[1], ov_cols[4]), ("38px", "auto", "112px"))
+        s2 = int(ov_cols[2].removesuffix("px"))
+        s3 = int(ov_cols[3].removesuffix("px"))
+        self.assertEqual(s2 + s3, 810)
+        self.assertGreaterEqual(s2, 96)
+        self.assertGreaterEqual(s3, 150)
+
+        # Partial single-column restores clamp against the partner's minimum.
+        self.assertEqual(res["partial2"]["afterInit"], ["38px", "auto", "660px", "22%", "112px"])
+        self.assertEqual(res["partial3"]["afterInit"], ["38px", "auto", "14%", "714px", "112px"])
+
+        # Drag handle 0 (Name|Size): col-name stays auto, bounds enforced, persisted tuple is [38, null, sizeW, modW, 112].
+        d0 = res["dragNameSize"]["drags"]
+        self.assertTrue(d0[0]["hadClass"] and d0[0]["removedClass"])
+        self.assertEqual(d0[0]["afterCols"], ["38px", "auto", "287px", "263px", "112px"])
+        self.assertEqual(d0[0]["saved"], [38, None, 287, 263, 112])
+        self.assertEqual(d0[0]["scrollUpdates"], 1)
+        # Extreme left drag clamps Name at 240 -> Size gets 616 + 167 - 240 = 543.
+        self.assertEqual(d0[1]["afterCols"], ["38px", "auto", "543px", "263px", "112px"])
+        self.assertEqual(d0[1]["saved"], [38, None, 543, 263, 112])
+        self.assertEqual(d0[1]["scrollUpdates"], 2)
+        # Extreme right drag clamps Size at 96 (min[2]).
+        self.assertEqual(d0[2]["afterCols"], ["38px", "auto", "96px", "263px", "112px"])
+        self.assertEqual(d0[2]["saved"], [38, None, 96, 263, 112])
+        self.assertEqual(d0[2]["scrollUpdates"], 3)
+
+        # Drag handle 1 (Size|Modified): col-name stays auto, Size/Mod mins enforced.
+        d1 = res["dragSizeMod"]["drags"]
+        self.assertEqual(d1[0]["afterCols"], ["38px", "auto", "247px", "183px", "112px"])
+        self.assertEqual(d1[0]["saved"], [38, None, 247, 183, 112])
+        self.assertEqual(d1[0]["scrollUpdates"], 1)
+        # Extreme left drag clamps Size at 96 -> Mod gets 167 + 263 - 96 = 334.
+        self.assertEqual(d1[1]["afterCols"], ["38px", "auto", "96px", "334px", "112px"])
+        self.assertEqual(d1[1]["saved"], [38, None, 96, 334, 112])
+        self.assertEqual(d1[1]["scrollUpdates"], 2)
+        # Extreme right drag clamps Mod at 150 -> Size gets 167 + 263 - 150 = 280.
+        self.assertEqual(d1[2]["afterCols"], ["38px", "auto", "280px", "150px", "112px"])
+        self.assertEqual(d1[2]["saved"], [38, None, 280, 150, 112])
+        self.assertEqual(d1[2]["scrollUpdates"], 3)
 
 
 class HttpNegotiationCachingAndBootTests(ServerCase):

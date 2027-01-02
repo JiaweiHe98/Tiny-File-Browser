@@ -2383,7 +2383,638 @@ class E2EViewsDndTests(E2EBaseCase):
             self.assertEqual(info["fileType"], "file", f"picker {fname}: {info}")
             self.assertEqual(info["classes"], ["item-icon", "icon-file", "is-file"], f"picker {fname}: {info}")
 
+    def test_v235_issue48_wide_dpr_resizer_poisoned_and_border_alignment(self) -> None:
+        root = self._make_temp_dir()
+        (root / "empty").mkdir()
+        few = root / "few"
+        few.mkdir()
+        for i in range(1, 4):
+            (few / f"small_{i}.txt").write_text(f"s{i}\n", encoding="utf-8")
 
+        many = root / "many"
+        many.mkdir()
+        for i in range(1, 5):
+            (many / f"folder_{i}").mkdir()
+        for i in range(1, 46):
+            (many / f"item_{i:02d}.txt").write_text(f"row {i}\n", encoding="utf-8")
+        (many / "a.txt").write_text("line1\nline2\n", encoding="utf-8")
+        (many / "b.txt").write_text("line1\nline3\n", encoding="utf-8")
+        (many / "bin1.bin").write_bytes(b"\x00\x01\x02\x03")
+        (many / "bin2.bin").write_bytes(b"\x00\x01\x02\x04")
 
+        srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
 
+        def _rect(page, sel: str) -> dict[str, float]:
+            return page.evaluate(
+                """(s) => {
+                    const el = document.querySelector(s);
+                    if (!el) throw new Error('missing selector: ' + s);
+                    const r = el.getBoundingClientRect();
+                    return { x: r.x, y: r.y, width: r.width, height: r.height };
+                }""",
+                sel,
+            )
 
+        def _assert_exact_align(page, label: str, *, has_rows: bool = True) -> None:
+            if page.locator("#file-table").is_hidden():
+                page.click("#view-list-btn")
+            page.wait_for_selector("#file-table:not([hidden])")
+            self._wait_raf(page, 2)
+            list_cb = _rect(page, "#select-all")
+            th_rect = _rect(page, "th.check-cell")
+            row_cb = _rect(page, "tbody td.check-cell input") if has_rows else None
+            list_overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+
+            page.click("#view-card-btn")
+            page.wait_for_selector("#card-grid-view:not([hidden])")
+            self._wait_raf(page, 2)
+            card_cb = _rect(page, "#card-select-all")
+            card_bar = _rect(page, ".card-header-bar")
+            card_slot = _rect(page, ".card-check-slot")
+            card_overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+
+            for key in ("x", "y", "width", "height"):
+                self.assertLessEqual(
+                    abs(list_cb[key] - card_cb[key]),
+                    0.01,
+                    f"{label}: {key} mismatch list={list_cb} card={card_cb}",
+                )
+            self.assertLessEqual(abs(th_rect["width"] - 38.0), 0.05, f"{label}: th width={th_rect['width']}")
+            self.assertLessEqual(abs(th_rect["height"] - 39.0), 0.05, f"{label}: th height={th_rect['height']}")
+            self.assertLessEqual(abs(card_slot["width"] - 38.0), 0.05, f"{label}: card slot width={card_slot['width']}")
+            self.assertLessEqual(abs(card_bar["height"] - 39.0), 0.05, f"{label}: card bar height={card_bar['height']}")
+            if has_rows and row_cb is not None:
+                sa_cx = list_cb["x"] + list_cb["width"] / 2.0
+                row_cx = row_cb["x"] + row_cb["width"] / 2.0
+                self.assertLessEqual(abs(sa_cx - row_cx), 0.01, f"{label}: row center {row_cx} != select-all {sa_cx}")
+            self.assertLessEqual(list_overflow, 0, f"{label}: list overflow={list_overflow}")
+            self.assertLessEqual(card_overflow, 0, f"{label}: card overflow={card_overflow}")
+
+            page.click("#view-list-btn")
+            page.wait_for_selector("#file-table:not([hidden])")
+            self._wait_raf(page, 2)
+
+        def _check_all_selection_states(page, label: str) -> None:
+            _assert_exact_align(page, f"{label}:unchecked", has_rows=True)
+            page.locator("tbody td.check-cell input").first.check()
+            page.wait_for_selector("#bulk-bar:not([hidden])")
+            self.assertTrue(page.evaluate("() => document.getElementById('select-all').indeterminate"))
+            self.assertTrue(page.evaluate("() => document.getElementById('card-select-all').indeterminate"))
+            _assert_exact_align(page, f"{label}:indeterminate", has_rows=True)
+            page.click("#select-all")
+            self.assertTrue(page.evaluate("() => document.getElementById('select-all').checked"))
+            self.assertFalse(page.evaluate("() => document.getElementById('select-all').indeterminate"))
+            self.assertTrue(page.evaluate("() => document.getElementById('card-select-all').checked"))
+            _assert_exact_align(page, f"{label}:checked", has_rows=True)
+            page.click("#bulk-clear-btn")
+            page.wait_for_selector("#bulk-bar[hidden]", state="attached")
+
+        # 1. Empty, few, wide/ultrawide viewports (1280px - 3440px)
+        d_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        d_page.goto(f"{srv.base_url}/empty", wait_until="networkidle")
+        self._wait_ready(d_page)
+        _assert_exact_align(d_page, "1280-light-empty", has_rows=False)
+        d_page.set_viewport_size({"width": 1920, "height": 1080})
+        self._wait_raf(d_page, 2)
+        _assert_exact_align(d_page, "1920-light-empty", has_rows=False)
+
+        d_page.set_viewport_size({"width": 1280, "height": 800})
+        d_page.goto(f"{srv.base_url}/few", wait_until="networkidle")
+        self._wait_ready(d_page)
+        _check_all_selection_states(d_page, "1280-light-few")
+
+        d_page.goto(f"{srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(d_page)
+        for vp in ((1440, 900), (1728, 1000), (1920, 1080), (2560, 1440), (3440, 1440)):
+            d_page.set_viewport_size({"width": vp[0], "height": vp[1]})
+            self._wait_raf(d_page, 2)
+            _check_all_selection_states(d_page, f"{vp[0]}x{vp[1]}-light-many")
+
+        # 2. DPR 2 (Light 1280x800 and Dark 1920x1080)
+        dpr_light = self._open_page(viewport=(1280, 800), color_scheme="light", device_scale_factor=2)
+        dpr_light.goto(f"{srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(dpr_light)
+        _check_all_selection_states(dpr_light, "1280-dpr2-light-many")
+
+        dpr_dark = self._open_page(viewport=(1920, 1080), color_scheme="dark", device_scale_factor=2)
+        dpr_dark.goto(f"{srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(dpr_dark)
+        _check_all_selection_states(dpr_dark, "1920-dpr2-dark-many")
+
+        # 3. Dark + prefers-reduced-motion: reduce & --read-only
+        rm_dark = self._open_page(viewport=(1920, 1080), color_scheme="dark", reduced_motion="reduce")
+        rm_dark.goto(f"{srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(rm_dark)
+        _check_all_selection_states(rm_dark, "1920-dark-rm-many")
+
+        ro_wide = self._open_page(viewport=(2560, 1440), color_scheme="dark")
+        ro_wide.goto(f"{ro_srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(ro_wide)
+        _check_all_selection_states(ro_wide, "2560-dark-ro-many")
+
+        ro_mob = self._open_page(viewport=(360, 740), color_scheme="light")
+        ro_mob.goto(f"{ro_srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(ro_mob)
+        _check_all_selection_states(ro_mob, "360-light-ro-many")
+
+        # 4. .file-table border model & focus accent bar (Light + Dark) vs diff tables
+        for scheme in ("light", "dark"):
+            b_page = self._open_page(viewport=(1280, 800), color_scheme=scheme)
+            b_page.goto(f"{srv.base_url}/many", wait_until="networkidle")
+            self._wait_ready(b_page)
+            b_page.locator('tr[data-path="/many/a.txt"]').click()
+            focused = b_page.evaluate(
+                """() => {
+                    const tbl = getComputedStyle(document.getElementById('file-table'));
+                    const tr = document.querySelector('tr.focused');
+                    const td0 = tr.querySelector('td:first-child');
+                    return {
+                        bc: tbl.borderCollapse,
+                        bs: tbl.borderSpacing,
+                        trShadow: getComputedStyle(tr).boxShadow,
+                        td0Shadow: getComputedStyle(td0).boxShadow,
+                    };
+                }"""
+            )
+            self.assertEqual(focused["bc"], "separate", f"{scheme}: file-table border-collapse")
+            self.assertTrue(focused["bs"].startswith("0px"), f"{scheme}: border-spacing={focused['bs']}")
+            self.assertEqual(focused["trShadow"], "none", f"{scheme}: tr should not hold focus shadow")
+            self.assertIn("inset", focused["td0Shadow"], f"{scheme}: td0 missing inset bar")
+            self.assertIn("3px 0px 0px", focused["td0Shadow"], f"{scheme}: td0 missing 3px bar")
+
+            b_page.locator('tr[data-path="/many/a.txt"] input').check()
+            b_page.wait_for_selector("tr.selected")
+            sel_focused = b_page.evaluate(
+                """() => {
+                    const tr = document.querySelector('tr.selected');
+                    tr.classList.add('focused');
+                    const out = {
+                        trShadow: getComputedStyle(tr).boxShadow,
+                        td0Shadow: getComputedStyle(tr.querySelector('td:first-child')).boxShadow,
+                    };
+                    tr.classList.remove('focused');
+                    return out;
+                }"""
+            )
+            self.assertEqual(sel_focused["trShadow"], "none")
+            self.assertIn("inset", sel_focused["td0Shadow"])
+            self.assertIn("3px 0px 0px", sel_focused["td0Shadow"])
+
+            if scheme == "light":
+                b_page.locator('tr[data-path="/many/b.txt"] input').check()
+                b_page.click("#bulk-diff-btn")
+                b_page.wait_for_selector("#diff-dialog[open] .diff-table")
+                self.assertEqual(
+                    b_page.evaluate("() => getComputedStyle(document.querySelector('.diff-table')).borderCollapse"),
+                    "collapse",
+                )
+                b_page.click("#diff-close-btn")
+                b_page.click("#bulk-clear-btn")
+                b_page.locator('tr[data-path="/many/bin1.bin"] input').check()
+                b_page.locator('tr[data-path="/many/bin2.bin"] input').check()
+                b_page.click("#bulk-diff-btn")
+                b_page.wait_for_selector("#diff-dialog[open] .diff-meta-table")
+                self.assertEqual(
+                    b_page.evaluate("() => getComputedStyle(document.querySelector('.diff-meta-table')).borderCollapse"),
+                    "collapse",
+                )
+                b_page.click("#diff-close-btn")
+
+        # 5. Real column-resizer drags persist [38, null, sizeW, modW, 112], stay aligned when widened, and reset <=680px
+        drag_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        drag_page.goto(f"{srv.base_url}/many", wait_until="networkidle")
+        self._wait_ready(drag_page)
+
+        h0 = drag_page.locator(".column-resizer").nth(0).bounding_box()
+        assert h0 is not None
+        drag_page.mouse.move(h0["x"] + h0["width"] / 2.0, h0["y"] + h0["height"] / 2.0)
+        drag_page.mouse.down()
+        drag_page.mouse.move(h0["x"] - 120, h0["y"] + h0["height"] / 2.0, steps=5)
+        drag_page.mouse.up()
+
+        h1 = drag_page.locator(".column-resizer").nth(1).bounding_box()
+        assert h1 is not None
+        drag_page.mouse.move(h1["x"] + h1["width"] / 2.0, h1["y"] + h1["height"] / 2.0)
+        drag_page.mouse.down()
+        drag_page.mouse.move(h1["x"] + 80, h1["y"] + h1["height"] / 2.0, steps=5)
+        drag_page.mouse.up()
+
+        saved_raw = drag_page.evaluate("() => localStorage.getItem('tfb_col_widths_v2')")
+        self.assertIsNotNone(saved_raw)
+        saved = json.loads(saved_raw or "[]")
+        self.assertEqual(len(saved), 5)
+        self.assertEqual(saved[0], 38)
+        self.assertIsNone(saved[1])
+        self.assertEqual(saved[4], 112)
+        size_w, mod_w = saved[2], saved[3]
+        self.assertGreaterEqual(size_w, 96)
+        self.assertGreaterEqual(mod_w, 150)
+
+        col_styles = drag_page.evaluate("() => Array.from(document.querySelectorAll('#file-table col')).map(c => c.style.width)")
+        self.assertEqual(col_styles, ["38px", "auto", f"{size_w}px", f"{mod_w}px", "112px"])
+
+        drag_page.set_viewport_size({"width": 2560, "height": 1440})
+        self._wait_raf(drag_page, 2)
+        _assert_exact_align(drag_page, "drag-widened-2560", has_rows=True)
+        drag_page.reload(wait_until="networkidle")
+        self._wait_ready(drag_page)
+        _assert_exact_align(drag_page, "drag-reloaded-2560", has_rows=True)
+
+        for narrow_vp in ((680, 800), (360, 740)):
+            drag_page.set_viewport_size({"width": narrow_vp[0], "height": narrow_vp[1]})
+            self._wait_raf(drag_page, 2)
+            _assert_exact_align(drag_page, f"drag-narrow-{narrow_vp[0]}", has_rows=True)
+            size_th_w = drag_page.evaluate("() => document.querySelectorAll('#file-table th')[2].getBoundingClientRect().width")
+            self.assertLess(size_th_w, size_w, f"{narrow_vp}: .col-size did not reset from {size_w}px ({size_th_w}px)")
+
+        # 6. Self-healing poisoned & malformed tfb_col_widths_v2 across List/Card boots and 2560px
+        for vp, init_view, raw_val, lbl in (
+            ((1280, 800), "list", json.dumps([65, 900, 1500, 1500, 180]), "poisoned-1280-list"),
+            ((1280, 800), "card", json.dumps([65, 900, 1500, 1500, 180]), "poisoned-1280-card"),
+            ((2560, 1440), "list", json.dumps([65, 900, 1500, 1500, 180]), "poisoned-2560-list"),
+            ((1280, 800), "list", "not-json", "corrupt-json-1280"),
+            ((1280, 800), "list", '[38, null, -50, "bad", 112]', "corrupt-types-1280"),
+        ):
+            p_page = self._open_page(viewport=vp, color_scheme="light")
+            p_page.add_init_script(
+                f"localStorage.setItem('tfb_col_widths_v2', {json.dumps(raw_val)});"
+                f"localStorage.setItem('tfb_view_v2', {json.dumps(init_view)});"
+            )
+            p_page.goto(f"{srv.base_url}/many", wait_until="networkidle")
+            if init_view == "card":
+                p_page.wait_for_selector("#card-grid-view:not([hidden])")
+                p_page.wait_for_selector("#sync-status.live", timeout=5000)
+                p_page.click("#view-list-btn")
+                p_page.wait_for_selector("#file-table:not([hidden])")
+            self._wait_ready(p_page)
+            self._wait_raf(p_page, 2)
+            state_info = p_page.evaluate(
+                """() => {
+                    const cols = Array.from(document.querySelectorAll('#file-table col')).map(c => c.style.width);
+                    const th1 = document.querySelectorAll('#file-table th')[1].getBoundingClientRect().width;
+                    const tw = document.getElementById('table-wrap');
+                    return { cols, th1, wrapCW: tw.clientWidth, wrapSW: tw.scrollWidth };
+                }"""
+            )
+            self.assertEqual((state_info["cols"][0], state_info["cols"][1], state_info["cols"][4]), ("38px", "auto", "112px"), lbl)
+            self.assertGreaterEqual(state_info["th1"], 220.0, f"{lbl}: Name col shrunk to {state_info['th1']}")
+            self.assertLessEqual(state_info["wrapSW"], state_info["wrapCW"], f"{lbl}: table-wrap overflow {state_info}")
+            _assert_exact_align(p_page, lbl, has_rows=True)
+
+    def test_v235_card_sort_alignment_and_inline_dropdown_width_matching(self) -> None:
+        root = self._make_temp_dir()
+        (root / "empty").mkdir()
+        few = root / "few"
+        few.mkdir()
+        for i in range(1, 4):
+            (few / f"small_{i}.txt").write_text(f"s{i}\n", encoding="utf-8")
+
+        many = root / "many"
+        many.mkdir()
+        for i in range(1, 5):
+            (many / f"folder_{i}").mkdir()
+        for i in range(1, 46):
+            (many / f"item_{i:02d}.txt").write_text(f"row {i}\n", encoding="utf-8")
+
+        deep = root / "alpha" / "beta" / "gamma" / "delta"
+        deep.mkdir(parents=True)
+        (deep / "leaf.txt").write_text("deep\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        ro_srv = self._start_bundle_server(root, extra_args=["--read-only"])
+
+        # 1. Card Mode sort control & #sort-panel across viewports, folders, themes, and --read-only
+        card_cases = (
+            (srv.base_url, "/empty", (1280, 800), "light", False),
+            (srv.base_url, "/few", (1280, 800), "light", False),
+            (srv.base_url, "/many", (1280, 800), "light", False),
+            (srv.base_url, "/many", (1280, 800), "dark", False),
+            (srv.base_url, "/many", (1920, 1080), "light", False),
+            (srv.base_url, "/many", (480, 800), "light", False),
+            (ro_srv.base_url, "/many", (360, 740), "dark", True),
+        )
+        for base_url, sub, vp, scheme, is_ro in card_cases:
+            lbl = f"card-{vp[0]}x{vp[1]}-{scheme}-ro{int(is_ro)}{sub}"
+            page = self._open_page(viewport=vp, color_scheme=scheme)
+            page.goto(f"{base_url}{sub}", wait_until="networkidle")
+            self._wait_ready(page)
+            if is_ro:
+                self.assertTrue(page.locator("#write-controls").is_hidden(), lbl)
+            page.click("#view-card-btn")
+            page.wait_for_selector("#card-grid-view:not([hidden])")
+            self._wait_raf(page, 2)
+
+            for opt in ("name", "size", "mtime"):
+                page.click("#sort-trigger")
+                page.wait_for_selector("#sort-panel:not([hidden])")
+                page.locator(f'#sort-panel [data-value="{opt}"]').click()
+                page.click("#sort-trigger")
+                page.wait_for_selector("#sort-panel:not([hidden])")
+                self._wait_raf(page, 2)
+                m = page.evaluate(
+                    """() => {
+                        const bar = document.querySelector('.card-header-bar');
+                        const grp = document.querySelector('.sort-control-group').getBoundingClientRect();
+                        const trig = document.getElementById('sort-trigger').getBoundingClientRect();
+                        const dir = document.getElementById('sort-dir-btn').getBoundingClientRect();
+                        const panel = document.getElementById('sort-panel').getBoundingClientRect();
+                        const wrapEl = document.getElementById('table-wrap');
+                        const wrap = wrapEl.getBoundingClientRect();
+                        const grid = document.getElementById('card-grid-view');
+                        const gridR = grid.getBoundingClientRect();
+                        const gridPR = parseFloat(getComputedStyle(grid).paddingRight);
+                        const tCS = getComputedStyle(document.getElementById('sort-trigger'));
+                        const dCS = getComputedStyle(document.getElementById('sort-dir-btn'));
+                        const dirLabel = document.querySelector('.sort-dir-label');
+                        const items = Array.from(document.querySelectorAll('#sort-panel .menu-item')).map((el) => ({
+                            fs: getComputedStyle(el).fontSize,
+                            ws: getComputedStyle(el).whiteSpace,
+                        }));
+                        return {
+                            barPR: getComputedStyle(bar).paddingRight,
+                            grpRightDiff: Math.abs(grp.right - (gridR.right - gridPR)),
+                            panelDiff: Math.abs(panel.width - trig.width),
+                            panelRightDiff: Math.abs(panel.right - trig.right),
+                            panelInWrap: panel.left >= wrap.left - 0.5 && panel.right <= wrap.right + 0.5,
+                            panelInVP: panel.left >= 0 && panel.right <= window.innerWidth,
+                            seamGap: Math.abs(dir.left - trig.right),
+                            tFS: tCS.fontSize,
+                            dFS: dCS.fontSize,
+                            tPad: tCS.padding,
+                            dPad: dCS.padding,
+                            dirLabelDisplay: getComputedStyle(dirLabel).display,
+                            ov: document.documentElement.scrollWidth - window.innerWidth,
+                            wrapHOv: wrapEl.scrollWidth - wrapEl.clientWidth,
+                            items,
+                        };
+                    }"""
+                )
+                case_lbl = f"{lbl} sort={opt}"
+                expected_pr = "10px" if vp[0] <= 480 else "14px"
+                self.assertEqual(m["barPR"], expected_pr, case_lbl)
+                self.assertLessEqual(m["grpRightDiff"], 0.5, f"{case_lbl}: grpRightDiff={m['grpRightDiff']}")
+                self.assertLessEqual(m["panelRightDiff"], 0.5, f"{case_lbl}: panelRightDiff={m['panelRightDiff']}")
+                if vp[0] >= 1280:
+                    self.assertLessEqual(m["panelDiff"], 0.5, f"{case_lbl}: panelDiff={m['panelDiff']}")
+                    self.assertEqual(m["tPad"], "0px 9px", case_lbl)
+                    self.assertEqual(m["dPad"], "0px 9px", case_lbl)
+                else:
+                    self.assertEqual(m["dirLabelDisplay"], "none", case_lbl)
+                self.assertEqual(m["tFS"], "12px", case_lbl)
+                self.assertEqual(m["dFS"], "12px", case_lbl)
+                self.assertLessEqual(m["seamGap"], 2.0, f"{case_lbl}: seamGap={m['seamGap']}")
+                self.assertTrue(m["panelInWrap"], f"{case_lbl}: #sort-panel escaped #table-wrap")
+                self.assertTrue(m["panelInVP"], f"{case_lbl}: #sort-panel escaped viewport")
+                self.assertLessEqual(m["ov"], 0, f"{case_lbl}: doc overflow={m['ov']}")
+                self.assertLessEqual(m["wrapHOv"], 0, f"{case_lbl}: wrap overflow={m['wrapHOv']}")
+                for it in m["items"]:
+                    self.assertEqual(it["fs"], "12px", case_lbl)
+                    self.assertEqual(it["ws"], "nowrap", case_lbl)
+                page.keyboard.press("Escape")
+                self.assertTrue(page.locator("#sort-panel").is_hidden(), case_lbl)
+
+            if sub == "/many" and vp == (1280, 800) and scheme == "light":
+                # Scroll Card grid vertically and confirm #sort-panel remains visible inside #table-wrap.
+                page.evaluate("() => { document.getElementById('table-wrap').scrollTop = 300; }")
+                self._wait_raf(page, 2)
+                page.click("#sort-trigger")
+                page.wait_for_selector("#sort-panel:not([hidden])")
+                sc_ok = page.evaluate(
+                    """() => {
+                        const p = document.getElementById('sort-panel').getBoundingClientRect();
+                        const w = document.getElementById('table-wrap').getBoundingClientRect();
+                        return p.left >= w.left - 0.5 && p.right <= w.right + 0.5 && p.top >= 0 && p.bottom <= window.innerHeight;
+                    }"""
+                )
+                self.assertTrue(sc_ok, "scrolled #sort-panel must stay inside #table-wrap and viewport")
+                page.keyboard.press("Escape")
+
+                # Keyboard ArrowDown + Escape on #sort-trigger.
+                page.locator("#sort-trigger").focus()
+                page.keyboard.press("ArrowDown")
+                page.wait_for_selector("#sort-panel:not([hidden])")
+                page.keyboard.press("Escape")
+                self.assertTrue(page.locator("#sort-panel").is_hidden())
+
+                # Selection hides .sort-control-group with 0px shift on #card-grid-view.
+                page.evaluate("() => { document.getElementById('table-wrap').scrollTop = 0; }")
+                self._wait_raf(page, 2)
+                grid_y_before = page.evaluate("() => document.getElementById('card-grid-view').getBoundingClientRect().y")
+                page.locator("#card-grid-view .file-card .card-check").first.check(force=True)
+                page.wait_for_selector("#bulk-bar:not([hidden])")
+                self.assertEqual(
+                    page.evaluate("() => getComputedStyle(document.querySelector('.sort-control-group')).visibility"),
+                    "hidden",
+                )
+                grid_y_after = page.evaluate("() => document.getElementById('card-grid-view').getBoundingClientRect().y")
+                self.assertLessEqual(abs(grid_y_after - grid_y_before), 0.5)
+                self.assertLessEqual(page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 0)
+
+        # 2. Inline dropdowns (#upload-more-panel, #conflict-panel) and mobile toolbar layout
+        for vp, scheme in (((1280, 800), "light"), ((1280, 800), "dark"), ((1920, 1080), "light"), ((480, 800), "light"), ((360, 740), "dark")):
+            lbl = f"toolbar-{vp[0]}x{vp[1]}-{scheme}"
+            page = self._open_page(viewport=vp, color_scheme=scheme)
+            page.goto(f"{srv.base_url}/few", wait_until="networkidle")
+            self._wait_ready(page)
+
+            page.click("#upload-more-btn")
+            page.wait_for_selector("#upload-more-panel:not([hidden])")
+            self._wait_raf(page, 2)
+            um = page.evaluate(
+                """() => {
+                    const grp = document.getElementById('upload-dropdown').getBoundingClientRect();
+                    const pan = document.getElementById('upload-more-panel').getBoundingClientRect();
+                    const it = document.querySelector('#upload-more-panel .menu-item');
+                    const itCS = getComputedStyle(it);
+                    return {
+                        diff: Math.abs(pan.width - grp.width),
+                        inVP: pan.left >= 0 && pan.right <= window.innerWidth,
+                        fs: itCS.fontSize,
+                        jc: itCS.justifyContent,
+                        ws: itCS.whiteSpace,
+                        h: it.getBoundingClientRect().height,
+                        ov: document.documentElement.scrollWidth - window.innerWidth,
+                    };
+                }"""
+            )
+            page.keyboard.press("Escape")
+            self.assertEqual(um["fs"], "13px", lbl)
+            self.assertEqual(um["jc"], "center", lbl)
+            self.assertEqual(um["ws"], "nowrap", lbl)
+            self.assertTrue(um["inVP"], f"{lbl}: #upload-more-panel escaped viewport")
+            self.assertLessEqual(um["ov"], 0, f"{lbl}: upload overflow={um['ov']}")
+            if vp[0] >= 1280:
+                self.assertLessEqual(um["diff"], 0.5, f"{lbl}: upload panel diff={um['diff']}")
+
+            for pol in ("rename", "overwrite", "skip"):
+                page.click("#conflict-trigger")
+                page.wait_for_selector("#conflict-panel:not([hidden])")
+                page.locator(f'#conflict-panel [data-value="{pol}"]').click()
+                page.click("#conflict-trigger")
+                page.wait_for_selector("#conflict-panel:not([hidden])")
+                self._wait_raf(page, 2)
+                cm = page.evaluate(
+                    """() => {
+                        const tlCS = getComputedStyle(document.querySelector('.toolbar-left'));
+                        const up = document.getElementById('upload-dropdown').getBoundingClientRect();
+                        const trig = document.getElementById('conflict-trigger').getBoundingClientRect();
+                        const nf = document.getElementById('new-folder-btn').getBoundingClientRect();
+                        const pan = document.getElementById('conflict-panel').getBoundingClientRect();
+                        const items = Array.from(document.querySelectorAll('#conflict-panel .menu-item')).map((el) => ({
+                            fs: getComputedStyle(el).fontSize,
+                            ws: getComputedStyle(el).whiteSpace,
+                            h: el.getBoundingClientRect().height,
+                        }));
+                        return {
+                            tlGap: tlCS.gap,
+                            singleRow: Math.abs(up.top - trig.top) < 2 && Math.abs(up.top - nf.top) < 2,
+                            diff: Math.abs(pan.width - trig.width),
+                            inVP: pan.left >= 0 && pan.right <= window.innerWidth,
+                            ov: document.documentElement.scrollWidth - window.innerWidth,
+                            items,
+                        };
+                    }"""
+                )
+                page.keyboard.press("Escape")
+                pol_lbl = f"{lbl} conflict={pol}"
+                self.assertTrue(cm["inVP"], f"{pol_lbl}: #conflict-panel escaped viewport")
+                self.assertLessEqual(cm["ov"], 0, f"{pol_lbl}: overflow={cm['ov']}")
+                for it in cm["items"]:
+                    self.assertEqual(it["fs"], "13px", pol_lbl)
+                    self.assertEqual(it["ws"], "nowrap", pol_lbl)
+                if vp[0] >= 1280:
+                    self.assertLessEqual(cm["diff"], 0.5, f"{pol_lbl}: conflict panel diff={cm['diff']}")
+                    self.assertLessEqual(abs(um["h"] - cm["items"][0]["h"]), 0.5, pol_lbl)
+                else:
+                    self.assertIn(cm["tlGap"], ("6px", "6px 6px"), pol_lbl)
+                    if pol in ("rename", "skip"):
+                        self.assertTrue(cm["singleRow"], f"{pol_lbl}: toolbar wrapped unexpectedly")
+
+            if vp == (1280, 800) and scheme == "light":
+                page.locator("#conflict-trigger").focus()
+                page.keyboard.press("ArrowDown")
+                page.wait_for_selector("#conflict-panel:not([hidden])")
+                page.keyboard.press("Escape")
+                self.assertTrue(page.locator("#conflict-panel").is_hidden())
+
+        # 3. Fixed .menu-popover menus (#row-menu and #crumb-menu) keep min-width: 164px untouched
+        pop_page = self._open_page(viewport=(1280, 800), color_scheme="light")
+        pop_page.goto(f"{srv.base_url}/few", wait_until="networkidle")
+        self._wait_ready(pop_page)
+
+        # Single-row context menu
+        pop_page.locator('tr[data-path="/few/small_1.txt"]').click(button="right")
+        pop_page.wait_for_selector("#row-menu:not([hidden])")
+        rm_single = pop_page.evaluate("() => ({ minW: getComputedStyle(document.getElementById('row-menu')).minWidth, w: document.getElementById('row-menu').getBoundingClientRect().width })")
+        self.assertEqual(rm_single["minW"], "164px")
+        self.assertGreaterEqual(rm_single["w"], 164.0)
+        pop_page.keyboard.press("Escape")
+
+        # Bulk selection context menu
+        pop_page.locator('tr[data-path="/few/small_1.txt"] input').check()
+        pop_page.locator('tr[data-path="/few/small_2.txt"] input').check()
+        pop_page.locator('tr[data-path="/few/small_1.txt"]').click(button="right")
+        pop_page.wait_for_selector("#row-menu:not([hidden])")
+        rm_bulk = pop_page.evaluate("() => ({ minW: getComputedStyle(document.getElementById('row-menu')).minWidth, w: document.getElementById('row-menu').getBoundingClientRect().width })")
+        self.assertEqual(rm_bulk["minW"], "164px")
+        self.assertGreaterEqual(rm_bulk["w"], 164.0)
+        pop_page.keyboard.press("Escape")
+        pop_page.click("#bulk-clear-btn")
+
+        # Blank-canvas context menu
+        pop_page.locator("#table-wrap").click(button="right", position={"x": 400, "y": 500})
+        pop_page.wait_for_selector("#row-menu:not([hidden])")
+        rm_canvas = pop_page.evaluate("() => ({ minW: getComputedStyle(document.getElementById('row-menu')).minWidth, w: document.getElementById('row-menu').getBoundingClientRect().width })")
+        self.assertEqual(rm_canvas["minW"], "164px")
+        self.assertGreaterEqual(rm_canvas["w"], 164.0)
+        pop_page.keyboard.press("Escape")
+
+        # Breadcrumb overflow #crumb-menu at 360x740
+        crumb_page = self._open_page(viewport=(360, 740), color_scheme="light")
+        crumb_page.goto(f"{srv.base_url}/alpha/beta/gamma/delta", wait_until="networkidle")
+        self._wait_ready(crumb_page)
+        crumb_page.wait_for_selector(".crumb-ellipsis")
+        crumb_page.click(".crumb-ellipsis")
+        crumb_page.wait_for_selector("#crumb-menu:not([hidden])")
+        cm_info = crumb_page.evaluate(
+            """() => {
+                const el = document.getElementById('crumb-menu');
+                const r = el.getBoundingClientRect();
+                return {
+                    minW: getComputedStyle(el).minWidth,
+                    w: r.width,
+                    inVP: r.left >= 0 && r.right <= window.innerWidth,
+                    ov: document.documentElement.scrollWidth - window.innerWidth,
+                };
+            }"""
+        )
+        self.assertEqual(cm_info["minW"], "164px")
+        self.assertGreaterEqual(cm_info["w"], 164.0)
+        self.assertTrue(cm_info["inVP"])
+        self.assertLessEqual(cm_info["ov"], 0)
+
+    def test_v235_defect_01_col_name_must_not_collapse_to_zero_on_narrow_desktop_or_resize(self) -> None:
+        root = self._make_temp_dir()
+        for i in range(10):
+            (root / f"item_{i:02d}.txt").write_text(f"row {i}\n", encoding="utf-8")
+        srv = self._start_bundle_server(root)
+
+        def _measure(page) -> dict[str, object]:
+            return page.evaluate(
+                """() => {
+                    const ths = Array.from(document.querySelectorAll('#file-table th')).map((h) => h.getBoundingClientRect().width);
+                    const lcb = document.getElementById('select-all').getBoundingClientRect();
+                    return { ths, cbX: lcb.x, cbY: lcb.y };
+                }"""
+            )
+
+        def _assert_readable_and_aligned(page, label: str) -> None:
+            m = _measure(page)
+            ths = m["ths"]
+            self.assertAlmostEqual(ths[0], 38.0, delta=0.05, msg=f"{label}: col-check={ths[0]}")
+            self.assertAlmostEqual(ths[4], 112.0, delta=0.05, msg=f"{label}: col-actions={ths[4]}")
+            self.assertGreaterEqual(ths[1], 220.0, msg=f"{label}: col-name collapsed to {ths[1]:.1f}px (ths={ths})")
+            page.click("#view-card-btn")
+            page.wait_for_selector("#card-grid-view:not([hidden])")
+            self._wait_raf(page, 2)
+            ccb = page.evaluate("() => { const r = document.getElementById('card-select-all').getBoundingClientRect(); return { x: r.x, y: r.y }; }")
+            self.assertLessEqual(abs(m["cbX"] - ccb["x"]), 0.01, f"{label}: dx mismatch")
+            self.assertLessEqual(abs(m["cbY"] - ccb["y"]), 0.01, f"{label}: dy mismatch")
+            page.click("#view-list-btn")
+            page.wait_for_selector("#file-table:not([hidden])")
+            self._wait_raf(page, 2)
+
+        # Scenario A: Half-screen desktop (720x800, 700x800) reload with saved wide / poisoned widths
+        for vp in ((720, 800), (700, 800)):
+            for saved in ([38, None, 1400, 200, 112], [65, 900, 1500, 1500, 180]):
+                pg = self._open_page(viewport=vp, color_scheme="light")
+                pg.add_init_script(f"localStorage.setItem('tfb_col_widths_v2', {json.dumps(json.dumps(saved))});")
+                pg.goto(f"{srv.base_url}/", wait_until="networkidle")
+                self._wait_ready(pg)
+                self._wait_raf(pg, 2)
+                _assert_readable_and_aligned(pg, f"ScenarioA-{vp[0]}x{vp[1]}-{saved}")
+
+        # Scenario B: Mobile/narrow (360x740) boot with wide saved widths -> widen to 1280x800
+        mob = self._open_page(viewport=(360, 740), color_scheme="light")
+        mob.add_init_script(f"localStorage.setItem('tfb_col_widths_v2', {json.dumps(json.dumps([38, None, 1500, 1500, 112]))});")
+        mob.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.set_viewport_size({"width": 1280, "height": 800})
+        self._wait_raf(mob, 2)
+        _assert_readable_and_aligned(mob, "ScenarioB-360to1280")
+
+        # Scenario C: Live drag on 2560x1440 -> shrink window without reload to 1280x800 and 720x800
+        wide = self._open_page(viewport=(2560, 1440), color_scheme="light")
+        wide.goto(f"{srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(wide)
+        h0 = wide.locator(".column-resizer").nth(0).bounding_box()
+        assert h0 is not None
+        wide.mouse.move(h0["x"] + h0["width"] / 2.0, h0["y"] + h0["height"] / 2.0)
+        wide.mouse.down()
+        wide.mouse.move(h0["x"] - 1100, h0["y"] + h0["height"] / 2.0, steps=5)
+        wide.mouse.up()
+        for shrink_vp in ((1280, 800), (720, 800)):
+            wide.set_viewport_size({"width": shrink_vp[0], "height": shrink_vp[1]})
+            self._wait_raf(wide, 2)
+            _assert_readable_and_aligned(wide, f"ScenarioC-2560drag-to-{shrink_vp[0]}x{shrink_vp[1]}")
