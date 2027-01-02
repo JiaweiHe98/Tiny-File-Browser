@@ -2698,6 +2698,111 @@ class HttpApiFeatureTests(ServerCase):
         self.assertEqual((dst_dir / "mv_nc_dir" / "item.txt").read_bytes(), b"dir-payload")
         self.assertEqual((dst_dir / "mv_nc_file.txt").read_bytes(), b"file-payload")
 
+    def test_v240_wave1_api_search_truncation_reason_and_result_limit(self) -> None:
+        # Empty query and complete search
+        (self.root / "solo_hit.txt").write_text("s", encoding="utf-8")
+        st_e, _, d_e = self.json_request("GET", "/_tfb/api/search?path=/&q=")
+        self.assertEqual(st_e, 200)
+        self.assertEqual(d_e["entries"], [])
+        self.assertIs(d_e["truncated"], False)
+        self.assertIsNone(d_e["truncation_reason"])
+        self.assertEqual(d_e["result_limit"], 200)
+
+        st_c, _, d_c = self.json_request("GET", "/_tfb/api/search?path=/&q=solo_hit")
+        self.assertEqual(st_c, 200)
+        self.assertEqual(len(d_c["entries"]), 1)
+        self.assertIs(d_c["truncated"], False)
+        self.assertIsNone(d_c["truncation_reason"])
+        self.assertEqual(d_c["result_limit"], 200)
+
+        # Real 205-file limit truncation
+        for idx in range(205):
+            (self.root / f"tfbmatch-{idx + 1:03d}.txt").write_text("x", encoding="utf-8")
+        st_lim, _, d_lim = self.json_request("GET", "/_tfb/api/search?path=/&q=tfbmatch")
+        self.assertEqual(st_lim, 200)
+        self.assertEqual(len(d_lim["entries"]), 200)
+        self.assertIs(d_lim["truncated"], True)
+        self.assertEqual(d_lim["truncation_reason"], "limit")
+        self.assertEqual(d_lim["result_limit"], 200)
+
+        # Hidden-subtree pruning flips truncation between False/None and True/"limit"
+        hid_dir = self.root / ".hidden_api"
+        hid_dir.mkdir()
+        for idx in range(205):
+            (hid_dir / f"hidq-{idx:03d}.txt").write_text("h", encoding="utf-8")
+        (self.root / "hidq_vis_1.txt").write_text("v", encoding="utf-8")
+        (self.root / "hidq_vis_2.txt").write_text("v", encoding="utf-8")
+
+        st_h0, _, d_h0 = self.json_request("GET", "/_tfb/api/search?path=/&q=hidq&include_hidden=0")
+        self.assertEqual(st_h0, 200)
+        self.assertEqual(len(d_h0["entries"]), 2)
+        self.assertIs(d_h0["truncated"], False)
+        self.assertIsNone(d_h0["truncation_reason"])
+        self.assertEqual(d_h0["result_limit"], 200)
+
+        st_h1, _, d_h1 = self.json_request("GET", "/_tfb/api/search?path=/&q=hidq&include_hidden=1")
+        self.assertEqual(st_h1, 200)
+        self.assertEqual(len(d_h1["entries"]), 200)
+        self.assertIs(d_h1["truncated"], True)
+        self.assertEqual(d_h1["truncation_reason"], "limit")
+        self.assertEqual(d_h1["result_limit"], 200)
+
+        # Immediate 0-match timeout truncation
+        import sys
+        imm_calls = {"n": 0}
+        real_monotonic = BUNDLE.time.monotonic
+
+        def _called_by_search_entries() -> bool:
+            frame = sys._getframe(1)
+            while frame is not None:
+                if frame.f_code.co_name == "search_entries":
+                    return True
+                frame = frame.f_back
+            return False
+
+        def _imm_timeout() -> float:
+            if not _called_by_search_entries():
+                return real_monotonic()
+            imm_calls["n"] += 1
+            return 10.0 if imm_calls["n"] == 1 else 999.0
+
+        with mock.patch.object(BUNDLE.time, "monotonic", side_effect=_imm_timeout):
+            st_t0, _, d_t0 = self.json_request("GET", "/_tfb/api/search?path=/&q=tfbmatch")
+        self.assertEqual(st_t0, 200)
+        self.assertEqual(d_t0["entries"], [])
+        self.assertIs(d_t0["truncated"], True)
+        self.assertEqual(d_t0["truncation_reason"], "timeout")
+        self.assertEqual(d_t0["result_limit"], 200)
+
+        # Partial-match mid-scan timeout truncation
+        part_calls = {"n": 0}
+
+        def _part_timeout() -> float:
+            if not _called_by_search_entries():
+                return real_monotonic()
+            part_calls["n"] += 1
+            return 10.0 if part_calls["n"] <= 6 else 999.0
+
+        with mock.patch.object(BUNDLE.time, "monotonic", side_effect=_part_timeout):
+            st_tp, _, d_tp = self.json_request("GET", "/_tfb/api/search?path=/&q=tfbmatch")
+        self.assertEqual(st_tp, 200)
+        self.assertGreater(len(d_tp["entries"]), 0)
+        self.assertLess(len(d_tp["entries"]), 200)
+        self.assertIs(d_tp["truncated"], True)
+        self.assertEqual(d_tp["truncation_reason"], "timeout")
+        self.assertEqual(d_tp["result_limit"], 200)
+
+        # Path boundary errors remain enforced
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            outside = Path(outside_tmp).resolve()
+            (outside / "secret.txt").write_text("s", encoding="utf-8")
+            (self.root / "ext_escape").symlink_to(outside)
+            self.assertEqual(self.request("GET", "/_tfb/api/search?path=/ext_escape&q=a")[0], 403)
+        self.assertEqual(self.request("GET", "/_tfb/api/search?path=/%00&q=a")[0], 403)
+        self.assertEqual(self.request("GET", "/_tfb/api/search?path=/../../etc&q=a")[0], 400)
+        self.assertEqual(self.request("GET", "/_tfb/api/search?path=/no_such_dir&q=a")[0], 400)
+        self.assertEqual(self.request("GET", "/_tfb/api/search?path=/solo_hit.txt&q=a")[0], 400)
+
 
 def _build_jpeg_with_ifd1_thumb(thumb_jpeg: bytes, *, cyclic: bool = False, bad_offset: bool = False) -> bytes:
     """Build a minimal JPEG containing an APP1 EXIF IFD0 -> IFD1 embedded thumbnail."""
@@ -6529,6 +6634,34 @@ class V221AuthAndReadOnlyApiTests(ServerCase):
         st_d, _, d_d = self.json_request("GET", slice_ep, headers={"X-TFB-Token": self.token})
         self.assertEqual(st_d, 409)
         self.assertEqual(d_d.get("code"), "file_changed")
+
+    def test_v240_wave1_api_search_truncation_auth_and_readonly(self) -> None:
+        for idx in range(201):
+            (self.root / f"authmatch-{idx:03d}.txt").write_text("m", encoding="utf-8")
+
+        search_ep = "/_tfb/api/search?path=/&q=authmatch"
+        self.assertEqual(self.request("GET", search_ep)[0], 401)
+        st_s, _, d_s = self.json_request("GET", search_ep, headers={"X-TFB-Token": self.token})
+        self.assertEqual(st_s, 200)
+        self.assertEqual(len(d_s["entries"]), 200)
+        self.assertIs(d_s["truncated"], True)
+        self.assertEqual(d_s["truncation_reason"], "limit")
+        self.assertEqual(d_s["result_limit"], 200)
+
+        # POST /_tfb/api/archive remains read-only-safe behind auth + CSRF
+        st_a, _, arc_bytes = self.request(
+            "POST",
+            "/_tfb/api/archive",
+            body=json.dumps({"paths": ["/authmatch-000.txt"], "format": "zip"}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-TFB-Token": self.token,
+                "X-TFB-Action": "1",
+            },
+        )
+        self.assertEqual(st_a, 200)
+        self.assertTrue(arc_bytes.startswith(b"PK"))
+
 
 
 

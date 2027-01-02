@@ -1044,6 +1044,54 @@ class DevBundleParityAndHelpersTests(unittest.TestCase):
             res_bun = _exercise(bhp, rb, BUNDLE, BUNDLE, BUNDLE)
             self.assertEqual(res_dev, res_bun)
 
+    def test_v240_wave1_search_entries_and_shell_contract_dev_bundle_parity(self) -> None:
+        import re
+        from tfb import assets as dev_assets
+        from tfb import fs as tfb_fs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for idx in range(7):
+                (root / f"par_{idx}.txt").write_text("p", encoding="utf-8")
+
+            cases = [
+                ("   ", {"limit": 5, "max_seconds": 2.0, "return_reason": False}),
+                ("   ", {"limit": 5, "max_seconds": 2.0, "return_reason": True}),
+                ("par_0", {"limit": 5, "max_seconds": 2.0, "return_reason": False}),
+                ("par_0", {"limit": 5, "max_seconds": 2.0, "return_reason": True}),
+                ("par_", {"limit": 5, "max_seconds": 2.0, "return_reason": False}),
+                ("par_", {"limit": 5, "max_seconds": 2.0, "return_reason": True}),
+                ("par_", {"limit": 5, "max_seconds": 0.0, "return_reason": True}),
+            ]
+            for query, kwargs in cases:
+                d_res = tfb_fs.search_entries(root, root, query, **kwargs)
+                b_res = BUNDLE.search_entries(root, root, query, **kwargs)
+                self.assertEqual(d_res, b_res, (query, kwargs))
+
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        dev_shell = dev_assets.render_shell_html(BUNDLE.APP_NAME, version)
+        bun_shell = BUNDLE.render_shell_html(BUNDLE.APP_NAME, version)
+        for label, html_src in (("dev", dev_shell), ("bundle", bun_shell)):
+            for needle in (
+                'id="search-truncated-banner"',
+                'id="search-truncated-text"',
+                'id="search-retry-btn"',
+                "Search time limit reached. Some directories were not scanned.",
+            ):
+                self.assertIn(needle, html_src, f"{label} shell missing {needle!r}")
+            has_unconfirmed = (
+                "Unconfirmed \u2014 check server" in html_src
+                or "Unconfirmed \\u2014 check server" in html_src
+            )
+            self.assertTrue(has_unconfirmed, f"{label} shell missing Unconfirmed — check server copy")
+            self.assertIsNone(re.search(r"<select[\s>]", html_src, re.IGNORECASE), f"{label} shell contains <select>")
+            code_only = "\n".join(
+                ln for ln in html_src.splitlines() if not ln.lstrip().startswith("//")
+            )
+            for native_dlg in ("window.alert(", "window.confirm(", "window.prompt("):
+                self.assertNotIn(native_dlg, code_only, f"{label} shell calls {native_dlg}")
+
+
 
 class ApiErrorAndEdgeCaseTests(ServerCase):
     def test_get_head_direct_file_empty_file_and_errors(self) -> None:

@@ -1559,7 +1559,9 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual(len(rows1), 1, rows1)
         self.assertEqual(rows1[0]["outcome"], "outcome_unknown", rows1)
         self.assertEqual(rows1[0]["cls"], "status-skip", rows1)
-        self.assertIn("Saved on server", rows1[0]["status"], rows1)
+        self.assertIn("Unconfirmed \u2014 check server", rows1[0]["status"], rows1)
+        self.assertNotIn("Saved on server", rows1[0]["status"], rows1)
+        self.assertNotIn("Saved as ", rows1[0]["status"], rows1)
 
         # 2. Server-renamed stem (1).ext reconciliation on dropped ACK with pre-existing dup.txt
         proxy.clear_rules()
@@ -1582,8 +1584,10 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual(len(rows2), 1, rows2)
         self.assertEqual(rows2[0]["outcome"], "outcome_unknown", rows2)
         self.assertEqual(rows2[0]["cls"], "status-skip", rows2)
-        self.assertIn("Saved as dup (1).txt", rows2[0]["status"], rows2)
-        self.assertTrue(rows2[0]["title"].endswith("dup (1).txt"), rows2)
+        self.assertIn("Unconfirmed \u2014 check server", rows2[0]["status"], rows2)
+        self.assertNotIn("Saved as ", rows2[0]["status"], rows2)
+        self.assertNotIn("Saved on server", rows2[0]["status"], rows2)
+        self.assertEqual(rows2[0]["title"], "dup.txt", rows2)
 
         # 3. Malformed 2xx non-JSON response on file upload after commit -> outcome_unknown + reconcile
         proxy.clear_rules()
@@ -1603,7 +1607,9 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual((root / "bad_json.txt").read_bytes(), b"BAD-JSON-COMMIT")
         rows3 = _get_rows()
         self.assertEqual(rows3[0]["outcome"], "outcome_unknown", rows3)
-        self.assertIn("Saved on server", rows3[0]["status"], rows3)
+        self.assertIn("Unconfirmed \u2014 check server", rows3[0]["status"], rows3)
+        self.assertNotIn("Saved on server", rows3[0]["status"], rows3)
+        self.assertNotIn("Saved as ", rows3[0]["status"], rows3)
 
         # 4. Empty-dir dropped TCP connection & malformed non-JSON 200 -> outcome_unknown + folder reconciled
         _drop_empty_dir_js = """(dirName) => {
@@ -1642,7 +1648,9 @@ class E2ECrudUploadTests(E2EBaseCase):
         rows4 = _get_rows()
         self.assertEqual(rows4[0]["outcome"], "outcome_unknown", rows4)
         self.assertEqual(rows4[0]["cls"], "status-skip", rows4)
-        self.assertIn("Saved on server", rows4[0]["status"], rows4)
+        self.assertIn("Unconfirmed \u2014 check server", rows4[0]["status"], rows4)
+        self.assertNotIn("Saved on server", rows4[0]["status"], rows4)
+        self.assertNotIn("Saved as ", rows4[0]["status"], rows4)
 
         proxy.clear_rules()
 
@@ -1658,7 +1666,9 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertTrue((root / "html_dir").is_dir())
         rows4b = _get_rows()
         self.assertEqual(rows4b[0]["outcome"], "outcome_unknown", rows4b)
-        self.assertIn("Saved on server", rows4b[0]["status"], rows4b)
+        self.assertIn("Unconfirmed \u2014 check server", rows4b[0]["status"], rows4b)
+        self.assertNotIn("Saved on server", rows4b[0]["status"], rows4b)
+        self.assertNotIn("Saved as ", rows4b[0]["status"], rows4b)
 
         # 5. 360px mobile + Dark theme + prefers-reduced-motion: reduce zero horizontal overflow
         proxy.clear_rules()
@@ -1752,7 +1762,9 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertEqual(len(rows), 1, rows)
         self.assertEqual(rows[0]["outcome"], "outcome_unknown", rows)
         self.assertEqual(rows[0]["cls"], "status-skip", rows)
-        self.assertIn("Saved on server", rows[0]["status"], rows)
+        self.assertIn("Unconfirmed \u2014 check server", rows[0]["status"], rows)
+        self.assertNotIn("Saved on server", rows[0]["status"], rows)
+        self.assertNotIn("Saved as ", rows[0]["status"], rows)
 
     def test_v225_wave3_defect_fix_empty_dirs_2xx_classification_matrix_e2e(self) -> None:
         root = self._make_temp_dir()
@@ -1813,9 +1825,9 @@ class E2ECrudUploadTests(E2EBaseCase):
             )
 
         uncertain_cases = [
-            ("dir_str_ok", b'{"ok": "true"}', True, "Saved on server"),
-            ("dir_num_ok", b'{"ok": 1}', True, "Saved on server"),
-            ("dir_null_json", b"null", True, "Saved on server"),
+            ("dir_str_ok", b'{"ok": "true"}', True, "Unconfirmed \u2014 check server"),
+            ("dir_num_ok", b'{"ok": 1}', True, "Unconfirmed \u2014 check server"),
+            ("dir_null_json", b"null", True, "Unconfirmed \u2014 check server"),
             ("dir_not_found", b"{}", False, "Not saved"),
         ]
         for dir_name, body_bytes, keep_on_disk, expected_status_sub in uncertain_cases:
@@ -1843,6 +1855,8 @@ class E2ECrudUploadTests(E2EBaseCase):
             self.assertEqual(rows[0]["outcome"], "outcome_unknown", (dir_name, rows))
             self.assertEqual(rows[0]["cls"], "status-skip", (dir_name, rows))
             self.assertIn(expected_status_sub, rows[0]["status"], (dir_name, rows))
+            self.assertNotIn("Saved on server", rows[0]["status"], (dir_name, rows))
+            self.assertNotIn("Saved as ", rows[0]["status"], (dir_name, rows))
 
         # Case 5: explicit boolean ok=false stays definitive failed / error
         proxy.clear_rules()
@@ -2619,6 +2633,456 @@ class E2ECrudUploadTests(E2EBaseCase):
         self.assertTrue((root / "pre_a.txt").exists())
         self.assertTrue((root / "pre_b.txt").exists())
         self.assertFalse((dst3 / "pre_a.txt").exists())
+
+    def test_v240_wave1_issue55_interrupted_upload_no_false_positive_success_e2e(self) -> None:
+        root = self._make_temp_dir()
+        sub = root / "sub"
+        sub.mkdir()
+        (root / "a.txt").write_bytes(b"X")
+        (root / "dup.txt").write_bytes(b"ORIG")
+        (root / "dup (1).txt").write_bytes(b"OLD-TEN-01")
+        (root / "skip_me.txt").write_bytes(b"KEEP")
+        (sub / "sub_dup.txt").write_bytes(b"SO")
+        (sub / "sub_dup (1).txt").write_bytes(b"SUB-TEN-01")
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        expected_net = ("net::ERR_EMPTY_RESPONSE", "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED")
+        page = self._open_page(viewport=(1280, 800), color_scheme="light", expected_net_errors=expected_net)
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+
+        def _set_conflict(policy: str) -> None:
+            page.click("#conflict-trigger")
+            page.wait_for_selector("#conflict-panel:not([hidden])")
+            page.locator(f'#conflict-panel [data-value="{policy}"]').click()
+            page.wait_for_selector(f'#conflict-dropdown[data-value="{policy}"]')
+
+        def _get_rows() -> list[dict[str, str]]:
+            return page.evaluate(
+                """() => Array.from(document.querySelectorAll('#upload-results li')).map(li => ({
+                    name: li.children[0]?.textContent || '',
+                    title: li.children[0]?.title || '',
+                    status: li.children[1]?.textContent || '',
+                    cls: li.children[1]?.className || '',
+                    outcome: li.children[1]?.dataset.outcome || '',
+                }))"""
+            )
+
+        def _wait_unknown() -> dict[str, str]:
+            page.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+            page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+            rows = _get_rows()
+            self.assertEqual(len(rows), 1, rows)
+            self.assertEqual(rows[0]["outcome"], "outcome_unknown", rows)
+            self.assertEqual(rows[0]["cls"], "status-skip", rows)
+            self.assertNotIn("Saved on server", rows[0]["status"], rows)
+            self.assertNotIn("Saved as ", rows[0]["status"], rows)
+            return rows[0]
+
+        def _pre_drop(method, target, req_body):
+            return {"action": "drop"}
+
+        # A. Overwrite pre-commit TCP drop: existing 1-byte a.txt must not claim Saved on server
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_pre_drop)
+        _set_conflict("overwrite")
+        page.set_input_files(
+            "#file-input",
+            [{"name": "a.txt", "mimeType": "text/plain", "buffer": b"NEW-TWENTY-BYTE-DATA"}],
+        )
+        row_a = _wait_unknown()
+        self.assertEqual((root / "a.txt").read_bytes(), b"X")
+        self.assertEqual(row_a["status"], "Unconfirmed \u2014 check server", row_a)
+
+        # B. Rename pre-commit TCP drop with same-size numbered sibling dup (1).txt
+        _set_conflict("rename")
+        page.set_input_files(
+            "#file-input",
+            [{"name": "dup.txt", "mimeType": "text/plain", "buffer": b"NEW-TEN-02"}],
+        )
+        row_b = _wait_unknown()
+        self.assertEqual((root / "dup.txt").read_bytes(), b"ORIG")
+        self.assertEqual((root / "dup (1).txt").read_bytes(), b"OLD-TEN-01")
+        self.assertFalse((root / "dup (2).txt").exists())
+        self.assertEqual(row_b["status"], "Not saved", row_b)
+        self.assertEqual(row_b["title"], "dup.txt", row_b)
+
+        # C. Skip pre-commit TCP drop: must stay unconfirmed, never Skipped / Saved on server
+        _set_conflict("skip")
+        page.set_input_files(
+            "#file-input",
+            [{"name": "skip_me.txt", "mimeType": "text/plain", "buffer": b"NEW-SKIP"}],
+        )
+        row_c = _wait_unknown()
+        self.assertEqual((root / "skip_me.txt").read_bytes(), b"KEEP")
+        self.assertEqual(row_c["status"], "Unconfirmed \u2014 check server", row_c)
+        self.assertNotIn("Skipped", row_c["status"], row_c)
+
+        # D. Brand-new file pre-commit TCP drop -> Not saved
+        _set_conflict("rename")
+        page.set_input_files(
+            "#file-input",
+            [{"name": "never_saved.txt", "mimeType": "text/plain", "buffer": b"NEVER"}],
+        )
+        row_d = _wait_unknown()
+        self.assertFalse((root / "never_saved.txt").exists())
+        self.assertEqual(row_d["status"], "Not saved", row_d)
+
+        # E. Post-commit dropped ACK for Overwrite and Rename -> Unconfirmed — check server
+        proxy.clear_rules()
+
+        def _drop_overwrite_ack(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "a.txt").read_bytes() == b"OVERWRITTEN-20-BYTES":
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_overwrite_ack)
+        _set_conflict("overwrite")
+        page.set_input_files(
+            "#file-input",
+            [{"name": "a.txt", "mimeType": "text/plain", "buffer": b"OVERWRITTEN-20-BYTES"}],
+        )
+        row_e1 = _wait_unknown()
+        self.assertEqual((root / "a.txt").read_bytes(), b"OVERWRITTEN-20-BYTES")
+        self.assertEqual(row_e1["status"], "Unconfirmed \u2014 check server", row_e1)
+
+        proxy.clear_rules()
+
+        def _drop_rename_ack(method, target, req_body, status, resp_body):
+            if status == 200 and (root / "dup (2).txt").exists():
+                return {"action": "drop"}
+            return None
+
+        proxy.add_rule("POST", "/_tfb/api/upload", hook=_drop_rename_ack)
+        _set_conflict("rename")
+        page.set_input_files(
+            "#file-input",
+            [{"name": "dup.txt", "mimeType": "text/plain", "buffer": b"COMMITTED-RENAME-2"}],
+        )
+        row_e2 = _wait_unknown()
+        self.assertEqual((root / "dup (2).txt").read_bytes(), b"COMMITTED-RENAME-2")
+        self.assertEqual(row_e2["status"], "Unconfirmed \u2014 check server", row_e2)
+
+        # F. Targeted drop onto non-current subfolder /sub fetches pre-snapshot and avoids false attribution
+        proxy.clear_rules()
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_pre_drop)
+        _set_conflict("rename")
+        page.evaluate(
+            """() => {
+                const target = document.querySelector('tr[data-drop-dir="/sub"]');
+                if (!target) throw new Error('missing drop target /sub');
+                const dt = new DataTransfer();
+                dt.items.add(new File(['SUB-TEN-02'], 'sub_dup.txt', { type: 'text/plain' }));
+                target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            }"""
+        )
+        row_f = _wait_unknown()
+        self.assertEqual((sub / "sub_dup.txt").read_bytes(), b"SO")
+        self.assertEqual((sub / "sub_dup (1).txt").read_bytes(), b"SUB-TEN-01")
+        self.assertFalse((sub / "sub_dup (2).txt").exists())
+        self.assertEqual(row_f["status"], "Not saved", row_f)
+
+        # G. Mobile 360x740 Dark reduced-motion zero horizontal overflow
+        mob = self._open_page(
+            viewport=(360, 740),
+            color_scheme="dark",
+            reduced_motion="reduce",
+            expected_net_errors=expected_net,
+        )
+        mob.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(mob)
+        mob.click("#conflict-trigger")
+        mob.locator('#conflict-panel [data-value="overwrite"]').click()
+        mob.set_input_files(
+            "#file-input",
+            [{"name": "a.txt", "mimeType": "text/plain", "buffer": b"MOBILE-UNCONFIRMED-X"}],
+        )
+        mob.wait_for_selector('#upload-status[data-outcome="outcome_unknown"][data-state="warn"]', timeout=10000)
+        mob.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        mob_status = mob.locator("#upload-results li").first.locator("span").nth(1).text_content() or ""
+        self.assertEqual(mob_status, "Unconfirmed \u2014 check server")
+        self.assertLessEqual(mob.evaluate("() => document.documentElement.scrollWidth - window.innerWidth"), 1)
+        box = mob.locator("#upload-status").bounding_box()
+        self.assertIsNotNone(box)
+        self.assertGreaterEqual(box["x"], -1.0)
+        self.assertLessEqual(box["x"] + box["width"], 361.0)
+        self.assertEqual(proxy.hook_errors, [])
+
+    def test_v240_wave1_issue56_beforeunload_guard_active_queued_cancel_nav_and_editor_e2e(self) -> None:
+        root = self._make_temp_dir()
+        (root / "note.txt").write_text("initial\n", encoding="utf-8")
+        sub = root / "sub"
+        sub.mkdir()
+        (sub / "inside.txt").write_text("ok\n", encoding="utf-8")
+
+        ro_root = self._make_temp_dir()
+        (ro_root / "ro.txt").write_text("read-only\n", encoding="utf-8")
+
+        srv = self._start_bundle_server(root)
+        proxy = self._start_delaying_proxy(srv.port)
+        ro_srv = self._start_bundle_server(ro_root, ["--read-only"])
+
+        beforeunload_events: list[str] = []
+
+        def _on_beforeunload(d) -> None:
+            beforeunload_events.append(d.type)
+            d.dismiss()
+
+        page = self._open_page(
+            viewport=(1280, 800),
+            color_scheme="light",
+            expected_http_error_statuses=(500,),
+            expected_net_errors=(
+                "net::ERR_ABORTED",
+                "net::ERR_EMPTY_RESPONSE",
+                "net::ERR_CONNECTION_RESET",
+                "net::ERR_CONNECTION_CLOSED",
+            ),
+            beforeunload_handler=_on_beforeunload,
+        )
+        page.goto(f"{proxy.base_url}/", wait_until="networkidle")
+        self._wait_ready(page)
+        page.click("#filter-input")
+
+        def _prevented(p) -> bool:
+            return bool(
+                p.evaluate(
+                    "() => { const ev = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(ev); return ev.defaultPrevented; }"
+                )
+            )
+
+        def _expect_beforeunload_stay(js_action: str) -> None:
+            beforeunload_events.clear()
+            with page.expect_event("dialog", timeout=5000) as dlg_info:
+                page.evaluate(js_action)
+            self.assertEqual(dlg_info.value.type, "beforeunload", f"expected beforeunload dialog for: {js_action}")
+            self.assertIn("beforeunload", beforeunload_events)
+
+        # A. Idle state: guard false, real reload triggers zero beforeunload dialogs
+        self.assertFalse(_prevented(page))
+        beforeunload_events.clear()
+        page.reload(wait_until="networkidle")
+        self._wait_ready(page)
+        page.click("#filter-input")
+        self.assertEqual(beforeunload_events, [])
+
+        # B. Active upload blocks refresh & navigation, and Stay keeps upload running
+        b_entered = threading.Event()
+        b_release = threading.Event()
+        self.addCleanup(b_release.set)
+
+        def _hold_once(entered_ev: threading.Event, release_ev: threading.Event):
+            fired = [False]
+
+            def _pre(method, target, req_body):
+                if not fired[0]:
+                    fired[0] = True
+                    entered_ev.set()
+                    release_ev.wait(10.0)
+                return None
+
+            return _pre
+
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_hold_once(b_entered, b_release))
+        page.set_input_files(
+            "#file-input",
+            [{"name": "held_one.txt", "mimeType": "text/plain", "buffer": b"HELD-ONE"}],
+        )
+        self.assertTrue(b_entered.wait(5.0))
+        self.assertTrue(_prevented(page))
+        _expect_beforeunload_stay("() => { setTimeout(() => window.location.reload(), 0); }")
+        _expect_beforeunload_stay(f"() => {{ setTimeout(() => {{ window.location.href = {json.dumps(proxy.base_url + '/?nav=1')}; }}, 0); }}")
+        self.assertEqual(page.locator("#upload-status").get_attribute("data-state"), "uploading")
+        b_release.set()
+        page.wait_for_selector('#upload-status[data-state="done"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "held_one.txt").read_bytes(), b"HELD-ONE")
+        self.assertFalse(_prevented(page))
+        beforeunload_events.clear()
+        page.reload(wait_until="networkidle")
+        self._wait_ready(page)
+        page.click("#filter-input")
+        self.assertEqual(beforeunload_events, [])
+
+        # C. Queued-batch transition interval (activeUploads empty, pendingUploadBatches non-empty)
+        proxy.clear_rules()
+        c_up_entered = threading.Event()
+        c_up_release = threading.Event()
+        c_list_entered = threading.Event()
+        c_list_release = threading.Event()
+        self.addCleanup(c_up_release.set)
+        self.addCleanup(c_list_release.set)
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_hold_once(c_up_entered, c_up_release))
+        page.set_input_files(
+            "#file-input",
+            [{"name": "b1.txt", "mimeType": "text/plain", "buffer": b"BATCH-1"}],
+        )
+        self.assertTrue(c_up_entered.wait(5.0))
+        page.set_input_files(
+            "#file-input",
+            [{"name": "b2.txt", "mimeType": "text/plain", "buffer": b"BATCH-2"}],
+        )
+        page.wait_for_selector('#toast-container .toast:has-text("Queued 1 item")', timeout=5000)
+        proxy.add_rule("GET", "/_tfb/api/list", pre_hook=_hold_once(c_list_entered, c_list_release))
+        c_up_release.set()
+        self.assertTrue(c_list_entered.wait(5.0))
+        page.wait_for_function(
+            "() => document.querySelector('#upload-results li')?.children[1]?.textContent === 'Done'",
+            timeout=5000,
+        )
+        self.assertTrue(_prevented(page))
+        _expect_beforeunload_stay("() => { setTimeout(() => window.location.reload(), 0); }")
+        c_list_release.set()
+        page.wait_for_selector('#upload-status[data-state="done"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        page.wait_for_function("() => document.querySelectorAll('#upload-results li').length === 2", timeout=5000)
+        self.assertEqual((root / "b1.txt").read_bytes(), b"BATCH-1")
+        self.assertEqual((root / "b2.txt").read_bytes(), b"BATCH-2")
+        self.assertFalse(_prevented(page))
+
+        # D. Internal SPA navigation during active upload triggers zero beforeunload dialogs
+        proxy.clear_rules()
+        d_entered = threading.Event()
+        d_release = threading.Event()
+        self.addCleanup(d_release.set)
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_hold_once(d_entered, d_release))
+        page.set_input_files(
+            "#file-input",
+            [{"name": "spa_keep.txt", "mimeType": "text/plain", "buffer": b"SPA-KEEP"}],
+        )
+        self.assertTrue(d_entered.wait(5.0))
+        beforeunload_events.clear()
+        page.locator('tr[data-path="/sub"] .name-link').dblclick()
+        page.wait_for_selector('.name-link[title="inside.txt"]', timeout=5000)
+        self.assertEqual(page.evaluate("() => window.location.pathname"), "/sub")
+        self.assertEqual(beforeunload_events, [])
+        self.assertEqual(page.locator("#upload-status").get_attribute("data-state"), "uploading")
+        d_release.set()
+        page.wait_for_selector('#upload-status[data-state="done"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertEqual((root / "spa_keep.txt").read_bytes(), b"SPA-KEEP")
+        page.locator("#breadcrumbs .crumb-root").click()
+        page.wait_for_selector('.name-link[title="note.txt"]', timeout=5000)
+
+        # E. Explicit Cancel clears guard immediately & subsequent upload re-arms guard
+        proxy.clear_rules()
+        e1_entered = threading.Event()
+        e1_release = threading.Event()
+        self.addCleanup(e1_release.set)
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_hold_once(e1_entered, e1_release))
+        page.set_input_files(
+            "#file-input",
+            [{"name": "cancel_me.txt", "mimeType": "text/plain", "buffer": b"CANCEL-ME"}],
+        )
+        self.assertTrue(e1_entered.wait(5.0))
+        self.assertTrue(_prevented(page))
+        page.click("#cancel-upload-btn")
+        self.assertFalse(_prevented(page))
+        e1_release.set()
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        beforeunload_events.clear()
+        page.reload(wait_until="networkidle")
+        self._wait_ready(page)
+        page.click("#filter-input")
+        self.assertEqual(beforeunload_events, [])
+
+        proxy.clear_rules()
+        e2_entered = threading.Event()
+        e2_release = threading.Event()
+        self.addCleanup(e2_release.set)
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_hold_once(e2_entered, e2_release))
+        page.set_input_files(
+            "#file-input",
+            [{"name": "after_cancel.txt", "mimeType": "text/plain", "buffer": b"AFTER-CANCEL"}],
+        )
+        self.assertTrue(e2_entered.wait(5.0))
+        self.assertTrue(_prevented(page))
+        e2_release.set()
+        page.wait_for_selector('#upload-status[data-state="done"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertFalse(_prevented(page))
+
+        # F. Failed upload (HTTP 500) clears guard
+        proxy.clear_rules()
+        proxy.add_rule(
+            "POST",
+            "/_tfb/api/upload",
+            pre_hook=lambda m, t, b: {
+                "action": "replace",
+                "status": 500,
+                "body": b'{"ok":false,"error":"boom"}',
+                "content_type": "application/json",
+            },
+        )
+        page.set_input_files(
+            "#file-input",
+            [{"name": "fail_me.txt", "mimeType": "text/plain", "buffer": b"FAIL"}],
+        )
+        page.wait_for_selector('#upload-status[data-state="error"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertFalse(_prevented(page))
+
+        # G. Unsaved editor (isPreviewDirty) parity & combined interaction with uploads
+        proxy.clear_rules()
+        g1_entered = threading.Event()
+        g1_release = threading.Event()
+        self.addCleanup(g1_release.set)
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_hold_once(g1_entered, g1_release))
+        page.locator('tr[data-path="/note.txt"] .name-link').dblclick()
+        page.wait_for_selector("#preview-dialog[open] #preview-edit-btn:not([hidden])")
+        page.click("#preview-edit-btn")
+        page.locator("#preview-editor-textarea").fill("dirty editor text\n")
+        self.assertTrue(_prevented(page))
+
+        page.set_input_files(
+            "#file-input",
+            [{"name": "combo.txt", "mimeType": "text/plain", "buffer": b"COMBO-1"}],
+        )
+        self.assertTrue(g1_entered.wait(5.0))
+        g1_release.set()
+        page.wait_for_selector('#upload-status[data-state="done"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertTrue(_prevented(page))
+
+        proxy.clear_rules()
+        g2_entered = threading.Event()
+        g2_release = threading.Event()
+        self.addCleanup(g2_release.set)
+        proxy.add_rule("POST", "/_tfb/api/upload", pre_hook=_hold_once(g2_entered, g2_release))
+        page.set_input_files(
+            "#file-input",
+            [{"name": "combo2.txt", "mimeType": "text/plain", "buffer": b"COMBO-2"}],
+        )
+        self.assertTrue(g2_entered.wait(5.0))
+        page.click("#preview-cancel-edit-btn")
+        page.wait_for_selector("#confirm-dialog[open]")
+        page.click("#confirm-alt-btn")
+        page.wait_for_selector("#preview-editor-textarea", state="detached", timeout=5000)
+        page.click("#preview-close-btn")
+        page.wait_for_selector("#preview-dialog", state="hidden")
+        self.assertTrue(_prevented(page))
+        g2_release.set()
+        page.wait_for_selector('#upload-status[data-state="done"]', timeout=10000)
+        page.wait_for_selector("#cancel-upload-btn[hidden]", state="attached", timeout=5000)
+        self.assertFalse(_prevented(page))
+
+        # H. --read-only mode: guard stays false and reload triggers zero beforeunload dialogs
+        ro_bu: list[str] = []
+        ro_page = self._open_page(
+            viewport=(1280, 800),
+            color_scheme="light",
+            beforeunload_handler=lambda d: (ro_bu.append(d.type), d.dismiss()),
+        )
+        ro_page.goto(f"{ro_srv.base_url}/", wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self.assertFalse(_prevented(ro_page))
+        ro_page.reload(wait_until="networkidle")
+        self._wait_ready(ro_page)
+        self.assertEqual(ro_bu, [])
+        self.assertEqual(proxy.hook_errors, [])
+
 
 
 
