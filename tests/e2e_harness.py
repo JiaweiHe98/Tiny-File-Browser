@@ -444,6 +444,7 @@ class E2EBaseCase(unittest.TestCase):
         allow_console_errors: bool = False,
         reduced_motion: str = "no-preference",
         has_touch: bool = False,
+        device_scale_factor: float = 1,
         expected_http_error_statuses: tuple[int, ...] = (),
         expected_net_errors: tuple[str, ...] = (),
     ):
@@ -452,6 +453,7 @@ class E2EBaseCase(unittest.TestCase):
             color_scheme=color_scheme,
             reduced_motion=reduced_motion,
             has_touch=has_touch,
+            device_scale_factor=device_scale_factor,
         )
         page = ctx.new_page()
         page_errors: list[str] = []
